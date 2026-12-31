@@ -313,7 +313,7 @@ fn upload_native(raw: &[u8], ty: GgmlType, n_in: usize, n_out: usize, s: &Arc<Cu
     // Types the dense GEMM has no kernel for (Q2_0): keep the bytes, only the expert kernels read them.
     let mut padded = raw.to_vec();
     padded.extend_from_slice(&[0u8; 64]);
-    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out, out_scale: 1.0 })
+    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out, out_scale: 1.0, w4: None, w8: None, cu8: None })
 }
 
 fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {
@@ -673,6 +673,7 @@ pub struct Qwen4Backend {
     s2: Arc<CudaStream>,
     k: Kernels,
     qk: Q4Kernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     layers: Vec<Layer>,
     head: HcW,
     lm_head: QuantWeight,
@@ -772,6 +773,10 @@ impl Qwen4Backend {
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let qk = Q4Kernels::load(&s)?;
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx).unwrap_or_else(|e| {
+            tracing::warn!("Qwen4: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
         let g = Arc::new(Gguf::open(path.as_ref())?);
         prefault_host_tables(&g);
         ensure!(
@@ -789,13 +794,64 @@ impl Qwen4Backend {
                 tracing::info!("Qwen4: loaded {}/{} layers", i + 1, cfg.n_layers);
             }
         }
-        let head = HcW {
+        let mut head = HcW {
             norm: load_vec(&g, &s, "output_hc_norm.weight")?,
             down: load_w(&g, &s, "output_hc_down.weight")?,
             up: load_w(&g, &s, "output_hc_up.weight")?,
             inject: false,
         };
-        let lm_head = load_w(&g, &s, "output.weight")?;
+        let mut lm_head = load_w(&g, &s, "output.weight")?;
+        if let Some(c) = &canon {
+            let mut n_rep = 0usize;
+            let t0 = std::time::Instant::now();
+            if c.repack(&s, &mut lm_head)? {
+                n_rep += 1;
+            }
+            if c.repack(&s, &mut head.down)? {
+                n_rep += 1;
+            }
+            if c.repack(&s, &mut head.up)? {
+                n_rep += 1;
+            }
+            for lw in &mut layers {
+                if c.repack(&s, &mut lw.hc_attn.down)? {
+                    n_rep += 1;
+                }
+                if c.repack(&s, &mut lw.hc_attn.up)? {
+                    n_rep += 1;
+                }
+                if c.repack(&s, &mut lw.hc_ffn.down)? {
+                    n_rep += 1;
+                }
+                if c.repack(&s, &mut lw.hc_ffn.up)? {
+                    n_rep += 1;
+                }
+                match &mut lw.mixer {
+                    Mixer::Gdn(gn) => {
+                        for w in [&mut gn.qkvz, &mut gn.ba, &mut gn.out] {
+                            if c.repack(&s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    Mixer::Attn(a) => {
+                        for w in [&mut a.q, &mut a.k, &mut a.v, &mut a.o, &mut a.iq, &mut a.ik] {
+                            if c.repack(&s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            s.synchronize()?;
+            if n_rep > 0 {
+                tracing::info!(
+                    repacked = n_rep,
+                    ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                    "Qwen4: canonical TLLM-W4/Compact-U8/W8 dense repack complete"
+                );
+            }
+        }
         let max_rows = opts.max_rows.clamp(1, 2048);
         let sc = Scratch::new(&s, &cfg, max_rows, opts.max_context)?;
         Ok(Self {
@@ -805,6 +861,7 @@ impl Qwen4Backend {
             s2,
             k,
             qk,
+            canon,
             layers,
             head,
             lm_head,
@@ -1014,6 +1071,11 @@ impl Qwen4Backend {
         m: usize,
     ) -> Result<()> {
         let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(c) = &self.canon {
+            if c.try_matmul(&self.k, w, y, x, a, m as u32)? {
+                return Ok(());
+            }
+        }
         w.matmul(&self.k, y, x, a, m as u32)
     }
 

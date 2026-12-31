@@ -536,19 +536,38 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 19;
 /// Dynamic shared memory of `mmq_<type>_nt{1,2,4,8}`: two stages of 64 raw weight rows (`nch` 16-byte chunks covering a
-/// block plus its misalignment, 16 B bank pad) and two stages of `8 * NT` `ActQ8` token rows (336 B).
+/// block plus its misalignment, 16 B bank pad), two stages of `8 * NT` `ActQ8` token rows (336 B), and any IQ grid table.
 fn mmq_smem_bytes(ty: tllm_gguf::GgmlType, nt: u32) -> u32 {
-    use tllm_gguf::GgmlType::*;
     let nch = (ty.block().1 as u32 + 29) / 16;
-    // grid tables staged in shared memory (words * 4)
-    let tbl = match ty {
+    let tbl = mmvq_iq_tbl_bytes(ty);
+    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt + tbl
+}
+
+/// Dynamic shared memory size (bytes) of the persistent `m = 1` IQ grid table (`0` for non-table types).
+fn mmvq_iq_tbl_bytes(ty: tllm_gguf::GgmlType) -> u32 {
+    use tllm_gguf::GgmlType::*;
+    match ty {
         IQ2XXS | IQ3S => 2048,
         IQ2XS => 4096,
         IQ3XXS => 1024,
         IQ2S | IQ1S | IQ1M => 8192,
         _ => 0,
-    };
-    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt + tbl
+    }
+}
+
+/// Persistent grid size for `m = 1` IQ `mmvq` kernels (`TLLM_MMVQ_PERSIST` CTAs/SM, `0` = `n_out`).
+fn mmvq_persist_grid(n_out: u32, num_sms: u32, ty: tllm_gguf::GgmlType) -> u32 {
+    static MULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let tbl = mmvq_iq_tbl_bytes(ty);
+    if tbl == 0 {
+        return n_out.max(1);
+    }
+    let mult = *MULT.get_or_init(|| std::env::var("TLLM_MMVQ_PERSIST").ok().and_then(|v| v.parse().ok()).unwrap_or(16));
+    if mult == 0 {
+        n_out.max(1)
+    } else {
+        n_out.min(num_sms.max(1) * mult).max(1)
+    }
 }
 /// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (IQ2_S / IQ1, `NT = 8`: 65 KiB).
 /// `.minnctapersm` of the mmq kernels (register cap `65536 / (128 * n)`).
@@ -3113,7 +3132,6 @@ impl Kernels {
             return Ok(true);
         }
         let act_row_bytes = (n_in as usize / 32) * 40;
-        let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
         // Chunks of at most 8 activation rows: the weight tile is re-read per chunk (L2-resident for the small
         // quantized projections), which is far cheaper than dequantizing the whole weight to bf16 per call.
         let mut r0 = 0u32;
@@ -3125,6 +3143,15 @@ impl Kernels {
                 3 | 4 => 2,
                 _ => 3,
             }];
+            let cfg = if mc == 1 {
+                LaunchConfig {
+                    grid_dim: (mmvq_persist_grid(n_out, self.num_sms, ty), 1, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: mmvq_iq_tbl_bytes(ty),
+                }
+            } else {
+                LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 }
+            };
             let mut yv = y.slice_mut(r0 as usize * n_out as usize..);
             let av = act_ref.slice(r0 as usize * act_row_bytes..);
             let mut lb = self.stream.launch_builder(func);

@@ -1,0 +1,561 @@
+//! Host wrapper for the `nvcc`-compiled canonical `TLLM-W4` Marlin W4A16 compute engine
+//! (`kernels/cuda/tllm_w4_marlin.cu` + `kernels/cuda/tllm_w4_repack.cu`).
+//!
+//! Decouples GGUF/safetensors storage formats from compute layouts across all 14 priority
+//! models (`docs/UNIFIED_W4_W8_ARCHITECTURE.md`): any supported 2/3/4-bit weight matrix
+//! repacks directly on GPU in one pass into canonical `(q4, scales, mins)` Marlin tiles
+//! and executes through a single zero-barrier `mma.m16n8k16` `f16` tensor-core kernel.
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use tllm_core::w4w8::{W4LutKind, W4Shape};
+use tllm_gguf::GgmlType;
+
+/// Embedded `nvcc`-compiled PTX (`sm_80`+ compatible; JIT-specialized per GPU at load).
+pub const W4_MARLIN_PTX: &str = include_str!("../ptx/tllm_w4_marlin.sm_86.ptx");
+pub const W4_REPACK_PTX: &str = include_str!("../ptx/tllm_w4_repack.sm_86.ptx");
+pub const W8_PTX: &str = include_str!("../ptx/tllm_w8.sm_86.ptx");
+pub const CQ4K_PTX: &str = include_str!("../ptx/tllm_compact_q4k.sm_86.ptx");
+
+/// GPU-resident `TLLM-Compact-U8 Q4_K` (`1.028×` raw VRAM, saves `1.24 GB` on 30B vs `TLLM-W4`).
+pub struct Cu8Q4kWeight {
+    pub n_in: usize,
+    pub n_out: usize,
+    pub n_pad: usize,
+    pub q4: CudaSlice<u8>,
+    pub sm8: CudaSlice<u8>,
+    pub ddm: CudaSlice<u8>,
+}
+
+impl Cu8Q4kWeight {
+    pub fn byte_len(&self) -> usize {
+        self.q4.len() + self.sm8.len() + self.ddm.len()
+    }
+}
+
+/// GPU-resident canonical `TLLM-W8` weight matrix (`[n_out, n_in]`, 1.00× `Q8_0` bytes!).
+pub struct W8Weight {
+    pub n_in: usize,
+    pub n_out: usize,
+    pub n_pad: usize,
+    pub q8: CudaSlice<u8>,
+    pub scales: CudaSlice<u8>,
+}
+
+impl W8Weight {
+    pub fn byte_len(&self) -> usize {
+        self.q8.len() + self.scales.len()
+    }
+}
+
+/// GPU-resident canonical `TLLM-W4` weight matrix (`[n_out, n_in]`).
+/// Writes directly into row-major `y[m, n_out]` with zero padding scratch.
+pub struct W4Weight {
+    pub shape: W4Shape,
+    pub src_ty: GgmlType,
+    pub q4: CudaSlice<u8>,
+    pub scales: CudaSlice<u8>,
+    pub mins: Option<CudaSlice<u8>>,
+}
+
+impl W4Weight {
+    pub fn byte_len(&self) -> usize {
+        self.q4.len() + self.scales.len() + self.mins.as_ref().map_or(0, CudaSlice::len)
+    }
+}
+
+struct FamilyFns {
+    m16: CudaFunction,
+    m16_at: CudaFunction,
+    m32: CudaFunction,
+    m32_at: CudaFunction,
+}
+
+/// Loaded `TLLM-W4` Marlin + repack kernel bundle for one CUDA context.
+pub struct W4MarlinKernels {
+    fams: [FamilyFns; 7],
+    iq2_g16: FamilyFns,
+    f32_to_f16: CudaFunction,
+    actq8_to_f16: CudaFunction,
+    repack_iq2xxs: CudaFunction,
+    repack_iq2xs: CudaFunction,
+    repack_iq2s: CudaFunction,
+    repack_iq3s: CudaFunction,
+    repack_iq3xxs: CudaFunction,
+    repack_iq4xs: CudaFunction,
+    repack_q4_0: CudaFunction,
+    repack_q4_k: CudaFunction,
+    repack_mxfp4: CudaFunction,
+    repack_q8_0: CudaFunction,
+    w8_m16: CudaFunction,
+    w8_m16_at: CudaFunction,
+    w8_m32: CudaFunction,
+    w8_m32_at: CudaFunction,
+    repack_cu8_q4k: CudaFunction,
+    cu8_q4k_m16: CudaFunction,
+    cu8_q4k_m16_at: CudaFunction,
+    cu8_q4k_m32: CudaFunction,
+    cu8_q4k_m32_at: CudaFunction,
+}
+
+impl W4MarlinKernels {
+    /// Returns `Ok(None)` on pre-Ampere GPUs (`cc < 8.0`).
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
+        if major < 8 {
+            return Ok(None);
+        }
+        let m_gemm = ctx.load_module(cudarc::nvrtc::Ptx::from_src(W4_MARLIN_PTX)).context("load tllm_w4_marlin PTX")?;
+        let m_rep = ctx.load_module(cudarc::nvrtc::Ptx::from_src(W4_REPACK_PTX)).context("load tllm_w4_repack PTX")?;
+        let m_w8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(W8_PTX)).context("load tllm_w8 PTX")?;
+        let m_cu8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(CQ4K_PTX)).context("load tllm_compact_q4k PTX")?;
+        let load_fam = |p: &str| -> Result<FamilyFns> {
+            Ok(FamilyFns {
+                m16: m_gemm.load_function(&format!("{p}_m16"))?,
+                m16_at: m_gemm.load_function(&format!("{p}_m16_at"))?,
+                m32: m_gemm.load_function(&format!("{p}_m32"))?,
+                m32_at: m_gemm.load_function(&format!("{p}_m32_at"))?,
+            })
+        };
+        Ok(Some(Self {
+            fams: [
+                load_fam(W4LutKind::LinearIq3s.cuda_family())?,
+                load_fam(W4LutKind::LinearQ4_0.cuda_family())?,
+                load_fam(W4LutKind::LinearAffine.cuda_family())?,
+                load_fam(W4LutKind::Iq3Xxs.cuda_family())?,
+                load_fam(W4LutKind::Iq4Nl.cuda_family())?,
+                load_fam(W4LutKind::Iq2.cuda_family())?,
+                load_fam(W4LutKind::Mxfp4.cuda_family())?,
+            ],
+            iq2_g16: load_fam("tllm_w4_iq2_g16")?,
+            f32_to_f16: m_gemm.load_function("tllm_f32_to_f16")?,
+            actq8_to_f16: m_gemm.load_function("tllm_actq8_to_f16")?,
+            repack_iq2xxs: m_rep.load_function("tllm_repack_iq2xxs_w4")?,
+            repack_iq2xs: m_rep.load_function("tllm_repack_iq2xs_w4")?,
+            repack_iq2s: m_rep.load_function("tllm_repack_iq2s_w4")?,
+            repack_iq3s: m_rep.load_function("tllm_repack_iq3s_w4")?,
+            repack_iq3xxs: m_rep.load_function("tllm_repack_iq3xxs_w4")?,
+            repack_iq4xs: m_rep.load_function("tllm_repack_iq4xs_w4")?,
+            repack_q4_0: m_rep.load_function("tllm_repack_q4_0_w4")?,
+            repack_q4_k: m_rep.load_function("tllm_repack_q4_k_w4")?,
+            repack_mxfp4: m_rep.load_function("tllm_repack_mxfp4_w4")?,
+            repack_q8_0: m_w8.load_function("tllm_repack_q8_0_w8")?,
+            w8_m16: m_w8.load_function("tllm_w8a16_m16")?,
+            w8_m16_at: m_w8.load_function("tllm_w8a16_m16_at")?,
+            w8_m32: m_w8.load_function("tllm_w8a16_m32")?,
+            w8_m32_at: m_w8.load_function("tllm_w8a16_m32_at")?,
+            repack_cu8_q4k: m_cu8.load_function("tllm_repack_q4_k_cu8")?,
+            cu8_q4k_m16: m_cu8.load_function("tllm_cu8_q4k_m16")?,
+            cu8_q4k_m16_at: m_cu8.load_function("tllm_cu8_q4k_m16_at")?,
+            cu8_q4k_m32: m_cu8.load_function("tllm_cu8_q4k_m32")?,
+            cu8_q4k_m32_at: m_cu8.load_function("tllm_cu8_q4k_m32_at")?,
+        }))
+    }
+
+    /// True when direct single-pass GPU GGUF -> `TLLM-W4` repack is implemented for `ty`.
+    pub fn supports_direct_repack(ty: GgmlType) -> bool {
+        matches!(
+            ty,
+            GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ3S
+                | GgmlType::IQ3XXS
+                | GgmlType::IQ4XS
+                | GgmlType::Q4_0
+                | GgmlType::Q4K
+                | GgmlType::MXFP4
+        )
+    }
+
+    /// True if `TLLM-W4` auto-repack is enabled (`TLLM_W4=0` disables).
+    pub fn enabled() -> bool {
+        std::env::var("TLLM_W4").map_or(true, |v| v != "0")
+    }
+
+    /// Choose default split-K factor for `(m, n_in, n_out)`.
+    /// Eliminates tail-wave quantization on 64-SM+ GPUs (measured `-4.1 ms` at m=1, `-5.0 ms` at m=16,
+    /// `-15.0 ms` at m=32 on UD-Q4_K_XL vs `sk=1`!).
+    pub fn default_split_k(m: usize, n_in: usize, n_out: usize) -> usize {
+        if m > 32 || n_in < 1024 {
+            return 1;
+        }
+        let n_blks = n_out.div_ceil(64);
+        if n_blks >= 1024 {
+            2
+        } else if m <= 8 {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// Cast `n` elements of `f32` -> `f16` on `s` (`out` holds `>= n * 2` bytes).
+    pub fn cast_f32_to_f16(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<u8>,
+        input: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<()> {
+        let ni = n as i32;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(256).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = s.launch_builder(&self.f32_to_f16);
+        lb.arg(out).arg(input).arg(&ni);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Dequantize `n_blocks` (`m * n_in / 32`) `ActQ8` blocks -> `f16` (`out` holds `>= n_blocks * 64` bytes).
+    pub fn cast_actq8_to_f16(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<u8>,
+        act: &CudaSlice<u8>,
+        n_blocks: usize,
+    ) -> Result<()> {
+        let nb = n_blocks as i32;
+        let cfg = LaunchConfig {
+            grid_dim: ((n_blocks as u32).div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = s.launch_builder(&self.actq8_to_f16);
+        lb.arg(out).arg(act).arg(&nb);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Directly repack a GPU-resident raw GGUF weight `[n_out, n_in]` into canonical `TLLM-W4`.
+    pub fn repack_gguf(
+        &self,
+        s: &Arc<CudaStream>,
+        src: &CudaSlice<u8>,
+        src_ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<W4Weight> {
+        let Some(lut) = W4LutKind::for_gguf(src_ty) else {
+            bail!("tllm_w4 repack: unsupported type {src_ty:?}");
+        };
+        if !n_in.is_multiple_of(32) {
+            bail!("tllm_w4 repack requires n_in % 32 == 0, got {n_in}");
+        }
+        let shape = W4Shape::new(lut, n_in, n_out);
+        let mut q4 = s.alloc_zeros::<u8>(shape.q4_bytes)?;
+        let mut scales = s.alloc_zeros::<u8>(shape.scales_bytes)?;
+        let mut mins = (shape.mins_bytes > 0).then(|| s.alloc_zeros::<u8>(shape.mins_bytes)).transpose()?;
+
+        let f = match src_ty {
+            GgmlType::IQ2XXS => &self.repack_iq2xxs,
+            GgmlType::IQ2XS => &self.repack_iq2xs,
+            GgmlType::IQ2S => &self.repack_iq2s,
+            GgmlType::IQ3S => &self.repack_iq3s,
+            GgmlType::IQ3XXS => &self.repack_iq3xxs,
+            GgmlType::IQ4XS => &self.repack_iq4xs,
+            GgmlType::Q4_0 => &self.repack_q4_0,
+            GgmlType::Q4K => &self.repack_q4_k,
+            GgmlType::MXFP4 => &self.repack_mxfp4,
+            other => bail!("tllm_w4 direct repack not yet implemented for {other:?}"),
+        };
+        let total_slabs = ((n_in / 16) * (shape.n_pad / 64)) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total_slabs.div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, shape.n_pad as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        if let Some(mn) = mins.as_mut() {
+            lb.arg(&mut q4).arg(&mut scales).arg(mn).arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        } else {
+            lb.arg(&mut q4).arg(&mut scales).arg(&null_ptr).arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(W4Weight { shape, src_ty, q4, scales, mins })
+    }
+
+    /// Repack raw `Q4_K` (`[n_out, n_in]`) directly on GPU into `TLLM-Compact-U8` (`1.028×` raw VRAM).
+    pub fn repack_cu8_q4k(
+        &self,
+        s: &Arc<CudaStream>,
+        src: &CudaSlice<u8>,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Cu8Q4kWeight> {
+        if !n_in.is_multiple_of(256) {
+            bail!("tllm_cu8_q4k repack requires n_in % 256 == 0, got {n_in}");
+        }
+        let n_pad = n_out.div_ceil(64) * 64;
+        let q4_b = (n_in / 16) * (n_pad / 64) * 32 * 16;
+        let sm_b = (n_in / 32) * (n_pad / 64) * 8 * 16;
+        let dd_b = (n_in / 256) * (n_pad / 64) * 16 * 16;
+        let mut q4 = s.alloc_zeros::<u8>(q4_b)?;
+        let mut sm8 = s.alloc_zeros::<u8>(sm_b)?;
+        let mut ddm = s.alloc_zeros::<u8>(dd_b)?;
+        let total_slabs = ((n_in / 16) * (n_pad / 64)) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total_slabs.div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, n_pad as i32);
+        let mut lb = s.launch_builder(&self.repack_cu8_q4k);
+        lb.arg(&mut q4).arg(&mut sm8).arg(&mut ddm).arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(Cu8Q4kWeight { n_in, n_out, n_pad, q4, sm8, ddm })
+    }
+
+    /// Execute `y[m, n_out] = a_f16[m, n_in] * W^T` using `TLLM-Compact-U8 Q4_K`.
+    pub fn gemm_cu8_q4k_f16(
+        &self,
+        s: &Arc<CudaStream>,
+        y: &mut CudaSlice<f32>,
+        a_f16: &CudaSlice<u8>,
+        w: &Cu8Q4kWeight,
+        m: usize,
+        split_k: usize,
+    ) -> Result<()> {
+        let k_grps = w.n_in / 32;
+        let sk = split_k.max(1);
+        let (f, kg_ps, eff_sk) = if sk == 1 {
+            let f = if m <= 16 { &self.cu8_q4k_m16 } else { &self.cu8_q4k_m32 };
+            (f, k_grps, 1usize)
+        } else {
+            let kg_ps = k_grps.div_ceil(sk).div_ceil(4) * 4;
+            let eff_sk = k_grps.div_ceil(kg_ps).max(1);
+            let f = if m <= 16 {
+                if eff_sk == 1 {
+                    &self.cu8_q4k_m16
+                } else {
+                    &self.cu8_q4k_m16_at
+                }
+            } else if eff_sk == 1 {
+                &self.cu8_q4k_m32
+            } else {
+                &self.cu8_q4k_m32_at
+            };
+            (f, kg_ps, eff_sk)
+        };
+        if eff_sk > 1 {
+            s.memset_zeros(&mut y.slice_mut(0..m * w.n_out))?;
+        }
+        let gz = if m <= 16 { 1 } else { m.div_ceil(32) };
+        let cfg = LaunchConfig {
+            grid_dim: ((w.n_pad / 64) as u32, eff_sk as u32, gz as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 16384,
+        };
+        let (m_i, k_i, n_i, kg_i) = (m as i32, w.n_in as i32, w.n_out as i32, kg_ps as i32);
+        let mut lb = s.launch_builder(f);
+        lb.arg(y).arg(a_f16).arg(&w.q4).arg(&w.sm8).arg(&w.ddm).arg(&m_i).arg(&k_i).arg(&n_i).arg(&kg_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Repack raw `Q8_0` (`[n_out, n_in]`) directly on GPU into canonical `TLLM-W8` (`1.00×` size).
+    pub fn repack_q8_0(&self, s: &Arc<CudaStream>, src: &CudaSlice<u8>, n_in: usize, n_out: usize) -> Result<W8Weight> {
+        if !n_in.is_multiple_of(32) {
+            bail!("tllm_w8 repack requires n_in % 32 == 0, got {n_in}");
+        }
+        let n_pad = n_out.div_ceil(64) * 64;
+        let q8_bytes = (n_in / 16) * (n_pad / 64) * 64 * 16;
+        let s_bytes = (n_in / 32) * (n_pad / 64) * 8 * 16;
+        let mut q8 = s.alloc_zeros::<u8>(q8_bytes)?;
+        let mut scales = s.alloc_zeros::<u8>(s_bytes)?;
+        let total_slabs = ((n_in / 16) * (n_pad / 64)) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total_slabs.div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, n_pad as i32);
+        let mut lb = s.launch_builder(&self.repack_q8_0);
+        lb.arg(&mut q8).arg(&mut scales).arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(W8Weight { n_in, n_out, n_pad, q8, scales })
+    }
+
+    /// Execute `y[m, n_out] = a_f16[m, n_in] * W^T` using canonical `TLLM-W8` Tensor-Core `W8A16`.
+    pub fn gemm_w8_f16(
+        &self,
+        s: &Arc<CudaStream>,
+        y: &mut CudaSlice<f32>,
+        a_f16: &CudaSlice<u8>,
+        w: &W8Weight,
+        m: usize,
+        split_k: usize,
+    ) -> Result<()> {
+        let k_grps = w.n_in / 32;
+        let sk = split_k.max(1);
+        let (f, kg_ps, eff_sk) = if sk == 1 {
+            let f = if m <= 16 { &self.w8_m16 } else { &self.w8_m32 };
+            (f, k_grps, 1usize)
+        } else {
+            let kg_ps = k_grps.div_ceil(sk).div_ceil(4) * 4;
+            let eff_sk = k_grps.div_ceil(kg_ps).max(1);
+            let f = if m <= 16 {
+                if eff_sk == 1 {
+                    &self.w8_m16
+                } else {
+                    &self.w8_m16_at
+                }
+            } else if eff_sk == 1 {
+                &self.w8_m32
+            } else {
+                &self.w8_m32_at
+            };
+            (f, kg_ps, eff_sk)
+        };
+        if eff_sk > 1 {
+            s.memset_zeros(&mut y.slice_mut(0..m * w.n_out))?;
+        }
+        let gz = if m <= 16 { 1 } else { m.div_ceil(32) };
+        let cfg = LaunchConfig {
+            grid_dim: ((w.n_pad / 64) as u32, eff_sk as u32, gz as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 16384,
+        };
+        let (m_i, k_i, n_i, kg_i) = (m as i32, w.n_in as i32, w.n_out as i32, kg_ps as i32);
+        let mut lb = s.launch_builder(f);
+        lb.arg(y).arg(a_f16).arg(&w.q8).arg(&w.scales).arg(&m_i).arg(&k_i).arg(&n_i).arg(&kg_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Execute `y[m, n_out] = a_f16[m, n_in] * W^T` using canonical `TLLM-W4` Marlin `W4A16`.
+    /// Writes directly into row-major `y[m, n_out]` (no padding scratch required).
+    pub fn gemm_f16(
+        &self,
+        s: &Arc<CudaStream>,
+        y: &mut CudaSlice<f32>,
+        a_f16: &CudaSlice<u8>,
+        w: &W4Weight,
+        m: usize,
+        split_k: usize,
+    ) -> Result<()> {
+        let fam = if w.shape.lut == W4LutKind::Iq2 { &self.iq2_g16 } else { &self.fams[w.shape.lut as usize] };
+        let k_slabs = w.shape.n_in / 16;
+        let sk = split_k.max(1);
+        let (f, kt, eff_sk) = if sk == 1 {
+            let f = if m <= 16 { &fam.m16 } else { &fam.m32 };
+            (f, k_slabs, 1usize)
+        } else {
+            let kt = k_slabs.div_ceil(sk).div_ceil(8) * 8;
+            let eff_sk = k_slabs.div_ceil(kt).max(1);
+            let f = if m <= 16 {
+                if eff_sk == 1 {
+                    &fam.m16
+                } else {
+                    &fam.m16_at
+                }
+            } else if eff_sk == 1 {
+                &fam.m32
+            } else {
+                &fam.m32_at
+            };
+            (f, kt, eff_sk)
+        };
+        if eff_sk > 1 {
+            s.memset_zeros(&mut y.slice_mut(0..m * w.shape.n_out))?;
+        }
+        let gz = if m <= 16 { 1 } else { m.div_ceil(32) };
+        let cfg = LaunchConfig {
+            grid_dim: ((w.shape.n_pad / 64) as u32, eff_sk as u32, gz as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 16384,
+        };
+        let (m_i, k_i, n_i, kt_i) = (m as i32, w.shape.n_in as i32, w.shape.n_out as i32, kt as i32);
+        let mn_null: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        if let Some(mn) = w.mins.as_ref() {
+            lb.arg(y).arg(a_f16).arg(&w.q4).arg(&w.scales).arg(mn).arg(&m_i).arg(&k_i).arg(&n_i).arg(&kt_i);
+        } else {
+            lb.arg(y).arg(a_f16).arg(&w.q4).arg(&w.scales).arg(&mn_null).arg(&m_i).arg(&k_i).arg(&n_i).arg(&kt_i);
+        }
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
+
+/// Reusable canonical `TLLM-W4` / `TLLM-Compact-U8 Q4_K` / `TLLM-W8` linear dispatcher for any backend.
+/// Holds one shared `4 MiB` graph-safe `f16` activation scratch buffer.
+pub struct CanonicalLinear {
+    pub k: W4MarlinKernels,
+    a16: std::sync::Mutex<Option<CudaSlice<u8>>>,
+}
+
+impl CanonicalLinear {
+    /// Load if enabled (`TLLM_W4 != 0`) and GPU is Ampere+ (`cc >= 8.0`).
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        if !W4MarlinKernels::enabled() {
+            return Ok(None);
+        }
+        let Some(k) = W4MarlinKernels::load(ctx)? else {
+            return Ok(None);
+        };
+        let a16 = ctx.default_stream().alloc_zeros::<u8>(4 * 1024 * 1024)?;
+        Ok(Some(Self { k, a16: std::sync::Mutex::new(Some(a16)) }))
+    }
+
+    /// Repack a dense `QuantWeight` directly on GPU into `Compact-U8 Q4_K`, `TLLM-W8`, or `TLLM-W4`.
+    #[inline]
+    pub fn repack(&self, s: &Arc<CudaStream>, w: &mut crate::quant::QuantWeight) -> Result<bool> {
+        w.repack_to_w4(&self.k, s)
+    }
+
+    /// Run `y[m, n_out] = x · W^T` if `w` has been repacked; returns `Ok(false)` otherwise.
+    pub fn try_matmul(
+        &self,
+        k: &crate::ptx::Kernels,
+        w: &crate::quant::QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+    ) -> Result<bool> {
+        if w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
+            return Ok(false);
+        }
+        let stream = k.stream();
+        let m_u = m as usize;
+        let need_bytes = m_u * w.n_in * 2;
+        let mut guard = self.a16.lock().unwrap();
+        if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
+            *guard = Some(stream.alloc_zeros::<u8>(need_bytes.next_power_of_two().max(4 * 1024 * 1024))?);
+        }
+        let a16 = guard.as_mut().unwrap();
+        if let Some(act) = x_act {
+            self.k.cast_actq8_to_f16(stream, a16, act, (m_u * w.n_in) / 32)?;
+        } else {
+            self.k.cast_f32_to_f16(stream, a16, x, m_u * w.n_in)?;
+        }
+        let sk = W4MarlinKernels::default_split_k(m_u, w.n_in, w.n_out);
+        if let Some(cu8) = w.cu8.as_ref() {
+            self.k.gemm_cu8_q4k_f16(stream, y, a16, cu8, m_u, sk)?;
+        } else if let Some(w4) = w.w4.as_ref() {
+            self.k.gemm_f16(stream, y, a16, w4, m_u, sk)?;
+        } else if let Some(w8) = w.w8.as_ref() {
+            self.k.gemm_w8_f16(stream, y, a16, w8, m_u, sk)?;
+        }
+        if w.out_scale != 1.0 {
+            k.scale(y, w.out_scale, m * w.n_out as u32)?;
+        }
+        Ok(true)
+    }
+}

@@ -173,6 +173,51 @@ pub(super) fn ksigns(v: u32) -> u32 {
     (v | (p << 7)).wrapping_mul(0x0101_0101)
 }
 
+/// 7-bit sign field + parity bit in the low byte (no broadcast).
+#[inline(always)]
+pub(super) fn ksigns_byte(v: u32) -> u32 {
+    let v = v & 0x7f;
+    v | ((v.count_ones() & 1) << 7)
+}
+
+/// Conditional per-byte negate of a grid word whose bytes are in `1..=127` using 4 sign bits.
+#[inline(always)]
+pub(super) fn iq_neg_nib(g: u32, nib: u32) -> u32 {
+    let m01 = (nib & 0xf).wrapping_mul(0x0020_4081) & 0x0101_0101;
+    (g ^ m01.wrapping_mul(0xff)).wrapping_add(m01)
+}
+
+/// Apply 8-bit sign mask `sb` directly to a pair of grid words (no `vcmpne4`).
+#[inline(always)]
+pub(super) fn iq_sign_pair(g_lo: u32, g_hi: u32, sb: u32) -> (u32, u32) {
+    (iq_neg_nib(g_lo, sb), iq_neg_nib(g_hi, sb >> 4))
+}
+
+core::arch::global_asm!(".extern .shared .align 16 .b8 mmvq_iq_dyn[];");
+
+#[inline(always)]
+unsafe fn sld(tb: u32, idx: u32) -> u32 {
+    let o: u32;
+    core::arch::asm!("ld.shared.b32 {o}, [{p}];", o = out(reg32) o, p = in(reg32) tb + 4 * idx, options(readonly, nostack));
+    o
+}
+
+#[inline(always)]
+unsafe fn sld_v2(tb: u32, idx: u32) -> (u32, u32) {
+    let (a, b): (u32, u32);
+    core::arch::asm!(
+        "ld.shared.v2.b32 {{{a},{b}}}, [{p}];",
+        a = out(reg32) a, b = out(reg32) b, p = in(reg32) tb + 8 * idx,
+        options(readonly, nostack),
+    );
+    (a, b)
+}
+
+#[inline(always)]
+unsafe fn sts_u32(a: u32, v: u32) {
+    core::arch::asm!("st.shared.b32 [{a}], {v};", a = in(reg32) a, v = in(reg32) v, options(nostack));
+}
+
 /// Per-byte `!= 0` as `0xff` / `0x00` (`__vcmpne4(x, 0)`).
 #[inline(always)]
 fn vcmpne4(x: u32) -> u32 {
@@ -369,9 +414,229 @@ qtype!(TNVFP4, 64, 8, 4, 36, |w, a, iqs| {
 /// Apply the IQ sign bytes of `signs` (already `ksigns`-expanded: byte k holds sign bits) to grid word pair.
 #[inline(always)]
 pub(super) fn iq_sign_apply(g_lo: u32, g_hi: u32, signs: u32) -> (u32, u32) {
-    let m0 = vcmpne4(signs & 0x0804_0201);
-    let m1 = vcmpne4(signs & 0x8040_2010);
-    (negsel(g_lo, m0), negsel(g_hi, m1))
+    iq_sign_pair(g_lo, g_hi, signs)
+}
+
+/// Shared-memory grid-table `dot` for persistent `m = 1` IQ kernels.
+trait QS: Q {
+    const TBL: usize;
+    unsafe fn tbl_src() -> *const u32;
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32;
+}
+
+impl QS for TIQ2XXS {
+    const TBL: usize = 512;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ2XXS_GRID.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let q2 = ld2(w.add(2 + 4 * iqs as usize));
+        let aux32 = ld2(w.add(2 + 4 * (iqs + 1) as usize));
+        let ab = a.add(40 * (iqs >> 1) as usize);
+        let mut s = 0i32;
+        let mut k0 = 0u32;
+        while k0 < 8 {
+            let gi = (q2 >> (4 * k0)) & 0xff;
+            let (g0, g1) = sld_v2(tb, gi);
+            let (gl, gh) = iq_sign_pair(g0, g1, ksigns_byte(aux32 >> (7 * k0 / 2)));
+            s = dp4a(gl, aq(ab, k0), s);
+            s = dp4a(gh, aq(ab, k0 + 1), s);
+            k0 += 2;
+        }
+        let ls = ((aux32 >> 27) | 1) as i32;
+        s = s * ls / 8;
+        ldf16(w) * ad(ab) * (s as f32)
+    }
+}
+
+impl QS for TIQ2XS {
+    const TBL: usize = 1024;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ2XS_GRID.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qa = ld2(w.add(2 + 4 * iqs as usize));
+        let qb = ld2(w.add(2 + 4 * (iqs + 1) as usize));
+        let sc = ldu8(w.add(66 + (iqs >> 1) as usize));
+        let (ls0, ls1) = ((sc & 0xf) as i32, (sc >> 4) as i32);
+        let ab = a.add(40 * (iqs >> 1) as usize);
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let qq = if l0 < 4 { qa } else { qb };
+            let g = (qq >> (16 * ((l0 >> 1) & 1))) & 0xffff;
+            let (g0, g1) = sld_v2(tb, g & 0x1ff);
+            let (gl, gh) = iq_sign_pair(g0, g1, ksigns_byte(g >> 9));
+            let (u0, u1) = (aq(ab, l0), aq(ab, l0 + 1));
+            if l0 < 4 {
+                s0 = dp4a(gh, u1, dp4a(gl, u0, s0));
+            } else {
+                s1 = dp4a(gh, u1, dp4a(gl, u0, s1));
+            }
+            l0 += 2;
+        }
+        let s = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
+        ldf16(w) * ad(ab) * (s as f32)
+    }
+}
+
+impl QS for TIQ2S {
+    const TBL: usize = 2048;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ2S_GRID.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qs = ld2(w.add(2 + 4 * (iqs >> 1) as usize));
+        let qh = ldu8(w.add(66 + (iqs >> 1) as usize));
+        let sp32 = ld2(w.add(2 + 4 * (8 + (iqs >> 1)) as usize));
+        let sc = ldu8(w.add(74 + (iqs >> 1) as usize));
+        let (ls0, ls1) = ((sc & 0xf) as i32, (sc >> 4) as i32);
+        let ab = a.add(40 * (iqs >> 1) as usize);
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let gi = ((qs >> (8 * (l0 >> 1))) & 0xff) | ((qh << (8 - l0)) & 0x300);
+            let sp = (sp32 >> (8 * (l0 >> 1))) & 0xff;
+            let (g0, g1) = sld_v2(tb, gi);
+            let (gl, gh) = iq_sign_pair(g0, g1, sp);
+            let (u0, u1) = (aq(ab, l0), aq(ab, l0 + 1));
+            if l0 < 4 {
+                s0 = dp4a(gh, u1, dp4a(gl, u0, s0));
+            } else {
+                s1 = dp4a(gh, u1, dp4a(gl, u0, s1));
+            }
+            l0 += 2;
+        }
+        let s = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
+        ldf16(w) * ad(ab) * (s as f32)
+    }
+}
+
+impl QS for TIQ3XXS {
+    const TBL: usize = 256;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ3XXS_GRID.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qa = ld2(w.add(2 + 4 * iqs as usize));
+        let qb = ld2(w.add(2 + 4 * (iqs + 1) as usize));
+        let aux32 = ld2(w.add(2 + 4 * (16 + (iqs >> 1)) as usize));
+        let ab = a.add(40 * (iqs >> 1) as usize);
+        let mut s = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let q = if l0 < 4 { qa } else { qb };
+            let i0 = (q >> (8 * (l0 & 3))) & 0xff;
+            let i1 = (q >> (8 * ((l0 + 1) & 3))) & 0xff;
+            let (gl, gh) = iq_sign_pair(sld(tb, i0), sld(tb, i1), ksigns_byte(aux32 >> (7 * l0 / 2)));
+            s = dp4a(gl, aq(ab, l0), s);
+            s = dp4a(gh, aq(ab, l0 + 1), s);
+            l0 += 2;
+        }
+        let ls = (aux32 >> 28) as i32;
+        s = (ls * s + s / 2) / 2;
+        ldf16(w) * ad(ab) * (s as f32)
+    }
+}
+
+impl QS for TIQ3S {
+    const TBL: usize = 512;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ3S_GRID.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qa = ld2(w.add(2 + 4 * iqs as usize));
+        let qb = ld2(w.add(2 + 4 * (iqs + 1) as usize));
+        let qh = ldu8(w.add(66 + (iqs >> 1) as usize));
+        let sp32 = ld2(w.add(74 + 4 * (iqs >> 1) as usize));
+        let ab = a.add(40 * (iqs >> 1) as usize);
+        let mut s = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let q = if l0 < 4 { qa } else { qb };
+            let i0 = ((q >> (8 * (l0 & 3))) & 0xff) | ((qh << (8 - l0)) & 0x100);
+            let i1 = ((q >> (8 * ((l0 + 1) & 3))) & 0xff) | ((qh << (7 - l0)) & 0x100);
+            let sp = (sp32 >> (8 * (l0 >> 1))) & 0xff;
+            let (gl, gh) = iq_sign_pair(sld(tb, i0), sld(tb, i1), sp);
+            s = dp4a(gl, aq(ab, l0), s);
+            s = dp4a(gh, aq(ab, l0 + 1), s);
+            l0 += 2;
+        }
+        let sc = ldu8(w.add(106 + (iqs >> 2) as usize));
+        s *= 1 + 2 * ((sc >> ((iqs << 1) & 4)) & 0xf) as i32;
+        ldf16(w) * ad(ab) * (s as f32)
+    }
+}
+
+impl QS for TIQ1S {
+    const TBL: usize = 2048;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ1S_GRID_GPU.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qs = ld2(w.add(2 + 4 * iqs as usize));
+        let qh = ldu16(w.add(34 + 2 * iqs as usize));
+        let ab = a.add(40 * iqs as usize);
+        let mut s = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let gi = ((qs >> (8 * (l0 >> 1))) & 0xff) | (((qh >> (3 * (l0 >> 1))) & 7) << 8);
+            let g = sld(tb, gi);
+            s = dp4a(g & 0x0f0f_0f0f, aq(ab, l0), s);
+            s = dp4a((g >> 4) & 0x0f0f_0f0f, aq(ab, l0 + 1), s);
+            l0 += 2;
+        }
+        let d1q = ldf16(w) * (((qh >> 11) & 0x0e) + 1) as f32;
+        let delta = -0.875 - if qh & 0x8000 != 0 { 0.25 } else { 0.0 };
+        let dx = ad(ab);
+        d1q * (dx * (s as f32) + dx * (asum(ab) as f32) * delta)
+    }
+}
+
+impl QS for TIQ1M {
+    const TBL: usize = 2048;
+    unsafe fn tbl_src() -> *const u32 {
+        IQ1S_GRID_GPU.as_ptr()
+    }
+    #[inline(always)]
+    unsafe fn dot_smem(w: *const u8, a: *const u8, iqs: u32, tb: u32) -> f32 {
+        let qs = ld4(w.add(4 * iqs as usize));
+        let ab = a.add(40 * iqs as usize);
+        let mut si = [0i32; 2];
+        let mut sf = [0.0f32; 2];
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let qhl = ldu8(w.add(32 + (2 * iqs + (l0 >> 2)) as usize)) >> (4 * ((l0 >> 1) & 1));
+            let gi = ((qs >> (8 * (l0 >> 1))) & 0xff) | ((qhl & 7) << 8);
+            let g = sld(tb, gi);
+            let (u0, u1) = (aq(ab, l0), aq(ab, l0 + 1));
+            let k = (l0 >> 2) as usize;
+            si[k] = dp4a((g >> 4) & 0x0f0f_0f0f, u1, dp4a(g & 0x0f0f_0f0f, u0, si[k]));
+            let delta = -0.875 - if qhl & 8 != 0 { 0.25 } else { 0.0 };
+            let sy = dp4a(u1, 0x0101_0101, dp4a(u0, 0x0101_0101, 0));
+            sf[k] += delta * (sy as f32);
+            l0 += 2;
+        }
+        let sc0 = ldu16(w.add(48));
+        let sc1 = ldu16(w.add(50));
+        let sc2 = ldu16(w.add(52));
+        let sc3 = ldu16(w.add(54));
+        let scale = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+        let d = f16bits(scale) * ad(ab);
+        let scw = ldu16(w.add(48 + 2 * (iqs >> 1) as usize));
+        let tmp = scw >> (6 * (iqs & 1));
+        let c0 = (2 * (tmp & 7) + 1) as f32;
+        let c1 = (2 * ((tmp >> 3) & 7) + 1) as f32;
+        d * ((si[0] as f32 + sf[0]) * c0 + (si[1] as f32 + sf[1]) * c1)
+    }
 }
 
 qtype!(TIQ2XXS, 256, 16, 2, 66, |w, a, iqs| {
@@ -421,9 +686,7 @@ qtype!(TIQ2XS, 256, 16, 2, 74, |w, a, iqs| {
 
 #[inline(always)]
 pub(super) fn iq_sign_apply_s(g_lo: u32, g_hi: u32, sp: u32) -> (u32, u32) {
-    let m0 = vcmpne4(((sp & 0x03) << 7) | ((sp & 0x0C) << 21));
-    let m1 = vcmpne4(((sp & 0x30) << 3) | ((sp & 0xC0) << 17));
-    (negsel(g_lo, m0), negsel(g_hi, m1))
+    iq_sign_pair(g_lo, g_hi, sp)
 }
 
 qtype!(TIQ2S, 256, 16, 2, 82, |w, a, iqs| {
@@ -941,6 +1204,58 @@ unsafe fn mmvq<T: Q, const M: usize>(y: *mut f32, w: *const u8, act: *const u8, 
     mmvq_row::<T, M>(y, w.add(row as usize * rb), act, n_in, n_out, m, row);
 }
 
+/// Persistent-CTA `m = 1` IQ kernel: loads the grid table into dynamic shared memory (`mmvq_iq_dyn`)
+/// once per CTA, then loops over rows `row = blockIdx.x; row < n_out; row += gridDim.x`.
+/// Uses alternating 4-float reduction slots in `mmvq_smem` so each row needs only one `_syncthreads()`.
+#[inline(always)]
+unsafe fn mmvq_m1_smem<T: QS>(y: *mut f32, w: *const u8, act: *const u8, n_in: u32, n_out: u32) {
+    let ty = _thread_idx_y() as u32;
+    let tx = _thread_idx_x() as u32;
+    let tid = ty * 32 + tx;
+    let tb: u32;
+    core::arch::asm!("mov.u32 {0}, mmvq_iq_dyn;", out(reg32) tb);
+    let src = T::tbl_src();
+    let mut i = tid;
+    while i < T::TBL as u32 {
+        sts_u32(tb + 4 * i, *src.add(i as usize));
+        i += 128;
+    }
+    _syncthreads();
+
+    let nb = n_in / T::QK;
+    let rb = nb as usize * T::BYTES;
+    let tpb = T::QI / T::VDR;
+    let per_iter = T::VDR * 128 / T::QI;
+    let kqs = T::VDR * (tid % tpb);
+    let kbx0 = tid / tpb;
+    let sm = smem();
+    let mut row = _block_idx_x() as u32;
+    let gstride = _grid_dim_x() as u32;
+    let mut iter = 0usize;
+    while row < n_out {
+        let wrow = w.add(row as usize * rb);
+        let mut acc = 0.0f32;
+        let mut kbx = kbx0;
+        while kbx < nb {
+            let wb = wrow.add(kbx as usize * T::BYTES);
+            let kby = kbx as usize * (T::QK as usize / 32);
+            acc += T::dot_smem(wb, act.add(kby * 40), kqs, tb);
+            kbx += per_iter;
+        }
+        let s = warp_sum(acc);
+        let slot = (iter & 1) * 4;
+        if tx == 0 {
+            *sm.add(slot + ty as usize) = s;
+        }
+        _syncthreads();
+        if ty == 0 && tx == 0 {
+            *y.add(row as usize) = *sm.add(slot) + *sm.add(slot + 1) + *sm.add(slot + 2) + *sm.add(slot + 3);
+        }
+        row += gstride;
+        iter += 1;
+    }
+}
+
 /// MoE `ids` variant: grid `(n_out, n_pairs)`; pair `p` uses expert `ids[p]` (weights
 /// `w + ids[p] * expert_stride`), activation row `act_row[p]` (`ActQ8` row index) and writes
 /// `y[p * n_out + row]`.
@@ -963,6 +1278,36 @@ unsafe fn mmvq_ids<T: Q>(
     let wrow = w.add((e * expert_stride) as usize + row as usize * rb);
     let a = act.add(ar * (n_in as usize / 32) * 40);
     mmvq_row::<T, 1>(y.add(p * n_out as usize), wrow, a, n_in, n_out, 1, row);
+}
+
+macro_rules! mmvq_entries_smem {
+    ($( $t:ident => [$n1:ident, $n2:ident, $n4:ident, $n8:ident, $nid:ident] ),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $n1(y: *mut f32, w: *const u8, act: *const u8, _m: u32, n_in: u32, n_out: u32) {
+                mmvq_m1_smem::<$t>(y, w, act, n_in, n_out)
+            }
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $n2(y: *mut f32, w: *const u8, act: *const u8, m: u32, n_in: u32, n_out: u32) {
+                mmvq::<$t, 2>(y, w, act, m, n_in, n_out)
+            }
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $n4(y: *mut f32, w: *const u8, act: *const u8, m: u32, n_in: u32, n_out: u32) {
+                mmvq::<$t, 4>(y, w, act, m, n_in, n_out)
+            }
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $n8(y: *mut f32, w: *const u8, act: *const u8, m: u32, n_in: u32, n_out: u32) {
+                mmvq::<$t, 8>(y, w, act, m, n_in, n_out)
+            }
+            #[no_mangle]
+            pub unsafe extern "ptx-kernel" fn $nid(
+                y: *mut f32, w: *const u8, act: *const u8, ids: *const u32, act_rows: *const u32,
+                expert_stride: u64, n_in: u32, n_out: u32,
+            ) {
+                mmvq_ids::<$t>(y, w, act, ids, act_rows, expert_stride, n_in, n_out)
+            }
+        )*
+    };
 }
 
 macro_rules! mmvq_entries {
@@ -1005,13 +1350,6 @@ mmvq_entries! {
     TTQ10 => [mmvq_tq1_0_m1, mmvq_tq1_0_m2, mmvq_tq1_0_m4, mmvq_tq1_0_m8, mmvq_ids_tq1_0],
     TTQ20 => [mmvq_tq2_0_m1, mmvq_tq2_0_m2, mmvq_tq2_0_m4, mmvq_tq2_0_m8, mmvq_ids_tq2_0],
     TNVFP4 => [mmvq_nvfp4_m1, mmvq_nvfp4_m2, mmvq_nvfp4_m4, mmvq_nvfp4_m8, mmvq_ids_nvfp4],
-    TIQ2XXS => [mmvq_iq2_xxs_m1, mmvq_iq2_xxs_m2, mmvq_iq2_xxs_m4, mmvq_iq2_xxs_m8, mmvq_ids_iq2_xxs],
-    TIQ2XS => [mmvq_iq2_xs_m1, mmvq_iq2_xs_m2, mmvq_iq2_xs_m4, mmvq_iq2_xs_m8, mmvq_ids_iq2_xs],
-    TIQ2S => [mmvq_iq2_s_m1, mmvq_iq2_s_m2, mmvq_iq2_s_m4, mmvq_iq2_s_m8, mmvq_ids_iq2_s],
-    TIQ3XXS => [mmvq_iq3_xxs_m1, mmvq_iq3_xxs_m2, mmvq_iq3_xxs_m4, mmvq_iq3_xxs_m8, mmvq_ids_iq3_xxs],
-    TIQ3S => [mmvq_iq3_s_m1, mmvq_iq3_s_m2, mmvq_iq3_s_m4, mmvq_iq3_s_m8, mmvq_ids_iq3_s],
-    TIQ1S => [mmvq_iq1_s_m1, mmvq_iq1_s_m2, mmvq_iq1_s_m4, mmvq_iq1_s_m8, mmvq_ids_iq1_s],
-    TIQ1M => [mmvq_iq1_m_m1, mmvq_iq1_m_m2, mmvq_iq1_m_m4, mmvq_iq1_m_m8, mmvq_ids_iq1_m],
     TQ10 => [mmvq_q1_0_m1, mmvq_q1_0_m2, mmvq_q1_0_m4, mmvq_q1_0_m8, mmvq_ids_q1_0],
     TQ20 => [mmvq_q2_0_m1, mmvq_q2_0_m2, mmvq_q2_0_m4, mmvq_q2_0_m8, mmvq_ids_q2_0],
     TQ40 => [mmvq_q4_0_m1, mmvq_q4_0_m2, mmvq_q4_0_m4, mmvq_q4_0_m8, mmvq_ids_q4_0],
@@ -1020,6 +1358,16 @@ mmvq_entries! {
     TQ4K => [mmvq_q4_k_m1, mmvq_q4_k_m2, mmvq_q4_k_m4, mmvq_q4_k_m8, mmvq_ids_q4_k],
     TQ5K => [mmvq_q5_k_m1, mmvq_q5_k_m2, mmvq_q5_k_m4, mmvq_q5_k_m8, mmvq_ids_q5_k],
     TQ6K => [mmvq_q6_k_m1, mmvq_q6_k_m2, mmvq_q6_k_m4, mmvq_q6_k_m8, mmvq_ids_q6_k],
+}
+
+mmvq_entries_smem! {
+    TIQ2XXS => [mmvq_iq2_xxs_m1, mmvq_iq2_xxs_m2, mmvq_iq2_xxs_m4, mmvq_iq2_xxs_m8, mmvq_ids_iq2_xxs],
+    TIQ2XS => [mmvq_iq2_xs_m1, mmvq_iq2_xs_m2, mmvq_iq2_xs_m4, mmvq_iq2_xs_m8, mmvq_ids_iq2_xs],
+    TIQ2S => [mmvq_iq2_s_m1, mmvq_iq2_s_m2, mmvq_iq2_s_m4, mmvq_iq2_s_m8, mmvq_ids_iq2_s],
+    TIQ3XXS => [mmvq_iq3_xxs_m1, mmvq_iq3_xxs_m2, mmvq_iq3_xxs_m4, mmvq_iq3_xxs_m8, mmvq_ids_iq3_xxs],
+    TIQ3S => [mmvq_iq3_s_m1, mmvq_iq3_s_m2, mmvq_iq3_s_m4, mmvq_iq3_s_m8, mmvq_ids_iq3_s],
+    TIQ1S => [mmvq_iq1_s_m1, mmvq_iq1_s_m2, mmvq_iq1_s_m4, mmvq_iq1_s_m8, mmvq_ids_iq1_s],
+    TIQ1M => [mmvq_iq1_m_m1, mmvq_iq1_m_m2, mmvq_iq1_m_m4, mmvq_iq1_m_m8, mmvq_ids_iq1_m],
 }
 
 /// FP8 E4M3 GEMV with f32 activations (`m` columns of `x`, one weight pass): 128-bit weight loads

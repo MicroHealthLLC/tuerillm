@@ -34,4 +34,5 @@ pub mod spec;
 pub mod template;
 pub mod tokenizer;
 pub mod toolparse;
+pub mod w4w8;
 pub use tllm_gguf::{self, Gguf as GgufHandle};

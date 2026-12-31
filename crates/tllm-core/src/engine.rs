@@ -296,6 +296,11 @@ pub struct EngineStats {
     /// Speculative tokens proposed by the drafter and how many the target accepted.
     pub spec_drafted: AtomicU64,
     pub spec_accepted: AtomicU64,
+    /// Per-sequence speculative rounds scored (mean accepted length = `1 + spec_accepted / spec_rounds`).
+    pub spec_rounds: AtomicU64,
+    /// Cumulative wall time spent proposing drafts and verifying drafts (microseconds).
+    pub spec_draft_us: AtomicU64,
+    pub spec_verify_us: AtomicU64,
     /// Async (overlap) scheduling: pipelined steps, steps whose successor was already queued
     /// when they finished, and total host gap between pipelined forwards (microseconds).
     pub async_steps: AtomicU64,
@@ -565,11 +570,13 @@ fn spec_round(
             }
         }
         if !batch_reqs.is_empty() {
+            let t_d = std::time::Instant::now();
             if let Ok(got) = backend.propose_draft_batch(&batch_reqs) {
                 for (idx, d) in req_indices.into_iter().zip(got) {
                     model_drafts[idx] = d;
                 }
             }
+            st.spec_draft_us.fetch_add(t_d.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -598,9 +605,11 @@ fn spec_round(
     if drafts.iter().all(|d| d.is_empty()) {
         return SpecRound::NoDrafts;
     }
+    let t_v = std::time::Instant::now();
     let rows = match backend.verify_batch(&items, greedy) {
         Ok(r) if r.len() == items.len() && r.iter().zip(&items).all(|(r, it)| r.len() == it.tokens.len()) => r,
         other => {
+            st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
             if let Err(e) = &other {
                 tracing::warn!("batched verify failed: {e:#}");
                 exit_on_sticky_device_error("verify_batch", e);
@@ -613,6 +622,7 @@ fn spec_round(
             return SpecRound::Failed;
         }
     };
+    st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
     st.steps.fetch_add(1, Ordering::Relaxed);
     for ((it, draft), item_rows) in items.iter().zip(&drafts).zip(rows) {
         let Some(c) = seqs.get_mut(&it.seq) else { continue };
@@ -659,6 +669,7 @@ fn spec_round(
             };
             st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
             st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+            st.spec_rounds.fetch_add(1, Ordering::Relaxed);
         }
         backend.truncate_seq(it.seq, c.tokens.len() - 1);
         let generated = c.tokens.len() - c.prompt_len;
@@ -1381,9 +1392,12 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         }
                         let rem_budget = (c.req.max_tokens - (c.tokens.len() - c.prompt_len)).min(c.spec_k.max(1));
                         let mut draft = if opts.model_spec_tokens > 0 {
-                            backend
+                            let t_d = std::time::Instant::now();
+                            let d = backend
                                 .propose_draft(it.seq, &c.tokens, opts.model_spec_tokens.min(rem_budget))
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            st.spec_draft_us.fetch_add(t_d.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            d
                         } else {
                             vec![]
                         };
@@ -1403,8 +1417,10 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         verify_in.extend_from_slice(&draft);
 
                         if use_greedy_spec {
+                            let t_v = std::time::Instant::now();
                             match backend.verify_draft_greedy(it.seq, base_len - 1, &verify_in, &btable) {
                                 Ok(v_toks) if v_toks.len() == verify_in.len() => {
+                                    st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
                                     st.steps.fetch_add(1, Ordering::Relaxed);
                                     let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
                                     let mut all_matched = true;
@@ -1441,11 +1457,13 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                     };
                                     st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
                                     st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+                                    st.spec_rounds.fetch_add(1, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
                                 }
                                 other => {
+                                    st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
                                     if let Err(e) = &other {
                                         exit_on_sticky_device_error("verify_draft", e);
                                     }
@@ -1455,8 +1473,10 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                 }
                             }
                         } else {
+                            let t_v = std::time::Instant::now();
                             match backend.verify_draft(it.seq, base_len - 1, &verify_in, &btable) {
                                 Ok(mut v_rows) if v_rows.len() == verify_in.len() => {
+                                    st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
                                     st.steps.fetch_add(1, Ordering::Relaxed);
                                     let mut emitted_spec = Vec::with_capacity(draft.len() + 1);
                                     let mut all_matched = true;
@@ -1503,11 +1523,13 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                     };
                                     st.spec_drafted.fetch_add(draft.len() as u64, Ordering::Relaxed);
                                     st.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+                                    st.spec_rounds.fetch_add(1, Ordering::Relaxed);
                                     backend.truncate_seq(it.seq, c.tokens.len() - 1);
                                     stop = c.tokens.last().is_some_and(|t| c.req.stop_token_ids.contains(t));
                                     spec_rounds += 1;
                                 }
                                 other => {
+                                    st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
                                     if let Err(e) = &other {
                                         exit_on_sticky_device_error("verify_draft", e);
                                     }

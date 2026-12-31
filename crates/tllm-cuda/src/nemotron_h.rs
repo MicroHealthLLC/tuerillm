@@ -1115,6 +1115,9 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
                     n_in: raw.n_in,
                     n_out: raw.n_out,
                     out_scale: 1.0,
+                    w4: None,
+                    w8: None,
+                    cu8: None,
                 });
             }
             // No GPU kernel and a width Q8_0 cannot take: expand to F32.
@@ -1135,11 +1138,23 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
             n_in: raw.n_in,
             n_out: raw.n_out,
             out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
         });
     }
     let q = to_q8_0(raw, mx)?;
     let ty = if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
-    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out, out_scale: 1.0 })
+    Ok(QuantWeight {
+        bytes: upload_bytes(s, &q)?,
+        ty,
+        n_in: raw.n_in,
+        n_out: raw.n_out,
+        out_scale: 1.0,
+        w4: None,
+        w8: None,
+        cu8: None,
+    })
 }
 
 /// Widest dense projection input the fragment kernels take (sizes the shared activation scratch).

@@ -1,0 +1,125 @@
+#version 450
+/*
+ * TLLM-W4 Canonical Compute Kernel for Intel Arc/Xe2 + AMD Vulkan (`SPIR-V`).
+ *
+ * Shares the exact `W4` (group=32 + LutKind) contract from `kernels/common/w4_w8_spec.h`.
+ * Set `-DTLLM_USE_COOP_MAT=1` when building the `VK_KHR_cooperative_matrix` tile variant
+ * for Intel XMX / AMD RDNA3+ WMMA (`M >= 8`).
+ *
+ * Build:
+ *   glslangValidator -V --target-env vulkan1.3 tllm_w4_w8.comp -o tllm_w4_w8.gemv.spv
+ *   glslangValidator -V --target-env vulkan1.3 -DTLLM_USE_COOP_MAT=1 tllm_w4_w8.comp -o tllm_w4_w8.coop.spv
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef TLLM_USE_COOP_MAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer OutBuf { float out_y[]; };
+layout(set = 0, binding = 1) readonly  buffer ABuf   { float16_t A[]; };
+layout(set = 0, binding = 2) readonly  buffer Q4Buf  { uint Q4[]; };
+layout(set = 0, binding = 3) readonly  buffer SBuf   { float16_t S[]; };
+layout(set = 0, binding = 4) readonly  buffer MnBuf  { float16_t MN[]; };
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint K;
+    uint N;
+    uint lut_kind;
+    uint has_min;
+} p;
+
+const float LUT_IQ3XXS[16] = float[16](-62,-52,-44,-36,-28,-20,-12,-4, 4,12,20,28,36,44,52,62);
+const float LUT_IQ4NL[16]  = float[16](-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113);
+const float LUT_IQ2[16]    = float[16](-43,-25,-8, 8,25,43, 0,0, 0,0,0,0, 0,0,0,0);
+const float LUT_MXFP4[16]  = float[16](0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12);
+
+float deq_w4(uint q, float sc, float mn) {
+    if (p.lut_kind == 0u) return float(int(q) * 2 - 15) * sc;
+    if (p.lut_kind == 1u) return float(int(q) - 8) * sc;
+    if (p.lut_kind == 2u) return float(q) * sc + mn;
+    if (p.lut_kind == 3u) return LUT_IQ3XXS[q] * sc;
+    if (p.lut_kind == 4u) return LUT_IQ4NL[q] * sc;
+    if (p.lut_kind == 5u) return LUT_IQ2[q] * sc;
+    return LUT_MXFP4[q] * sc;
+}
+
+#ifdef TLLM_USE_COOP_MAT
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+shared float16_t shA[16 * 16];
+shared float16_t shB[16 * 16];
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 16u;
+    uint n0 = gl_WorkGroupID.x * 16u;
+    uint tid = gl_LocalInvocationID.x;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint k_tiles = p.K >> 4;
+    for (uint kt = 0u; kt < k_tiles; ++kt) {
+        uint k0 = kt << 4;
+        uint g  = kt >> 1;
+        for (uint i = tid; i < 256u; i += 32u) {
+            uint r = i >> 4, c = i & 15u;
+            shA[i] = (m0 + r < p.M && k0 + c < p.K) ? A[(m0 + r) * p.K + k0 + c] : float16_t(0.0);
+        }
+        {
+            uint w = tid >> 4;
+            uint n = tid & 15u;
+            uint row = n0 + n;
+            uint q_base = row * (p.K >> 3) + (kt << 1) + w;
+            float sc = (row < p.N) ? float(S[row * (p.K >> 5) + g]) : 0.0;
+            float mn = (row < p.N && p.has_min != 0u) ? float(MN[row * (p.K >> 5) + g]) : 0.0;
+            uint ww = (row < p.N) ? Q4[q_base] : 0u;
+            for (uint b = 0u; b < 8u; ++b) {
+                shB[(w * 8u + b) * 16u + n] = float16_t(deq_w4((ww >> (b * 4u)) & 0xFu, sc, mn));
+            }
+        }
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matA, shA, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, shB, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(matA, matB, acc);
+        barrier();
+    }
+    coopMatStore(acc, out_y, m0 * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+}
+#else
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.N) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint k_groups = p.K >> 5;
+    uint q_words = p.K >> 3;
+    uint q_base = row * q_words;
+    uint s_base = row * k_groups;
+
+    for (uint m = 0u; m < p.M; ++m) {
+        uint a_base = m * p.K;
+        float acc = 0.0;
+        for (uint g = lane; g < k_groups; g += 32u) {
+            float sc = float(S[s_base + g]);
+            float mn = (p.has_min != 0u) ? float(MN[s_base + g]) : 0.0;
+            uint ak = a_base + (g << 5);
+            uint qb = q_base + (g << 2);
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                uint ww = Q4[qb + wi];
+                for (uint i = 0u; i < 8u; ++i) {
+                    acc += float(A[ak + wi * 8u + i]) * deq_w4((ww >> (i * 4u)) & 0xFu, sc, mn);
+                }
+            }
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            out_y[m * p.N + row] = sum;
+        }
+    }
+}
+#endif

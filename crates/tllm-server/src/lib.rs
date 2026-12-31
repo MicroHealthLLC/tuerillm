@@ -553,7 +553,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ =
         writeln!(o, "# TYPE tuerillm_uptime_seconds gauge\ntuerillm_uptime_seconds {}", st.started.elapsed().as_secs());
-    let metrics: [(&str, &str, StatFn); 13] = [
+    let metrics: [(&str, &str, StatFn); 16] = [
         ("tuerillm_running_sequences", "gauge", |s| s.running.load(Ordering::Relaxed)),
         ("tuerillm_waiting_sequences", "gauge", |s| s.waiting.load(Ordering::Relaxed)),
         ("tuerillm_prompt_tokens_total", "counter", |s| s.prompt_tokens.load(Ordering::Relaxed)),
@@ -564,6 +564,9 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         ("tuerillm_kv_cache_usage_ratio", "gauge", |s| s.kv_usage_permille.load(Ordering::Relaxed)),
         ("tuerillm_spec_draft_tokens_total", "counter", |s| s.spec_drafted.load(Ordering::Relaxed)),
         ("tuerillm_spec_accepted_tokens_total", "counter", |s| s.spec_accepted.load(Ordering::Relaxed)),
+        ("tuerillm_spec_rounds_total", "counter", |s| s.spec_rounds.load(Ordering::Relaxed)),
+        ("tuerillm_spec_draft_microseconds_total", "counter", |s| s.spec_draft_us.load(Ordering::Relaxed)),
+        ("tuerillm_spec_verify_microseconds_total", "counter", |s| s.spec_verify_us.load(Ordering::Relaxed)),
         ("tuerillm_async_steps_total", "counter", |s| s.async_steps.load(Ordering::Relaxed)),
         ("tuerillm_async_overlapped_steps_total", "counter", |s| s.overlap_steps.load(Ordering::Relaxed)),
         ("tuerillm_async_gpu_gap_microseconds_total", "counter", |s| s.gpu_gap_us.load(Ordering::Relaxed)),
@@ -579,6 +582,15 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
                     let _ = writeln!(o, "{name}{{model=\"{m}\",replica=\"{i}\"}} {v}");
                 }
             }
+        }
+    }
+    let _ = writeln!(o, "# TYPE tuerillm_spec_mean_accepted_length gauge");
+    for (m, rt) in &st.models {
+        for (i, r) in rt.replicas.iter().enumerate() {
+            let rounds = r.stats.spec_rounds.load(Ordering::Relaxed);
+            let accepted = r.stats.spec_accepted.load(Ordering::Relaxed);
+            let mean = if rounds > 0 { 1.0 + accepted as f64 / rounds as f64 } else { 0.0 };
+            let _ = writeln!(o, "tuerillm_spec_mean_accepted_length{{model=\"{m}\",replica=\"{i}\"}} {mean:.3}");
         }
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], o).into_response()

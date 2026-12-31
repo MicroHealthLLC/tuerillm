@@ -128,8 +128,8 @@ impl MQ for MIQ2XXS {
         while j < 2 {
             let grp = gs + 2 * j;
             let gi = (ix >> (8 * grp)) & 0xff;
-            let sb = ksigns(aux >> (7 * grp)) & 0xff;
-            a[j as usize] = neg(lds(tb + 4 * (gi * 2 + h)), smask(sb, h));
+            let sb = ksigns_byte(aux >> (7 * grp));
+            a[j as usize] = iq_neg_nib(lds(tb + 4 * (gi * 2 + h)), sb >> (4 * h));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -155,8 +155,8 @@ impl MQ for MIQ2XS {
         while j < 2 {
             let grp = gs + 2 * j;
             let v = s16(p + 2 + (4 * ib + grp) * 2);
-            let sb = ksigns(v >> 9) & 0xff;
-            a[j as usize] = neg(lds(tb + 4 * ((v & 511) * 2 + h)), smask(sb, h));
+            let sb = ksigns_byte(v >> 9);
+            a[j as usize] = iq_neg_nib(lds(tb + 4 * ((v & 511) * 2 + h)), sb >> (4 * h));
             j += 1;
         }
         Frag { a, s, mn: 0.0 }
@@ -185,7 +185,7 @@ impl MQ for MIQ2S {
             let qs = s8(p + 2 + 4 * ib + grp);
             let sb = s8(p + 34 + 4 * ib + grp);
             let gi = qs | ((qh << (8 - 2 * grp)) & 0x300);
-            a[j as usize] = neg(lds(tb + 4 * (gi * 2 + h)), smask(sb, h));
+            a[j as usize] = iq_neg_nib(lds(tb + 4 * (gi * 2 + h)), sb >> (4 * h));
             j += 1;
         }
         Frag { a, s, mn: 0.0 }
@@ -208,8 +208,8 @@ impl MQ for MIQ3XXS {
         while j < 2 {
             let w = t + 4 * j;
             let idx = s8(p + 2 + 8 * ib + w);
-            let sb = ksigns(aux >> (7 * (w >> 1))) & 0xff;
-            a[j as usize] = neg(lds(tb + 4 * (idx)), smask(sb, w & 1));
+            let sb = ksigns_byte(aux >> (7 * (w >> 1)));
+            a[j as usize] = iq_neg_nib(lds(tb + 4 * (idx)), sb >> (4 * (w & 1)));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -234,7 +234,7 @@ impl MQ for MIQ3S {
             let w = t + 4 * j;
             let idx = s8(p + 2 + 8 * ib + w) | ((qh << (8 - w)) & 0x100);
             let sb = s8(p + 74 + 4 * ib + (w >> 1));
-            a[j as usize] = neg(lds(tb + 4 * (idx)), smask(sb, w & 1));
+            a[j as usize] = iq_neg_nib(lds(tb + 4 * (idx)), sb >> (4 * (w & 1)));
             j += 1;
         }
         Frag { a, s: [s, s], mn: 0.0 }
@@ -502,10 +502,8 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
         macro_rules! sbody {
             ($sb:expr) => {{
                 let sb: u32 = $sb;
-            let fa = T::frag(pa, sb, t, tb);
+                let fa = T::frag(pa, sb, t, tb);
                 let fb = T::frag(pb, sb, t, tb);
-                // Issue the MMAs of all `NT` token tiles first, then run the epilogues, so the tensor-core latency of
-                // one tile overlaps the loads / MMAs of the next instead of serializing tile after tile.
                 let mut xl = [[0i32; 4]; NT];
                 let mut xh = [[0i32; 4]; NT];
                 macro_rules! mma_tile {
@@ -539,7 +537,10 @@ unsafe fn mmq<T: MQ, const NT: usize>(y: *mut f32, w: *const u8, act: *const u8,
                             r[3] += (da1 * fb.s[0]) * unmagic(x[3]);
                         }
                         if T::HAS_MIN {
-                            let (s0, s1) = (unmagic(lds(pd + 4) as i32 + MAGIC) * da0, unmagic(lds(pd + ARS + 4) as i32 + MAGIC) * da1);
+                            let (s0, s1) = (
+                                unmagic(lds(pd + 4) as i32 + MAGIC) * da0,
+                                unmagic(lds(pd + ARS + 4) as i32 + MAGIC) * da1,
+                            );
                             r[0] -= s0 * fa.mn;
                             r[1] -= s1 * fa.mn;
                             r[2] -= s0 * fb.mn;

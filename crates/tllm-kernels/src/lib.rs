@@ -33,6 +33,9 @@ mod kernels {
     /// Native `dp4a` decode GEMV (`mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>`) for the non-Q4_K-family GGUF types.
     mod mmvq;
 
+    /// Lossless split-plane repacking and zero-LUT fast kernels for `IQ3_S` / `IQ3_XXS` / `IQ2_*`.
+    mod iq_repack;
+
     /// Multi-column (`m = 2..16`) decode-once `mmvq` for the IQ1/IQ2/IQ3/IQ4_XS types (`mmvqm_<type>_m{2,4,8,16}`).
     mod mmvq_mc;
 

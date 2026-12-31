@@ -4641,6 +4641,9 @@ mod tests {
                         n_in,
                         n_out,
                         out_scale: 1.0,
+                        w4: None,
+                        w8: None,
+                        cu8: None,
                     });
                 }
                 (ws, deq)
@@ -4767,6 +4770,9 @@ mod tests {
                     n_in,
                     n_out,
                     out_scale: 1.0,
+                    w4: None,
+                    w8: None,
+                    cu8: None,
                 })
                 .collect();
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();

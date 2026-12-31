@@ -1075,7 +1075,7 @@ impl Dflash2Draft {
                 ffn_conv_proj: qw(&format!("{p}.ffn_conv_proj.weight"))?,
             });
         }
-        let fc = qw("fc.weight")?;
+        let mut fc = qw("fc.weight")?;
         if fc.n_in != cfg.target_layers.len() * cfg.hidden {
             bail!("dflash fc n_in {} != target_layers {} * hidden {}", fc.n_in, cfg.target_layers.len(), cfg.hidden);
         }
@@ -1120,6 +1120,74 @@ impl Dflash2Draft {
         };
         s.synchronize()?;
         let mmvq = crate::glimmer_tp::GlimMmvq::load(ctx)?;
+        if let Some(w4k) = mmvq.as_ref().and_then(|m| m.w4k_ref()) {
+            let t0 = std::time::Instant::now();
+            let mut n_rep = 0usize;
+            if std::env::var("TLLM_DFLASH_W4").map_or(true, |v| v != "0") {
+                if fc.repack_to_w4(w4k, &s)? {
+                    n_rep += 1;
+                }
+                for bw in &mut blocks {
+                    if let Some(w) = &mut bw.wqkv {
+                        if w.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                    } else if let Some(w) = &mut bw.wq {
+                        if w.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                    }
+                    if let Some(w) = &mut bw.wkv {
+                        if w.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                    } else {
+                        if bw.wk.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                        if bw.wv.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                    }
+                    if bw.wo.repack_to_w4(w4k, &s)? {
+                        n_rep += 1;
+                    }
+                    if bw.attn_conv_proj.repack_to_w4(w4k, &s)? {
+                        n_rep += 1;
+                    }
+                    if let Some(w) = &mut bw.w_gate_up {
+                        if w.repack_to_w4(w4k, &s)? {
+                            n_rep += 1;
+                        }
+                    } else {
+                        if let Some(w) = &mut bw.ffn_gate {
+                            if w.repack_to_w4(w4k, &s)? {
+                                n_rep += 1;
+                            }
+                        }
+                        if let Some(w) = &mut bw.ffn_up {
+                            if w.repack_to_w4(w4k, &s)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    if bw.ffn_down.repack_to_w4(w4k, &s)? {
+                        n_rep += 1;
+                    }
+                    if bw.ffn_conv_proj.repack_to_w4(w4k, &s)? {
+                        n_rep += 1;
+                    }
+                }
+                s.synchronize()?;
+                if n_rep > 0 {
+                    tracing::info!(
+                        repacked = n_rep,
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "DFlash2: canonical TLLM-W4/Compact-U8/W8 repack complete"
+                    );
+                }
+            }
+        }
         Ok(Self {
             mmvq,
             cfg,
@@ -1342,13 +1410,13 @@ impl Dflash2Draft {
         }
         let (cos, sin) = (s.clone_htod(&cos)?, s.clone_htod(&sin)?);
         let mut x = s.alloc_zeros::<f32>(m * h)?;
-        self.fc.matmul(k, &mut x, feats, None, mu)?;
+        qmm(k, self.mmvq.as_ref(), &self.fc, &mut x, feats, None, mu)?;
         k.rms_norm_inplace(&mut x, &self.enc_output_norm, c.eps, mu, h as u32)?;
         let mut kb = s.alloc_zeros::<f32>(m * per)?;
         let mut vb = s.alloc_zeros::<f32>(m * per)?;
         for (il, bw) in self.blocks.iter().enumerate() {
-            bw.wk.matmul(k, &mut kb, &x, None, mu)?;
-            bw.wv.matmul(k, &mut vb, &x, None, mu)?;
+            qmm(k, self.mmvq.as_ref(), &bw.wk, &mut kb, &x, None, mu)?;
+            qmm(k, self.mmvq.as_ref(), &bw.wv, &mut vb, &x, None, mu)?;
             k.rms_norm_inplace(&mut kb, &bw.k_norm, c.eps, mu * nkv as u32, hd as u32)?;
             if c.rope_layers[il] {
                 k.rope_neox(&mut kb, &cos, &sin, mu, nkv as u32, hd as u32)?;

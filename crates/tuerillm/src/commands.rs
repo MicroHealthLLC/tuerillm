@@ -858,8 +858,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     let eff_kv_norm = tllm_core::config::normalize_kv_cache_dtype(eff_kv_dtype);
                     let eff_isq = if m.isq.is_empty() { c.engine.isq.as_str() } else { m.isq.as_str() };
                     let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
-                        let dp = Path::new(&c.engine.spec_draft_model);
-                        dp.is_file().then(|| dp.to_path_buf())
+                        let raw = &c.engine.spec_draft_model;
+                        let expanded = raw
+                            .strip_prefix("~/")
+                            .and_then(|rest| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)))
+                            .unwrap_or_else(|| PathBuf::from(raw));
+                        expanded.is_file().then_some(expanded)
                     } else {
                         None
                     };
@@ -953,8 +957,12 @@ pub async fn serve(explicit: Option<&Path>, a: ServeArgs) -> Result<()> {
                     tllm_core::config::normalize_speculative_mode(&c.engine.speculative)
                 };
                 let explicit_draft = if !c.engine.spec_draft_model.is_empty() {
-                    let dp = Path::new(&c.engine.spec_draft_model);
-                    dp.is_file().then(|| dp.to_path_buf())
+                    let raw = &c.engine.spec_draft_model;
+                    let expanded = raw
+                        .strip_prefix("~/")
+                        .and_then(|rest| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)))
+                        .unwrap_or_else(|| PathBuf::from(raw));
+                    expanded.is_file().then_some(expanded)
                 } else {
                     None
                 };

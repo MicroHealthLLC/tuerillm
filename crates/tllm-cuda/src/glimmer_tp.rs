@@ -71,6 +71,10 @@ pub struct GlimMmvq {
     part: Option<CudaSlice<f32>>,
     /// Fragment-ordered activation scratch for the `_rp` int8 tensor-core GEMVs (`actq8_repack_mma_f32`).
     xrp: std::sync::Mutex<Option<CudaSlice<u8>>>,
+    /// Optional `nvcc`-compiled canonical `TLLM-W4` Marlin W4A16 engine (`TLLM_W4=0` disables).
+    w4k: Option<crate::w4_marlin::W4MarlinKernels>,
+    /// Preallocated `f16` activation scratch (`4 MiB`) for `TLLM-W4` (graph-safe at `m <= 64`).
+    w4_a16: std::sync::Mutex<Option<CudaSlice<u8>>>,
     min_m: u32,
     num_sms: u32,
 }
@@ -269,6 +273,18 @@ impl GlimMmvq {
         } else {
             None
         };
+        let w4k = if crate::w4_marlin::W4MarlinKernels::enabled() && major >= 8 {
+            match crate::w4_marlin::W4MarlinKernels::load(ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("TLLM-W4 Marlin PTX failed to load ({e}); falling back to legacy kernels");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let w4_a16 = if w4k.is_some() { Some(ctx.default_stream().alloc_zeros::<u8>(4 * 1024 * 1024)?) } else { None };
         Ok(Some(Self {
             fns,
             sk,
@@ -281,9 +297,61 @@ impl GlimMmvq {
             kq_f16,
             part,
             xrp: std::sync::Mutex::new(xrp),
+            w4k,
+            w4_a16: std::sync::Mutex::new(w4_a16),
             min_m,
             num_sms,
         }))
+    }
+
+    /// True when the canonical `TLLM-W4` Marlin engine is loaded.
+    pub fn has_w4(&self) -> bool {
+        self.w4k.is_some()
+    }
+
+    /// Borrow the loaded `W4MarlinKernels` engine (for drafter / sibling repack).
+    pub(crate) fn w4k_ref(&self) -> Option<&crate::w4_marlin::W4MarlinKernels> {
+        self.w4k.as_ref()
+    }
+
+    /// Execute `y[m, n_out] = x · W^T` through `TLLM-W4` or `TLLM-W8` when `w` has been repacked.
+    /// Zero-churn bridge: reads `ActQ8` if supplied (never touches stale `normed`), else `f32`.
+    pub fn gemm_w4(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: u32,
+    ) -> Result<bool> {
+        let Some(w4k) = self.w4k.as_ref() else {
+            return Ok(false);
+        };
+        if w.w4.is_none() && w.w8.is_none() && w.cu8.is_none() {
+            return Ok(false);
+        }
+        let m_u = m as usize;
+        let need_bytes = m_u * w.n_in * 2;
+        let mut guard = self.w4_a16.lock().unwrap();
+        if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
+            *guard = Some(stream.alloc_zeros::<u8>(need_bytes.next_power_of_two().max(4 * 1024 * 1024))?);
+        }
+        let a16 = guard.as_mut().unwrap();
+        if let Some(act) = x_act {
+            w4k.cast_actq8_to_f16(stream, a16, act, (m_u * w.n_in) / 32)?;
+        } else {
+            w4k.cast_f32_to_f16(stream, a16, x, m_u * w.n_in)?;
+        }
+        let sk = crate::w4_marlin::W4MarlinKernels::default_split_k(m_u, w.n_in, w.n_out);
+        if let Some(cu8) = w.cu8.as_ref() {
+            w4k.gemm_cu8_q4k_f16(stream, y, a16, cu8, m_u, sk)?;
+        } else if let Some(w4) = w.w4.as_ref() {
+            w4k.gemm_f16(stream, y, a16, w4, m_u, sk)?;
+        } else if let Some(w8) = w.w8.as_ref() {
+            w4k.gemm_w8_f16(stream, y, a16, w8, m_u, sk)?;
+        }
+        Ok(true)
     }
 
     /// True when the tensor-core split-K kernels are loaded.
@@ -1027,6 +1095,14 @@ pub(crate) fn qmm(
     x_act: Option<&CudaSlice<u8>>,
     m: u32,
 ) -> Result<()> {
+    if let (Some(mv), true) = (mv, w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) {
+        if mv.gemm_w4(k.stream(), w, y, x, x_act, m)? {
+            if w.out_scale != 1.0 {
+                k.scale(y, w.out_scale, m * w.n_out as u32)?;
+            }
+            return Ok(());
+        }
+    }
     if let (Some(mv), Some(act)) = (mv, x_act) {
         if w.ty == tllm_gguf::GgmlType::Q8_0 {
             if mv.gemv(k.stream(), y, &w.bytes, act, m, w.n_in as u32, w.n_out as u32)? {
@@ -1048,6 +1124,9 @@ pub(crate) fn qmm(
 /// `TLLM_GLIM_ACT_GATE=0` restores the previous (unconditional `uses_dp4a`) behavior.
 #[inline]
 pub(crate) fn act_q8_ok(w: &QuantWeight, mv: Option<&GlimMmvq>, m: u32) -> bool {
+    if (w.w4.is_some() || w.w8.is_some() || w.cu8.is_some()) && mv.is_some_and(GlimMmvq::has_w4) {
+        return w.n_in.is_multiple_of(32);
+    }
     static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*GATE.get_or_init(|| std::env::var("TLLM_GLIM_ACT_GATE").map_or(true, |v| v != "0")) {
         return w.uses_dp4a();
@@ -1446,7 +1525,7 @@ fn run_shard_lm_head_sampled(
             k.rms_norm(&mut b.normed, src_x, out_norm, cfg.eps, 1, hu)?;
             None
         };
-        out_w.matmul(k, &mut b.logits_1, &b.normed, act, 1)?;
+        qmm(k, mv, out_w, &mut b.logits_1, &b.normed, act, 1)?;
         if (cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             k.scale(&mut b.logits_1, cfg.logit_scale, vocab_sh as u32)?;
         }
@@ -3222,7 +3301,13 @@ fn dflash_head_dev(
     let use_q8_bcast = normed_act.is_some_and(|a| a.len() >= rows * act_row_bytes)
         && n_eff <= 32
         && h.is_multiple_of(32)
-        && output.iter().all(|w| w.ty == tllm_gguf::GgmlType::Q8_0 || w.ty == tllm_gguf::GgmlType::MXFP4);
+        && output.iter().all(|w| {
+            w.ty == tllm_gguf::GgmlType::Q8_0
+                || w.ty == tllm_gguf::GgmlType::MXFP4
+                || w.w4.is_some()
+                || w.w8.is_some()
+                || w.cu8.is_some()
+        });
     let s0 = &tp.streams[0];
     tp.ctxs[0].bind_to_thread()?;
     let ctx0 = tp.ctxs[0].cu_ctx();
@@ -3608,7 +3693,7 @@ impl MuseGlimmerTpBackend {
         }
         let output_norm = f32_rep("output_norm.weight")?;
         let lm_name = if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" };
-        let output: Vec<QuantWeight> = (0..world)
+        let mut output: Vec<QuantWeight> = (0..world)
             .map(|gi| {
                 QuantWeight::load_2d_col_shard(&g, &tp.streams[gi], lm_name, IsqMode::None, gi * vocab_sh, vocab_sh)
             })
@@ -3649,7 +3734,103 @@ impl MuseGlimmerTpBackend {
             })
             .collect::<Result<Vec<_>>>()?;
         if let Some(Some(mv)) = mmvq.first() {
-            tracing::info!(tensor_cores = mv.has_sk(), "glimmer-tp: small-m verify/draft GEMMs (glim_mmvq) loaded");
+            tracing::info!(
+                tensor_cores = mv.has_sk(),
+                w4_marlin = mv.has_w4(),
+                "glimmer-tp: small-m verify/draft GEMMs (glim_mmvq) loaded"
+            );
+        }
+        // Auto-repack supported 2/3/4-bit weights directly on GPU into canonical `TLLM-W4`
+        // when free VRAM comfortably covers the expansion (+3 GiB headroom for DFlash + KV pool).
+        for gi in 0..world {
+            let Some(w4k) = mmvq[gi].as_ref().and_then(|m| m.w4k.as_ref()) else { continue };
+            tp.ctxs[gi].bind_to_thread()?;
+            let free = tp.ctxs[gi].mem_get_info().map(|(f, _)| f).unwrap_or(0);
+            let mut extra = output[gi].w4_extra_bytes();
+            for lw in &layers[gi] {
+                extra += match &lw.qkvg {
+                    GlimmerQkvg::Fused(w) => w.w4_extra_bytes(),
+                    GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                        wq.w4_extra_bytes() + wk.w4_extra_bytes() + wv.w4_extra_bytes() + attn_gate.w4_extra_bytes()
+                    }
+                };
+                extra += lw.wo.w4_extra_bytes();
+                extra += match &lw.ffn {
+                    GlimmerFfn::Fused(w) => w.w4_extra_bytes(),
+                    GlimmerFfn::Split { gate, up } => gate.w4_extra_bytes() + up.w4_extra_bytes(),
+                };
+                extra += lw.ffn_down.w4_extra_bytes();
+                if let Some(vr) = &lw.vres {
+                    extra += vr.wv.w4_extra_bytes();
+                }
+            }
+            if free > extra.saturating_add(3 << 30) {
+                let s = &tp.streams[gi];
+                let t0 = std::time::Instant::now();
+                let mut n_rep = 0usize;
+                if output[gi].repack_to_w4(w4k, s)? {
+                    n_rep += 1;
+                }
+                for lw in &mut layers[gi] {
+                    match &mut lw.qkvg {
+                        GlimmerQkvg::Fused(w) => {
+                            if w.repack_to_w4(w4k, s)? {
+                                n_rep += 1;
+                            }
+                        }
+                        GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                            for w in [wq, wk, wv, attn_gate] {
+                                if w.repack_to_w4(w4k, s)? {
+                                    n_rep += 1;
+                                }
+                            }
+                        }
+                    }
+                    if lw.wo.repack_to_w4(w4k, s)? {
+                        n_rep += 1;
+                    }
+                    match &mut lw.ffn {
+                        GlimmerFfn::Fused(w) => {
+                            if w.repack_to_w4(w4k, s)? {
+                                n_rep += 1;
+                            }
+                        }
+                        GlimmerFfn::Split { gate, up } => {
+                            if gate.repack_to_w4(w4k, s)? {
+                                n_rep += 1;
+                            }
+                            if up.repack_to_w4(w4k, s)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    if lw.ffn_down.repack_to_w4(w4k, s)? {
+                        n_rep += 1;
+                    }
+                    if let Some(vr) = &mut lw.vres {
+                        if vr.wv.repack_to_w4(w4k, s)? {
+                            n_rep += 1;
+                        }
+                    }
+                }
+                s.synchronize()?;
+                if n_rep > 0 {
+                    tracing::info!(
+                        gpu = gi,
+                        repacked = n_rep,
+                        extra_mb = extra / (1024 * 1024),
+                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                        "glimmer-tp: canonical TLLM-W4 Marlin repack complete"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    gpu = gi,
+                    free_mb = free / (1024 * 1024),
+                    need_extra_mb = extra / (1024 * 1024),
+                    "glimmer-tp: skipping TLLM-W4 repack (low free VRAM)"
+                );
+            }
         }
 
         Ok(MuseGlimmerTpBackend {
@@ -7457,6 +7638,9 @@ mod tests {
                 n_out: vocab_full,
                 ty: GgmlType::Q8_0,
                 out_scale: 1.0,
+                w4: None,
+                w8: None,
+                cu8: None,
             };
             let lm_w = QuantWeight {
                 bytes: s.alloc_zeros::<u8>(vocab_sh * (h / 32) * 34 + 16)?,
@@ -7464,6 +7648,9 @@ mod tests {
                 n_out: vocab_sh,
                 ty: GgmlType::Q8_0,
                 out_scale: 1.0,
+                w4: None,
+                w8: None,
+                cu8: None,
             };
             let spec_k = SpecK::load(&ctx).expect("SpecK");
             let top_k = dc.selector_top_k;

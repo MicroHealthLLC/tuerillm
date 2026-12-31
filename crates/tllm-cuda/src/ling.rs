@@ -383,6 +383,7 @@ struct MlaW {
     proj: MlaProj,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Mix {
     Kda(KdaW),
     Mla(MlaW),

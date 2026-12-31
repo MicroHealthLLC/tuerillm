@@ -66,6 +66,9 @@ impl PreQuantizedHost {
             n_in: self.n_in,
             n_out: self.n_out,
             out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
         })
     }
 }
@@ -135,6 +138,15 @@ pub struct QuantWeight {
     /// `weight_scale_2` / `weight_global_scale`). Fused kernels that bypass [`QuantWeight::matmul`] must
     /// check [`QuantWeight::has_out_scale`].
     pub out_scale: f32,
+    /// Optional canonical `TLLM-W4` Marlin-tiled representation (`kernels/cuda/tllm_w4_marlin.cu`).
+    /// When present, raw `bytes` is shrunk to a 16-byte stub to avoid double-buffering VRAM.
+    pub w4: Option<Box<crate::w4_marlin::W4Weight>>,
+    /// Optional canonical `TLLM-W8` Tensor-Core representation (`kernels/cuda/tllm_w8.cu`, `1.00×` `Q8_0`).
+    /// When present, raw `bytes` is shrunk to a 16-byte stub to avoid double-buffering VRAM.
+    pub w8: Option<Box<crate::w4_marlin::W8Weight>>,
+    /// Optional `TLLM-Compact-U8 Q4_K` representation (`kernels/cuda/tllm_compact_q4k.cu`, `1.028×`).
+    /// When present, raw `bytes` is shrunk to a 16-byte stub to avoid double-buffering VRAM.
+    pub cu8: Option<Box<crate::w4_marlin::Cu8Q4kWeight>>,
 }
 
 impl QuantWeight {
@@ -315,7 +327,7 @@ impl QuantWeight {
             stream.memcpy_dtod(&p.bytes.slice(0..nb), &mut dst.slice_mut(off..off + nb))?;
             off += nb;
         }
-        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows, out_scale: 1.0 }))
+        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows, out_scale: 1.0, w4: None, w8: None, cu8: None }))
     }
 
     /// Upload a row-parallel input-column shard `[col_start .. col_start + col_count]`
@@ -363,7 +375,16 @@ impl QuantWeight {
             ops::dequant_gguf_row(t.ty, &raw[r * full_row_bytes..(r + 1) * full_row_bytes], &mut full_f32)?;
             ops::quantize_q8_0(&full_f32[col_start..col_start + col_count], &mut packed);
         }
-        Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out, out_scale: 1.0 })
+        Ok(Self {
+            bytes: upload_padded(stream, &packed)?,
+            ty: GgmlType::Q8_0,
+            n_in: col_count,
+            n_out,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+        })
     }
 
     /// Row-parallel shard whose natural boundary `valid_start..valid_start + valid_count` splits a
@@ -400,7 +421,16 @@ impl QuantWeight {
             valid_start + valid_count,
         )
         .with_context(|| format!("window row shard {name}"))?;
-        Ok(Self { bytes: upload_padded(stream, &bytes)?, ty: t.ty, n_in: win_count, n_out, out_scale: 1.0 })
+        Ok(Self {
+            bytes: upload_padded(stream, &bytes)?,
+            ty: t.ty,
+            n_in: win_count,
+            n_out,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+        })
     }
 
     /// Upload each expert slice `[n_in, n_out]` from a 3-D GGUF MoE tensor (`dims = [n_in, n_out, n_experts]`).
@@ -461,12 +491,24 @@ impl QuantWeight {
                 n_in,
                 n_out,
                 out_scale: 1.0,
+                w4: None,
+                w8: None,
+                cu8: None,
             });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
-            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out, out_scale: 1.0 });
+            return Ok(Self {
+                bytes: upload_padded(stream, &packed)?,
+                ty: target_ty,
+                n_in,
+                n_out,
+                out_scale: 1.0,
+                w4: None,
+                w8: None,
+                cu8: None,
+            });
         }
-        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out, out_scale: 1.0 })
+        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out, out_scale: 1.0, w4: None, w8: None, cu8: None })
     }
 
     /// Execute `y[m, n_out] = x[m, n_in] · Wᵀ` using the optimal kernel for `(self.ty, m)`.
@@ -490,6 +532,61 @@ impl QuantWeight {
     #[inline]
     pub fn has_out_scale(&self) -> bool {
         self.out_scale != 1.0
+    }
+
+    /// Extra VRAM bytes required to repack this weight into canonical `TLLM-W4` (`0` if unsupported/already repacked).
+    pub fn w4_extra_bytes(&self) -> usize {
+        if self.w4.is_some()
+            || self.w8.is_some()
+            || self.cu8.is_some()
+            || !self.n_in.is_multiple_of(32)
+            || !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(self.ty)
+        {
+            return 0;
+        }
+        if self.ty == GgmlType::Q4K && self.n_in.is_multiple_of(256) {
+            let n_pad = self.n_out.div_ceil(64) * 64;
+            let need = (self.n_in / 16) * (n_pad / 64) * 32 * 16
+                + (self.n_in / 32) * (n_pad / 64) * 8 * 16
+                + (self.n_in / 256) * (n_pad / 64) * 16 * 16;
+            return need.saturating_sub(self.bytes.len());
+        }
+        let Some(lut) = tllm_core::w4w8::W4LutKind::for_gguf(self.ty) else { return 0 };
+        let need = tllm_core::w4w8::W4Shape::new(lut, self.n_in, self.n_out).total_bytes();
+        need.saturating_sub(self.bytes.len())
+    }
+
+    /// Repack this weight directly on GPU into canonical `TLLM-W4`, `TLLM-Compact-U8 Q4_K`, or
+    /// `TLLM-W8` (`Q8_0`), replacing `self.bytes` with a 16-byte stub to reclaim raw GGUF VRAM.
+    pub fn repack_to_w4(&mut self, w4k: &crate::w4_marlin::W4MarlinKernels, stream: &Arc<CudaStream>) -> Result<bool> {
+        if self.w4.is_some() || self.w8.is_some() || self.cu8.is_some() || !self.n_in.is_multiple_of(32) {
+            return Ok(false);
+        }
+        if self.ty == GgmlType::Q8_0 {
+            if std::env::var("TLLM_W8").is_ok_and(|v| v == "0") {
+                return Ok(false);
+            }
+            let rep = w4k.repack_q8_0(stream, &self.bytes, self.n_in, self.n_out)?;
+            self.bytes = stream.alloc_zeros::<u8>(16)?;
+            self.w8 = Some(Box::new(rep));
+            return Ok(true);
+        }
+        if self.ty == GgmlType::Q4K
+            && self.n_in.is_multiple_of(256)
+            && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0")
+        {
+            let rep = w4k.repack_cu8_q4k(stream, &self.bytes, self.n_in, self.n_out)?;
+            self.bytes = stream.alloc_zeros::<u8>(16)?;
+            self.cu8 = Some(Box::new(rep));
+            return Ok(true);
+        }
+        if !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(self.ty) {
+            return Ok(false);
+        }
+        let rep = w4k.repack_gguf(stream, &self.bytes, self.ty, self.n_in, self.n_out)?;
+        self.bytes = stream.alloc_zeros::<u8>(16)?;
+        self.w4 = Some(Box::new(rep));
+        Ok(true)
     }
 
     /// Gather `n_ids` rows (`[n_ids, n_in]`) directly on GPU from an embedding `QuantWeight`.

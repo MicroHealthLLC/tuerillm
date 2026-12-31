@@ -351,7 +351,7 @@ fn upload_native(raw: &[u8], ty: GgmlType, n_in: usize, n_out: usize, s: &Arc<Cu
     // Types the dense GEMM has no kernel for: keep the bytes, only the expert kernels read them (generic dequant).
     let mut padded = raw.to_vec();
     padded.extend_from_slice(&[0u8; 64]);
-    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out, out_scale: 1.0 })
+    Ok(QuantWeight { bytes: s.clone_htod(&padded)?, ty, n_in, n_out, out_scale: 1.0, w4: None, w8: None, cu8: None })
 }
 
 fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {
@@ -769,6 +769,7 @@ pub struct Qwen35Backend {
     s2: Arc<CudaStream>,
     k: Kernels,
     qk: Q35Kernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
     layers: Vec<Layer>,
     out_norm: CudaSlice<f32>,
     lm_head: QuantWeight,
@@ -837,6 +838,10 @@ impl Qwen35Backend {
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let qk = Q35Kernels::load(&s)?;
+        let canon = crate::w4_marlin::CanonicalLinear::load(&ctx).unwrap_or_else(|e| {
+            tracing::warn!("Qwen3.5: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+            None
+        });
         let g = Arc::new(Gguf::open(path.as_ref())?);
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
@@ -850,8 +855,56 @@ impl Qwen35Backend {
             &s,
             if g.has_tensor("output_norm.weight") { "output_norm.weight" } else { "token_embd_norm.weight" },
         )?;
-        let lm_head =
+        let mut lm_head =
             load_w(&g, &s, if g.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" })?;
+        if let Some(c) = &canon {
+            let mut n_rep = 0usize;
+            let t0 = std::time::Instant::now();
+            if c.repack(&s, &mut lm_head)? {
+                n_rep += 1;
+            }
+            for lw in &mut layers {
+                match &mut lw.mixer {
+                    Mixer::Attn(a) => {
+                        for w in [&mut a.q, &mut a.k, &mut a.v, &mut a.o] {
+                            if c.repack(&s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                    Mixer::Conv(cv) => {
+                        if c.repack(&s, &mut cv.in_proj)? {
+                            n_rep += 1;
+                        }
+                        if c.repack(&s, &mut cv.out)? {
+                            n_rep += 1;
+                        }
+                    }
+                    Mixer::Gdn(gn) => {
+                        for w in [&mut gn.qkv, &mut gn.z, &mut gn.out] {
+                            if c.repack(&s, w)? {
+                                n_rep += 1;
+                            }
+                        }
+                    }
+                }
+                if let Ffn::Dense(d) = &mut lw.ffn {
+                    for w in [&mut d.gate, &mut d.up, &mut d.down] {
+                        if c.repack(&s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                }
+            }
+            s.synchronize()?;
+            if n_rep > 0 {
+                tracing::info!(
+                    repacked = n_rep,
+                    ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                    "Qwen3.5: canonical TLLM-W4/Compact-U8/W8 dense repack complete"
+                );
+            }
+        }
         let max_rows = opts.max_rows.clamp(1, 8192);
         let sc = Scratch::new(&s, &cfg, max_rows)?;
         Ok(Self {
@@ -861,6 +914,7 @@ impl Qwen35Backend {
             s2,
             k,
             qk,
+            canon,
             layers,
             out_norm,
             lm_head,
@@ -1031,6 +1085,11 @@ impl Qwen35Backend {
         m: usize,
     ) -> Result<()> {
         let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(c) = &self.canon {
+            if c.try_matmul(&self.k, w, y, x, a, m as u32)? {
+                return Ok(());
+            }
+        }
         w.matmul(&self.k, y, x, a, m as u32)
     }
 

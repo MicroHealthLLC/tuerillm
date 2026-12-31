@@ -27,6 +27,7 @@ pub mod glimmer_tp;
 #[cfg(test)]
 mod hf_quant_gpu_tests;
 pub mod inkling;
+pub mod iq_repack;
 pub mod ling;
 pub mod media_st;
 pub mod mimo;
@@ -46,6 +47,7 @@ pub mod qwen35;
 pub mod qwen4;
 pub mod tp;
 pub mod universal;
+pub mod w4_marlin;
 
 /// Verify that the embedded sm_75 (and sm_80+ where supported) PTX modules JIT-compile cleanly on `ordinal`.
 pub fn verify_ptx_jit(ordinal: usize) -> Result<()> {
