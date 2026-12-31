@@ -3791,6 +3791,76 @@ impl WgpuComputePipelines {
         readback_f32(device, queue, enc, &out_buf, n_rows * n_out)
     }
 
+    /// Micro-benchmark: `reps` back-to-back decode matvecs (`n_rows` activation rows) in one compute pass over the same
+    /// weights; returns mean GPU+launch milliseconds per dispatch. The weights should exceed the L2 cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bench_matvec(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ty: tllm_gguf::GgmlType,
+        w_buf: &impl crate::wview::AsWeight,
+        n_in: usize,
+        n_out: usize,
+        n_rows: usize,
+        reps: usize,
+    ) -> Result<f64> {
+        let Some((pipeline, rows_per_wg)) = self.matvec_pipeline_for(ty, n_in) else {
+            anyhow::bail!("no WGSL matvec kernel for {:?}", ty);
+        };
+        let (gx, gy) = self.matvec_groups_for(ty, n_out, n_in);
+        let params = MatvecParams {
+            n_in: n_in as u32,
+            n_out: n_out as u32,
+            n_rows: n_rows as u32,
+            out_tile_x: gx,
+            w_off: w_buf.w_off(),
+        };
+        let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bench_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let x_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bench_x"),
+            contents: bytemuck::cast_slice(&vec![0.01f32; n_in * n_rows]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bench_out"),
+            size: ((n_rows * n_out * 4) as u64).max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bench_bg"),
+            layout: &self.layout_ro_ro_rw,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let run = |n: usize| {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench") });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                for _ in 0..n {
+                    pass.dispatch_workgroups(gx, gy, (n_rows as u32).div_ceil(rows_per_wg));
+                }
+            }
+            queue.submit([enc.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+        };
+        run(2);
+        let t = std::time::Instant::now();
+        run(reps);
+        Ok(t.elapsed().as_secs_f64() * 1e3 / reps as f64)
+    }
+
     /// Pipeline and activation-rows-per-workgroup of the packed matmul kernel for `ty`.
     pub(crate) fn matvec_pipeline(&self, ty: tllm_gguf::GgmlType) -> Option<(&wgpu::ComputePipeline, u32)> {
         use tllm_gguf::GgmlType as T;

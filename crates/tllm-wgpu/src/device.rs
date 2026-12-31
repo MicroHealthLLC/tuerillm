@@ -508,6 +508,12 @@ pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limi
     }
 }
 
+/// Open the device the engine itself would pick (honours `TLLM_WGPU_GPU_INDEX`). For examples / benches, so they
+/// never fall back to an arbitrary default adapter.
+pub fn open_bench_device() -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
+    open_device(None)
+}
+
 /// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
 pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
     let instance =
