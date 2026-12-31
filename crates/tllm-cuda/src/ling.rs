@@ -233,8 +233,9 @@ fn with_maxnreg(src: String, name: &str, n: u32) -> String {
     out
 }
 
-/// Rows from which the MoE uses the grouped tensor-core GEMM instead of the per-pair GEMVs.
-const GROUPED_MIN_ROWS: usize = 12;
+/// Rows from which the MoE uses the grouped tensor-core GEMM instead of the per-pair dp4a GEMVs (measured on a 4090D
+/// with 16..64 concurrent decodes: per-pair is 1.3-1.5x faster up to 64 rows, so only prefill-sized batches group).
+const GROUPED_MIN_ROWS: usize = 128;
 
 /// Rows from which the dense (attention / shared-expert / dense-FFN) projections use dequant-to-bf16 + tensor cores.
 const DENSE_MIN_ROWS: usize = 12;
@@ -605,6 +606,7 @@ struct Seg<'a> {
 
 impl LingBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: LingConfig, opts: LingLoadOpts) -> Result<Self> {
+        crate::ptx::prefer_native_mmvq();
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         // SAFETY: single stream per backend (event tracking only adds overhead and breaks graph capture).
         unsafe { ctx.disable_event_tracking() };
@@ -822,7 +824,9 @@ impl LingBackend {
     }
 
     fn new_kda_states(&mut self) -> Result<Vec<KdaState>> {
-        if let Some(v) = self.free_states.pop() {
+        if let Some(mut v) = self.free_states.pop() {
+            // a released sequence's recurrent state and conv tail must not leak into the next sequence
+            self.reset_kda(&mut v)?;
             return Ok(v);
         }
         let c = &self.cfg;
@@ -1454,6 +1458,9 @@ impl LingBackend {
             }
             self.collect(&mut sc, segs, nsel, c.vocab)
         })();
+        if self.prof && decode_steps_hint(segs.len()) {
+            self.prof_report();
+        }
         *self.sc.borrow_mut() = Some(sc);
         r
     }
@@ -1592,6 +1599,12 @@ impl LingBackend {
         self.flush(&mut pending, &mut rows, &mut outs)?;
         Ok(outs)
     }
+}
+
+/// `TLLM_LING_PROF` in server mode: print the phase table every 100th decode-sized step.
+fn decode_steps_hint(n: usize) -> bool {
+    static STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    n > 1 && STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 99
 }
 
 impl Backend for LingBackend {
