@@ -1331,6 +1331,138 @@ unsafe fn q3k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
     acc
 }
 
+/// `(scale, min)` of sub-block `j` (0..8) of a `Q4_K` / `Q5_K` `scales[12]` field.
+#[inline(always)]
+unsafe fn k4_scale_min(sc: *const u8, j: u32) -> (u32, u32) {
+    if j < 4 {
+        ((*sc.add(j as usize) & 63) as u32, (*sc.add(j as usize + 4) & 63) as u32)
+    } else {
+        (
+            ((*sc.add(j as usize + 4) & 0xF) | ((*sc.add(j as usize - 4) >> 6) << 4)) as u32,
+            ((*sc.add(j as usize + 4) >> 4) | ((*sc.add(j as usize) >> 6) << 4)) as u32,
+        )
+    }
+}
+
+/// One lane's contribution of `Q4_K` super-block `blk` (144 B): lane `(h, part)` owns the byte words `part` of the
+/// 32-byte chunks `2h` and `2h + 1`, i.e. 4 values of each of the sub-blocks `4h .. 4h + 4`.
+#[inline(always)]
+unsafe fn q4k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    let d = h2f(*(blk as *const u16));
+    let dmin = h2f(*(blk.add(2) as *const u16));
+    let scales = blk.add(4);
+    let mut acc = 0.0f32;
+    let mut ci = 0u32;
+    while ci < 2 {
+        let c = 2 * h + ci;
+        let qw = *(blk.add(16 + (c * 32 + part * 4) as usize) as *const u32);
+        let mut nib = 0u32;
+        while nib < 2 {
+            let j = 2 * c + nib;
+            let w4 = (qw >> (4 * nib)) & 0x0f0f_0f0f;
+            let xk = xb.add(j as usize * 40);
+            let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+            let dx = *(xk as *const f32);
+            let (sc, mn) = k4_scale_min(scales, j);
+            let dp = dp4a(w4, x4, 0);
+            let sx = dp4a(x4, ONES4, 0);
+            acc += dx * (d * sc as f32 * dp as f32 - dmin * mn as f32 * sx as f32);
+            nib += 1;
+        }
+        ci += 1;
+    }
+    acc
+}
+
+/// [`q4k_blk`] for `Q5_K` (176 B: `d, dmin, scales[12], qh[32], qs[128]`; value = nibble | bit `j` of `qh` << 4).
+#[inline(always)]
+unsafe fn q5k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    let d = h2f(*(blk as *const u16));
+    let dmin = h2f(*(blk.add(2) as *const u16));
+    let scales = blk.add(4);
+    let hw = *(blk.add(16 + (part * 4) as usize) as *const u32);
+    let mut acc = 0.0f32;
+    let mut ci = 0u32;
+    while ci < 2 {
+        let c = 2 * h + ci;
+        let qw = *(blk.add(48 + (c * 32 + part * 4) as usize) as *const u32);
+        let mut nib = 0u32;
+        while nib < 2 {
+            let j = 2 * c + nib;
+            let w4 = ((qw >> (4 * nib)) & 0x0f0f_0f0f) | (((hw >> j) & ONES4) << 4);
+            let xk = xb.add(j as usize * 40);
+            let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+            let dx = *(xk as *const f32);
+            let (sc, mn) = k4_scale_min(scales, j);
+            let dp = dp4a(w4, x4, 0);
+            let sx = dp4a(x4, ONES4, 0);
+            acc += dx * (d * sc as f32 * dp as f32 - dmin * mn as f32 * sx as f32);
+            nib += 1;
+        }
+        ci += 1;
+    }
+    acc
+}
+
+/// [`q4k_blk`] for `Q6_K` (210 B: `ql[128], qh[64], scales[16] i8, d`): lane `(h, part)` owns the values
+/// `4 part .. 4 part + 4` of the four 32-value runs of half `h`.
+#[inline(always)]
+unsafe fn q6k_blk(blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    let d = h2f(*(blk.add(208) as *const u16));
+    let qla = ld_u32_a2(blk.add((64 * h + 4 * part) as usize));
+    let qlb = ld_u32_a2(blk.add((64 * h + 32 + 4 * part) as usize));
+    let qhw = ld_u32_a2(blk.add(128 + (32 * h + 4 * part) as usize));
+    let sc = blk.add(192 + (8 * h + (part >> 2)) as usize) as *const i8;
+    let m03 = 0x0303_0303u32;
+    let m0f = 0x0f0f_0f0fu32;
+    let w = [
+        (qla & m0f) | ((qhw & m03) << 4),
+        (qlb & m0f) | (((qhw >> 2) & m03) << 4),
+        ((qla >> 4) & m0f) | (((qhw >> 4) & m03) << 4),
+        ((qlb >> 4) & m0f) | (((qhw >> 6) & m03) << 4),
+    ];
+    let mut acc = 0.0f32;
+    let mut k = 0usize;
+    while k < 4 {
+        let xk = xb.add((h as usize * 4 + k) * 40);
+        let x4 = *(xk.add(8 + (part * 4) as usize) as *const u32);
+        let dx = *(xk as *const f32);
+        let dp = dp4a(w[k], x4, 0);
+        let sx = dp4a(x4, ONES4, 0);
+        acc += d * dx * (*sc.add(2 * k) as i32) as f32 * (dp - 32 * sx) as f32;
+        k += 1;
+    }
+    acc
+}
+
+/// True for the GGUF types with a dp4a block routine (`Q2_K` .. `Q6_K`).
+#[inline(always)]
+fn dp_ty(ty: u32) -> bool {
+    (10..=14).contains(&ty)
+}
+
+#[inline(always)]
+fn dp_block_bytes(ty: u32) -> usize {
+    match ty {
+        10 => 84,
+        11 => 110,
+        12 => 144,
+        13 => 176,
+        _ => 210,
+    }
+}
+
+#[inline(always)]
+unsafe fn dp_blk(ty: u32, blk: *const u8, xb: *const u8, h: u32, part: u32) -> f32 {
+    match ty {
+        10 => q2k_blk(blk, xb, h, part),
+        11 => q3k_blk(blk, xb, h, part),
+        12 => q4k_blk(blk, xb, h, part),
+        13 => q5k_blk(blk, xb, h, part),
+        _ => q6k_blk(blk, xb, h, part),
+    }
+}
+
 /// Warp-wide dot products of `NR` weight rows (types `tys`: dp4a-capable `Q2_K` / `Q3_K`, anything else through the
 /// generic `row_dot` on the f32 activation `x`) against the activation; the loads of all rows of an iteration are
 /// issued together. Every lane returns the totals.
@@ -1352,17 +1484,15 @@ unsafe fn dot_rows_q<const NR: usize>(
         let xb = xa.add(b as usize * 8 * 40);
         un!(r < NR => {
             let ty = tys[r];
-            if ty == 10 {
-                acc[r] += q2k_blk(rows[r].add(b as usize * 84), xb, h, part);
-            } else if ty == 11 {
-                acc[r] += q3k_blk(rows[r].add(b as usize * 110), xb, h, part);
+            if dp_ty(ty) {
+                acc[r] += dp_blk(ty, rows[r].add(b as usize * dp_block_bytes(ty)), xb, h, part);
             }
         });
         b += 2;
     }
     let mut out = [0.0f32; NR];
     un!(r < NR => {
-        out[r] = if tys[r] == 10 || tys[r] == 11 { warp_sum(acc[r]) } else { row_dot(rows[r], x, n_in, tys[r], lane) };
+        out[r] = if dp_ty(tys[r]) { warp_sum(acc[r]) } else { row_dot(rows[r], x, n_in, tys[r], lane) };
     });
     out
 }
@@ -1460,7 +1590,7 @@ pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
             rows[j] = (*dptrs.add(e) as *const u8).add(r * rb);
             coef[j] = if kj < k_end { *wts.add(pair) } else { 0.0 };
         });
-        if ty == 10 || ty == 11 {
+        if dp_ty(ty) {
             let nsb = n_in >> 8;
             let h2 = (lane >> 3) & 1;
             let part = lane & 7;
@@ -1469,11 +1599,7 @@ pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
             while b < nsb {
                 un!(j < 4 => {
                     let xb = ma.add(pairs[j] * (n_in as usize / 32) * 40 + b as usize * 8 * 40);
-                    acc[j] += if ty == 10 {
-                        q2k_blk(rows[j].add(b as usize * 84), xb, h2, part)
-                    } else {
-                        q3k_blk(rows[j].add(b as usize * 110), xb, h2, part)
-                    };
+                    acc[j] += dp_blk(ty, rows[j].add(b as usize * dp_block_bytes(ty)), xb, h2, part);
                 });
                 b += 2;
             }
@@ -1913,4 +2039,47 @@ pub unsafe extern "ptx-kernel" fn q35_gdn_scan_f32(
         let p = state.add((hv * 128 + warp * 8 + r) * 128 + lane as usize * 4);
         *(p as *mut [f32; 4]) = s[r];
     });
+}
+
+/// Re-encode GGUF-typed expert matrices (any `dequant_gguf_elem` type) as `Q8_0` (34 B blocks: f16 scale + 32 int8),
+/// so a prefill chunk can run on the int8 tensor-core grouped MoE GEMM (`moe_w8a8_*`) while the resident weights stay
+/// in their native, smaller K-quant format. `src_ptrs[e]` / `dst_ptrs[e]` are the device pointers of expert `e`'s
+/// `[n_rows, n_in]` matrix. One warp per 32-element block. Launch: grid `(ceil(n_rows * n_in / 32 / 8), n_exp)`,
+/// block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q35_kq_to_q8_0(
+    dst_ptrs: *const u64,
+    src_ptrs: *const u64,
+    n_in: u32,
+    n_rows: u32,
+    ty: u32,
+) {
+    let e = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = (t & 31) as u32;
+    let nb = n_in as usize / 32;
+    let bi = _block_idx_x() as usize * 8 + (t >> 5);
+    if bi >= n_rows as usize * nb {
+        return;
+    }
+    let row = bi / nb;
+    let blk = bi % nb;
+    let src = (*src_ptrs.add(e) as *const u8).add(row * math::gguf_row_bytes(n_in as usize, ty));
+    let v = math::dequant_gguf_elem(src, blk * 32 + lane as usize, ty);
+    let av = if v < 0.0 { -v } else { v };
+    let amax = warp_max(av);
+    let d = amax / 127.0;
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let sc = v * id;
+    let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+    if qi > 127 {
+        qi = 127;
+    } else if qi < -127 {
+        qi = -127;
+    }
+    let dst = (*dst_ptrs.add(e) as *mut u8).add(bi * 34);
+    if lane == 0 {
+        *(dst as *mut u16) = f2h(d);
+    }
+    *dst.add(2 + lane as usize) = (qi as i8) as u8;
 }

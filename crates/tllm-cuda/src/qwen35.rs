@@ -163,6 +163,7 @@ struct Q35Kernels {
     silu_mul: CudaFunction,
     attn_prep: CudaFunction,
     attn: CudaFunction,
+    kq_to_q8: CudaFunction,
 }
 
 impl Q35Kernels {
@@ -197,6 +198,7 @@ impl Q35Kernels {
             silu_mul: f("q4_silu_mul_f32")?,
             attn_prep: f("q4_attn_prep_f32")?,
             attn: f("q4_attn_f32")?,
+            kq_to_q8: f("q35_kq_to_q8_0")?,
         })
     }
 }
@@ -398,6 +400,16 @@ fn load_layer(g: &Gguf, s: &Arc<CudaStream>, cfg: &Q35Config, i: usize) -> Resul
 // State and scratch
 // ---------------------------------------------------------------------------------------------
 
+/// Per-expert `Q8_0` copies of one layer's gate / up / down matrices (rebuilt from the resident K-quant weights for every
+/// prefill chunk that is routed through the int8 tensor-core grouped GEMM) and their pointer tables.
+struct PfMoe {
+    #[allow(dead_code)]
+    bufs: Vec<CudaSlice<u8>>,
+    gate: CudaSlice<u64>,
+    up: CudaSlice<u64>,
+    down: CudaSlice<u64>,
+}
+
 struct GdnState {
     s: CudaSlice<f32>,
     conv: CudaSlice<f32>,
@@ -541,6 +553,8 @@ pub struct Qwen35Backend {
     capturing: std::cell::Cell<bool>,
     graphs_broken: std::cell::Cell<bool>,
     skip: Vec<String>,
+    pf_moe: std::cell::RefCell<Option<PfMoe>>,
+    pf_min: usize,
 }
 
 struct SendGraph(CudaGraph);
@@ -621,6 +635,8 @@ impl Qwen35Backend {
             graphs: Default::default(),
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
+            pf_moe: Default::default(),
+            pf_min: std::env::var("TLLM_Q35_PF_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
             skip: std::env::var("TLLM_Q35_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
         })
     }
@@ -893,16 +909,16 @@ impl Qwen35Backend {
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
         self.mark("k_route");
-        {
+        if m >= self.pf_min && self.k.moe_w8a8_supports(&[GgmlType::Q8_0], c.hidden, c.n_ff_exp, c.n_experts) {
+            self.run_moe_prefill(sc, w, m)?;
+        } else {
             let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
             let mut lb = self.s.launch_builder(&self.qk.moe_upq);
             lb.arg(&mut sc.mid).arg(&mut sc.a_mid).arg(&sc.a_xn).arg(&sc.xn).arg(&sc.ids);
             lb.arg(&w.gate.ptrs).arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu);
             // SAFETY: as above; expert pointer tables hold `n_experts` valid device pointers.
             unsafe { lb.launch(cfg1((nff / 32, (m * c.top_k) as u32), 512)) }?;
-        }
-        self.mark("k_moe_up");
-        {
+            self.mark("k_moe_up");
             let ty = w.down.ty as u32;
             let mut lb = self.s.launch_builder(&self.qk.moe_down_q);
             lb.arg(&mut sc.blk).arg(&sc.a_mid).arg(&sc.mid).arg(&sc.ids).arg(&sc.wts).arg(&w.down.ptrs);
@@ -929,6 +945,80 @@ impl Qwen35Backend {
             self.s.join(&self.s2)?;
         }
         self.mark("moe_shared");
+        Ok(())
+    }
+
+    /// Prefill MoE: re-encode the layer's experts as `Q8_0` and run the grouped int8 tensor-core GEMM (vLLM `fused_moe`
+    /// style: pairs sorted by expert into 32-pair tiles, gate/up + silu + down, routed-weight sum in the epilogue).
+    fn run_moe_prefill(&self, sc: &mut Scratch, w: &MoeW, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let (d, nff, ne) = (c.hidden, c.n_ff_exp, c.n_experts);
+        let mut guard = self.pf_moe.borrow_mut();
+        if guard.is_none() {
+            let q8 = |rows: usize, n_in: usize| rows * (n_in / 32) * 34 + 64;
+            let mut bufs = Vec::with_capacity(3 * ne);
+            let mut ptrs: [Vec<u64>; 3] = [vec![], vec![], vec![]];
+            for (i, (rows, n_in)) in [(nff, d), (nff, d), (d, nff)].into_iter().enumerate() {
+                for _ in 0..ne {
+                    let b = self.s.alloc_zeros::<u8>(q8(rows, n_in))?;
+                    ptrs[i].push(b.device_ptr(&self.s).0);
+                    bufs.push(b);
+                }
+            }
+            *guard = Some(PfMoe {
+                bufs,
+                gate: self.s.clone_htod(&ptrs[0])?,
+                up: self.s.clone_htod(&ptrs[1])?,
+                down: self.s.clone_htod(&ptrs[2])?,
+            });
+        }
+        let pf = guard.as_ref().context("prefill buffers")?;
+        let conv = |dst: &CudaSlice<u64>, e: &Experts, n_in: usize, rows: usize| -> Result<()> {
+            let (ni, nr, ty) = (n_in as u32, rows as u32, e.ty as u32);
+            let mut lb = self.s.launch_builder(&self.qk.kq_to_q8);
+            lb.arg(dst).arg(&e.ptrs).arg(&ni).arg(&nr).arg(&ty);
+            let gx = ((rows * (n_in / 32)).div_ceil(8)) as u32;
+            // SAFETY: every expert matrix of both tables holds `rows * n_in` elements of its type.
+            unsafe { lb.launch(cfg1((gx, ne as u32), 256)) }?;
+            Ok(())
+        };
+        let native = |e: &Experts| e.ty == GgmlType::Q8_0;
+        let (gate_p, up_p, down_p) = (
+            if native(&w.gate) { &w.gate.ptrs } else { &pf.gate },
+            if native(&w.up) { &w.up.ptrs } else { &pf.up },
+            if native(&w.down) { &w.down.ptrs } else { &pf.down },
+        );
+        if !native(&w.gate) {
+            conv(&pf.gate, &w.gate, d, nff)?;
+        }
+        if !native(&w.up) {
+            conv(&pf.up, &w.up, d, nff)?;
+        }
+        if !native(&w.down) {
+            conv(&pf.down, &w.down, nff, d)?;
+        }
+        self.mark("pf_convert");
+        self.s.memset_zeros(&mut sc.blk.slice_mut(0..m * d))?;
+        let q8 = GgmlType::Q8_0;
+        self.k.moe_prefill_w8a8(
+            &mut sc.blk,
+            &sc.xn,
+            &sc.ids,
+            &sc.wts,
+            up_p,
+            Some(gate_p),
+            down_p,
+            0,
+            ne as u32,
+            m,
+            c.top_k,
+            d,
+            nff,
+            (q8, q8, q8),
+            0,
+            0.0,
+        )?;
+        self.mark("pf_moe");
         Ok(())
     }
 
