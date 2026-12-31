@@ -148,6 +148,57 @@ impl HostBank {
     }
 }
 
+/// Mirror the banks of split layers in imported host RAM and register them as the copy source of
+/// [`crate::expert_arena`]'s demand copies (graphs that keep the per-layer host turn, e.g. NemoChonk): the slot copies
+/// become batched GPU DMA instead of `write_buffer` from the mapped file. `layers` holds `(n_experts, bank names)`.
+/// Banks that cannot be imported stay on the old path. Returns the number of banks mirrored.
+pub(crate) fn mirror_banks(
+    inner: &crate::cpu::CpuGgufBackend,
+    accel: &crate::backend::WgpuAccel,
+    layers: &[(usize, Vec<String>)],
+) -> usize {
+    if !enabled() || crate::expert_arena::cpu_overlap() {
+        return 0;
+    }
+    let jobs: Vec<(usize, &String)> =
+        layers.iter().flat_map(|(n, names)| names.iter().map(move |nm| (*n, nm))).collect();
+    let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12).min(jobs.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let keep: std::sync::Mutex<Vec<HostBank>> = std::sync::Mutex::new(Vec::new());
+    let gguf = &inner.gguf;
+    mark("mirror banks start");
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(n_experts, name)) = jobs.get(i) else { break };
+                let (Some(bank), Ok(t)) = (accel.expert_banks.get(name.as_str()), gguf.tensor(name)) else {
+                    continue;
+                };
+                let exp_bytes = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+                if t.n_bytes() < n_experts * exp_bytes {
+                    continue;
+                }
+                if let Some(hb) = HostBank::import(&accel.device, bank, gguf, t, n_experts, exp_bytes) {
+                    accel
+                        .host_src
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(name.clone(), (hb.buf.clone(), hb.stride));
+                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // The imported pages live as long as the `HostBank`; keep it for the process lifetime.
+                    keep.lock().unwrap_or_else(|e| e.into_inner()).push(hb);
+                }
+            });
+        }
+    });
+    mark("mirror banks end");
+    // Intentionally leaked: the registry above holds buffers whose backing pages must outlive the device.
+    std::mem::forget(keep);
+    done.into_inner()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct TranslateParams {
