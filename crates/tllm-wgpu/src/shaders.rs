@@ -3721,6 +3721,8 @@ pub struct WgpuComputePipelines {
     pub(crate) max_workgroups_per_dim: u32,
     /// Dense tiled prefill GEMMs, compiled on first use (one slot per `moe_shaders::TILED_TYPES` entry).
     dense_tiled: Vec<std::sync::OnceLock<wgpu::ComputePipeline>>,
+    /// Tensor-core dense GEMMs (one slot per `TILED_TYPES` entry, one per [`crate::coop_gemm::CoopCfg::dense_variants`]).
+    dense_coop: Vec<[std::sync::OnceLock<wgpu::ComputePipeline>; 3]>,
     device: wgpu::Device,
 }
 
@@ -3781,8 +3783,8 @@ impl WgpuComputePipelines {
             });
             let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -3900,6 +3902,7 @@ impl WgpuComputePipelines {
             layout_ro3_rw,
             max_workgroups_per_dim,
             dense_tiled: crate::moe_shaders::TILED_TYPES.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            dense_coop: crate::moe_shaders::TILED_TYPES.iter().map(|_| Default::default()).collect(),
             gemm_x: crate::gemm_shaders::GEMM_TYPES
                 .iter()
                 .filter(|t| !crate::moe_shaders::TILED_TYPES.contains(t))
@@ -3921,8 +3924,8 @@ impl WgpuComputePipelines {
             });
             let pl_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[&self.layout_ro_ro_rw],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],
+                immediate_size: 0,
             });
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -4058,7 +4061,7 @@ impl WgpuComputePipelines {
                 }
             }
             queue.submit([enc.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         run(2);
         let t = std::time::Instant::now();
@@ -4090,8 +4093,8 @@ impl WgpuComputePipelines {
         });
         let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bench-glu"),
-            bind_group_layouts: &[&self.layout_ro3_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&self.layout_ro3_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("bench-glu"),
@@ -4145,7 +4148,7 @@ impl WgpuComputePipelines {
                 }
             }
             queue.submit([enc.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         run(2);
         let t = std::time::Instant::now();
@@ -4306,8 +4309,40 @@ impl WgpuComputePipelines {
         (pipe, (n_qh as u32, (n_tokens as u32).div_ceil(ATTN_BQ), 1))
     }
 
-    /// Tiled shared-memory GEMM pipeline (`BM=64, BN=32, BK=32`) when `ty` and `n_in` support it.
+    /// Tiled shared-memory GEMM pipeline when `ty` and `n_in` support it (the large-shape variant; use
+    /// [`Self::gemm_pipeline_for`] with the real shape to dispatch).
+    #[cfg(test)]
     pub(crate) fn gemm_pipeline(&self, ty: tllm_gguf::GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
+        self.gemm_pipeline_for(ty, n_in, usize::MAX >> 4, usize::MAX >> 4)
+    }
+
+    /// Tensor-core tile variant (index into [`crate::coop_gemm::CoopCfg::dense_variants`]) for a `rows x n_out`
+    /// GEMM of `ty`: the largest tile that still yields enough workgroups to fill the GPU, so skinny shapes (the
+    /// FFN down-projection of a 512-token prompt) do not leave most SMs idle. `None`: the FMA tile GEMM runs.
+    fn coop_variant(&self, ty: tllm_gguf::GgmlType, n_out: usize, rows: usize) -> Option<usize> {
+        if !crate::moe_shaders::TILED_TYPES.contains(&ty) || !crate::device::coopmat_enabled(&self.device) {
+            return None;
+        }
+        let vars = crate::coop_gemm::CoopCfg::dense_variants();
+        let last = vars.len() - 1;
+        let fills = |c: &crate::coop_gemm::CoopCfg| rows.div_ceil(c.bm as usize) * n_out.div_ceil(c.bn as usize) >= 160;
+        Some(vars.iter().position(fills).unwrap_or(last))
+    }
+
+    /// Test hook: the tensor-core variant `coop_variant` picks.
+    #[cfg(test)]
+    pub(crate) fn coop_variant_for_test(&self, ty: tllm_gguf::GgmlType, n_out: usize, rows: usize) -> Option<usize> {
+        self.coop_variant(ty, n_out, rows)
+    }
+
+    /// [`Self::gemm_pipeline`] for the actual `n_out x rows` shape.
+    pub(crate) fn gemm_pipeline_for(
+        &self,
+        ty: tllm_gguf::GgmlType,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Option<&wgpu::ComputePipeline> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_GEMM").is_some()) {
             return None;
@@ -4320,36 +4355,55 @@ impl WgpuComputePipelines {
             return None;
         }
         let idx = crate::moe_shaders::TILED_TYPES.iter().position(|t| *t == ty)?;
+        if let Some(v) = self.coop_variant(ty, n_out, rows) {
+            let cfg = crate::coop_gemm::CoopCfg::dense_variants()[v];
+            return Some(self.dense_coop[idx][v].get_or_init(|| {
+                let wgsl = crate::coop_gemm::gen(ty, true, cfg).expect("coop kernel");
+                self.build_dense_gemm(&format!("gemm_coop_{ty:?}_{}x{}", cfg.bm, cfg.bn), &wgsl)
+            }));
+        }
         Some(self.dense_tiled[idx].get_or_init(|| {
-            let label = format!("gemm_tile_{ty:?}");
             let wgsl = crate::tile_gemm::dense_tile_gemm_wgsl(ty, crate::tile_gemm::dense_cfg()).expect("dense kernel");
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&label),
-                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
-            });
-            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&label),
-                bind_group_layouts: &[&self.layout_ro_ro_rw],
-                push_constant_ranges: &[],
-            });
-            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(&label),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
+            self.build_dense_gemm(&format!("gemm_tile_{ty:?}"), &wgsl)
         }))
     }
 
-    /// Output columns per workgroup of the GEMM [`Self::gemm_pipeline`] returns for `ty`: the 64x64 tile kernel
-    /// ([`GEMM_BN`]) for [`crate::moe_shaders::TILED_TYPES`], the `BN=32` generated kernels otherwise.
-    pub(crate) fn gemm_bn(&self, ty: tllm_gguf::GgmlType) -> u32 {
-        if crate::moe_shaders::TILED_TYPES.contains(&ty) {
-            GEMM_BN
-        } else {
-            crate::gemm_shaders::GEMM_X_BN
+    fn build_dense_gemm(&self, label: &str, wgsl: &str) -> wgpu::ComputePipeline {
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(label, wgsl).into_owned().into()),
+        });
+        let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&self.layout_ro_ro_rw)],
+            immediate_size: 0,
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    }
+
+    /// Output columns per workgroup of the GEMM [`Self::gemm_pipeline_for`] returns for this shape.
+    pub(crate) fn gemm_bn_for(&self, ty: tllm_gguf::GgmlType, n_out: usize, rows: usize) -> u32 {
+        if !crate::moe_shaders::TILED_TYPES.contains(&ty) {
+            return crate::gemm_shaders::GEMM_X_BN;
+        }
+        match self.coop_variant(ty, n_out, rows) {
+            Some(v) => crate::coop_gemm::CoopCfg::dense_variants()[v].bn,
+            None => GEMM_BN,
+        }
+    }
+
+    /// Output rows per workgroup of the GEMM [`Self::gemm_pipeline_for`] returns for this shape.
+    pub(crate) fn gemm_bm_for(&self, ty: tllm_gguf::GgmlType, n_out: usize, rows: usize) -> u32 {
+        match self.coop_variant(ty, n_out, rows) {
+            Some(v) => crate::coop_gemm::CoopCfg::dense_variants()[v].bm,
+            None => GEMM_BM,
         }
     }
 
@@ -4360,6 +4414,7 @@ impl WgpuComputePipelines {
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
         bn: u32,
+        bm: u32,
         w_buf: &impl crate::wview::AsWeight,
         x: &[f32],
         n_in: usize,
@@ -4368,7 +4423,7 @@ impl WgpuComputePipelines {
     ) -> Result<Vec<f32>> {
         let n_out_tiles = (n_out as u32).div_ceil(bn);
         let (gx, gy) = tiled_workgroups(n_out_tiles, self.max_workgroups_per_dim);
-        let gz = (n_rows as u32).div_ceil(GEMM_BM);
+        let gz = (n_rows as u32).div_ceil(bm);
         let params = MatvecParams {
             n_in: n_in as u32,
             n_out: n_out as u32,
@@ -4433,13 +4488,16 @@ impl WgpuComputePipelines {
         if n_out == 0 || n_rows == 0 || !has_wgsl_matvec_for(ty, n_in) {
             return false;
         }
-        let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline(ty, n_in) } else { None };
+        let gemm = if n_rows >= GEMM_MIN_ROWS { self.gemm_pipeline_for(ty, n_in, n_out, n_rows) } else { None };
         let (pipeline, gx, gy, gz) = if let Some(g) = gemm {
-            let gz = (n_rows as u32).div_ceil(GEMM_BM);
+            let gz = (n_rows as u32).div_ceil(self.gemm_bm_for(ty, n_out, n_rows));
             if gz > self.max_workgroups_per_dim {
                 return false;
             }
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(self.gemm_bn(ty)), self.max_workgroups_per_dim);
+            let (gx, gy) = tiled_workgroups(
+                (n_out as u32).div_ceil(self.gemm_bn_for(ty, n_out, n_rows)),
+                self.max_workgroups_per_dim,
+            );
             (g, gx, gy, gz)
         } else {
             let Some((p, rows_per_wg)) = self.matvec_pipeline_for(ty, n_in) else {
@@ -4503,14 +4561,15 @@ impl WgpuComputePipelines {
             "WGSL matvec for {ty:?} requires n_in ({n_in}) to be a multiple of its block size"
         );
         if n_rows >= GEMM_MIN_ROWS {
-            if let Some(gemm) = self.gemm_pipeline(ty, n_in) {
-                let row_chunk = (self.max_workgroups_per_dim as usize) * (GEMM_BM as usize);
+            if let Some(gemm) = self.gemm_pipeline_for(ty, n_in, n_out, n_rows) {
+                let row_chunk = (self.max_workgroups_per_dim as usize) * (self.gemm_bm_for(ty, n_out, n_rows) as usize);
                 if n_rows <= row_chunk {
                     return self.dispatch_gemm_chunk(
                         device,
                         queue,
                         gemm,
-                        self.gemm_bn(ty),
+                        self.gemm_bn_for(ty, n_out, n_rows),
+                        self.gemm_bm_for(ty, n_out, n_rows),
                         w_buf,
                         x,
                         n_in,
@@ -4526,7 +4585,8 @@ impl WgpuComputePipelines {
                         device,
                         queue,
                         gemm,
-                        self.gemm_bn(ty),
+                        self.gemm_bn_for(ty, n_out, n_rows),
+                        self.gemm_bm_for(ty, n_out, n_rows),
                         w_buf,
                         x_slice,
                         n_in,
@@ -4930,7 +4990,7 @@ fn readback_f32(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     rx.recv().context("wgpu map_async channel closed")?.context("wgpu buffer map failed")?;
 
     let data = slice.get_mapped_range();
@@ -5035,8 +5095,10 @@ mod tests {
         for (name, src) in shaders {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            let mut validator =
-                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty());
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            );
             validator.validate(&module).unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
         let mut generated = vec![("MATVEC_IQ3_S".to_string(), matvec_iq3_s_wgsl())];
@@ -5046,9 +5108,12 @@ mod tests {
         for (name, src) in &generated {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}:\n{e:#?}"));
         }
     }
 

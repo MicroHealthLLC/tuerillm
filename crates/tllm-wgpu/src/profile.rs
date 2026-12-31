@@ -251,7 +251,7 @@ impl GpuTimer {
         buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         if !matches!(rx.recv(), Ok(Ok(()))) {
             return;
         }
@@ -358,7 +358,7 @@ pub(crate) fn submit(queue: &wgpu::Queue, cb: wgpu::CommandBuffer) {
 /// Blocking `device.poll(Wait)`, timed.
 pub(crate) fn wait(device: &wgpu::Device) {
     let t0 = Instant::now();
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     add(&WAIT_NS, t0);
     POLLS.fetch_add(1, Ordering::Relaxed);
 }

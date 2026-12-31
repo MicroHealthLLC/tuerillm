@@ -34,36 +34,28 @@ mod vk {
         if !enabled() {
             return None;
         }
-        // SAFETY: the raw device is created from this adapter with the extensions and features wgpu-hal itself
-        // asks for (mirrors `wgpu_hal::vulkan::Adapter::open`) plus one extension that only adds entry points.
+        // SAFETY: wgpu-hal opens the device itself (same extensions and features it would pick for `desc`, which
+        // include the cooperative-matrix features when `coop_gemm` asked for them); the callback only appends one
+        // extension that adds entry points.
         let open = unsafe {
-            adapter.as_hal::<Vulkan, _, _>(|a| {
-                let a = a?;
-                let inst = a.shared_instance().raw_instance();
-                let have = inst.enumerate_device_extension_properties(a.raw_physical_device()).ok()?;
-                if !have.iter().any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == ext::NAME)) {
-                    trace("device lacks VK_EXT_external_memory_host", "");
-                    return None;
-                }
-                let mut exts = a.required_device_extensions(desc.required_features);
-                exts.push(ext::NAME);
-                let mut phd = a.physical_device_features(&exts, desc.required_features);
-                let family = vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0]);
-                let fams = [family];
-                let ptrs: Vec<_> = exts.iter().map(|s| s.as_ptr()).collect();
-                let pre = vk::DeviceCreateInfo::default().queue_create_infos(&fams).enabled_extension_names(&ptrs);
-                let info = phd.add_to_device_create(pre);
-                let raw = inst
-                    .create_device(a.raw_physical_device(), &info, None)
-                    .inspect_err(|e| trace("vkCreateDevice", e))
-                    .ok()?;
-                a.device_from_raw(raw, None, &exts, desc.required_features, &desc.memory_hints, 0, 0)
-                    .inspect_err(|e| trace("device_from_raw", e))
-                    .ok()
-            })
-        }?;
+            let a = adapter.as_hal::<Vulkan>()?;
+            let inst = a.shared_instance().raw_instance();
+            let have = inst.enumerate_device_extension_properties(a.raw_physical_device()).ok()?;
+            if !have.iter().any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == ext::NAME)) {
+                trace("device lacks VK_EXT_external_memory_host", "");
+                return None;
+            }
+            a.open_with_callback(
+                desc.required_features,
+                &desc.required_limits,
+                &desc.memory_hints,
+                Some(Box::new(|args| args.extensions.push(ext::NAME))),
+            )
+            .inspect_err(|e| trace("open_with_callback", e))
+            .ok()?
+        };
         // SAFETY: `open` was just created from this adapter with the features in `desc`.
-        unsafe { adapter.create_device_from_hal::<Vulkan>(open, desc, None) }
+        unsafe { adapter.create_device_from_hal::<Vulkan>(open, desc) }
             .inspect_err(|e| trace("create_device_from_hal", e))
             .ok()
     }
@@ -72,18 +64,16 @@ mod vk {
     pub(crate) fn align(device: &wgpu::Device) -> Option<usize> {
         // SAFETY: read-only queries through the hal device.
         unsafe {
-            device.as_hal::<Vulkan, _, _>(|d| {
-                let d = d?;
-                if !d.enabled_device_extensions().contains(&ext::NAME) {
-                    trace("extension not enabled on this device", "");
-                    return None;
-                }
-                let inst = d.shared_instance().raw_instance();
-                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
-                inst.get_physical_device_properties2(d.raw_physical_device(), &mut p2);
-                Some(hp.min_imported_host_pointer_alignment as usize)
-            })
+            let d = device.as_hal::<Vulkan>()?;
+            if !d.enabled_device_extensions().contains(&ext::NAME) {
+                trace("extension not enabled on this device", "");
+                return None;
+            }
+            let inst = d.shared_instance().raw_instance();
+            let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+            inst.get_physical_device_properties2(d.raw_physical_device(), &mut p2);
+            Some(hp.min_imported_host_pointer_alignment as usize)
         }
     }
 
@@ -93,8 +83,8 @@ mod vk {
     pub(crate) fn import(device: &wgpu::Device, ptr: *const u8, len: usize) -> Option<wgpu::Buffer> {
         // SAFETY: raw Vulkan calls on the device's own handles; every failure path releases what it created.
         let hal = unsafe {
-            device.as_hal::<Vulkan, _, _>(|d| {
-                let d = d?;
+            (|| {
+                let d = device.as_hal::<Vulkan>()?;
                 let raw = d.raw_device();
                 let inst = d.shared_instance().raw_instance();
                 let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -146,8 +136,8 @@ mod vk {
                     raw.free_memory(mem, None);
                     return None;
                 }
-                Some(wgpu::hal::vulkan::Device::buffer_from_raw(buf))
-            })
+                Some(wgpu::hal::vulkan::Buffer::from_raw(buf))
+            })()
         }?;
         let desc = wgpu::BufferDescriptor {
             label: Some("host-import"),
@@ -247,7 +237,7 @@ pub(crate) mod staged {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Some(st) = STAGING.with(|s| s.borrow_mut().take()) {
-                let _ = st.device.poll(wgpu::Maintain::Wait);
+                let _ = st.device.poll(wgpu::PollType::wait_indefinitely());
             }
         }
     }
@@ -274,7 +264,7 @@ pub(crate) mod staged {
                 let i = st.next;
                 st.next = (st.next + 1) % st.slots.len();
                 if let Some(idx) = st.slots[i].pending.take() {
-                    let _ = st.device.poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
+                    let _ = st.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
                 }
                 let real = n.min(bytes.len().saturating_sub(off));
                 let slot = &mut st.slots[i];

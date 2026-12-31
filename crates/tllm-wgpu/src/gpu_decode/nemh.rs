@@ -346,8 +346,8 @@ impl NemhPipes {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -547,7 +547,7 @@ mod tests {
         enc.copy_buffer_to_buffer(b, 0, &st, 0, (n * 4) as u64);
         queue.submit([enc.finish()]);
         st.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let v: Vec<u32> = bytemuck::cast_slice(&st.slice(..).get_mapped_range()).to_vec();
         v
     }

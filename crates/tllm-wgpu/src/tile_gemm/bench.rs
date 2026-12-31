@@ -56,8 +56,14 @@ fn tile_bench() {
     let x: Vec<f32> = (0..n_tok * n_in).map(|_| rnd(&mut seed)).collect();
     for cfg_s in cfgs.split(',') {
         let p: Vec<u32> = cfg_s.split('x').filter_map(|s| s.parse().ok()).collect();
+        // `coop:BMxBNxSGMxSGN` benches the tensor-core kernel.
+        let coop = cfg_s.strip_prefix("coop:").and_then(crate::coop_gemm::CoopCfg::parse);
+        let p: Vec<u32> = if let Some(c) = coop { vec![c.bm, c.bn, 8, 4] } else { p };
         let cfg = TileCfg { bm: p[0], bn: p[1], tm: p[2], tn: p[3] };
-        let src = moe_tile_gemm_wgsl(ty, cfg).unwrap();
+        let src = match coop {
+            Some(c) => crate::coop_gemm::gen(ty, false, c).unwrap(),
+            None => moe_tile_gemm_wgsl(ty, cfg).unwrap(),
+        };
         let label = "mul_mat_id_tile_bench";
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
@@ -65,8 +71,8 @@ fn tile_bench() {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&pipes.layout_ro3_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pipes.layout_ro3_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -140,11 +146,11 @@ fn tile_bench() {
             }
             let t = std::time::Instant::now();
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             t.elapsed().as_secs_f64() / iters as f64
         };
         run(2);
-        let secs = run(20);
+        let secs = (0..env("TB_BATCHES", 7)).map(|_| run(20)).fold(f64::INFINITY, f64::min);
         let tf = 2.0 * n_slots as f64 * n_out as f64 * n_in as f64 / secs / 1e12;
         eprintln!(
             "TILE_BENCH {ty:?} {cfg_s} n_in={n_in} n_out={n_out} exp={n_exp} slots={n_slots}: {:.3} ms  {tf:.2} TFLOPS",
@@ -182,8 +188,14 @@ fn dense_bench() {
     let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed)).collect();
     for cfg_s in cfgs.split(',') {
         let p: Vec<u32> = cfg_s.split('x').filter_map(|s| s.parse().ok()).collect();
+        // `coop:BMxBNxSGMxSGN` benches the tensor-core kernel (cfg_s is then `coop:...`, p its numbers).
+        let coop = cfg_s.strip_prefix("coop:").and_then(crate::coop_gemm::CoopCfg::parse);
+        let p: Vec<u32> = if let Some(c) = coop { vec![c.bm, c.bn, 8, 4] } else { p };
         let cfg = TileCfg { bm: p[0], bn: p[1], tm: p[2], tn: p[3] };
-        let src = dense_tile_gemm_wgsl(ty, cfg).unwrap();
+        let src = match coop {
+            Some(c) => crate::coop_gemm::gen(ty, true, c).unwrap(),
+            None => dense_tile_gemm_wgsl(ty, cfg).unwrap(),
+        };
         let label = "gemm_tile_bench";
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
@@ -191,8 +203,8 @@ fn dense_bench() {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&pipes.layout_ro_ro_rw],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pipes.layout_ro_ro_rw)],
+            immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -236,11 +248,12 @@ fn dense_bench() {
             }
             let t = std::time::Instant::now();
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             t.elapsed().as_secs_f64() / iters as f64
         };
         run(2);
-        let secs = run(20);
+        // Best of several batches: the shared bench GPUs see foreign load, which only ever adds time.
+        let secs = (0..env("TB_BATCHES", 7)).map(|_| run(20)).fold(f64::INFINITY, f64::min);
         let tf = 2.0 * n_rows as f64 * n_out as f64 * n_in as f64 / secs / 1e12;
         eprintln!(
             "DENSE_BENCH {ty:?} {cfg_s} n_in={n_in} n_out={n_out} rows={n_rows}: {:.3} ms  {tf:.2} TFLOPS",

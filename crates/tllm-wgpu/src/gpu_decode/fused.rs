@@ -782,8 +782,8 @@ impl FusedPipes {
             });
             let pll = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -1055,8 +1055,8 @@ impl FusedPipes {
                     });
                     let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("fused-glu-moe"),
-                        bind_group_layouts: &[&self.l_glu_moe],
-                        push_constant_ranges: &[],
+                        bind_group_layouts: &[Some(&self.l_glu_moe)],
+                        immediate_size: 0,
                     });
                     self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("fused-glu-moe"),
@@ -1137,8 +1137,8 @@ impl FusedPipes {
                     });
                     let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("fused-glu"),
-                        bind_group_layouts: &[&pl.layout_ro3_rw],
-                        push_constant_ranges: &[],
+                        bind_group_layouts: &[Some(&pl.layout_ro3_rw)],
+                        immediate_size: 0,
                     });
                     self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("fused-glu"),
@@ -1195,9 +1195,12 @@ mod tests {
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
         }
     }
 
@@ -1224,7 +1227,7 @@ mod tests {
         enc.copy_buffer_to_buffer(buf, 0, &stage, 0, (n * 4) as u64);
         queue.submit(Some(enc.finish()));
         stage.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let v = bytemuck::cast_slice(&stage.slice(..).get_mapped_range()).to_vec();
         stage.unmap();
         v
@@ -1245,7 +1248,7 @@ mod tests {
         f(&mut r).unwrap();
         drop(r.pass.take());
         queue.submit(Some(enc.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     /// Fused `act(gate(x)) * up(x)` for every quant type, activation and 1..5 rows, tree and subgroup kernels,

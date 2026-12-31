@@ -88,8 +88,11 @@ fn tiled_attention_kernels_validate_with_naga() {
     for hd in [128usize, 256] {
         let src = attn_prefill_tiled_wgsl(hd);
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("validation failed: {e:#?}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("validation failed: {e:#?}"));
     }
 }

@@ -29,9 +29,7 @@ use crate::gpu_decode::{
 };
 use crate::gpu_gemma4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
-use crate::shaders::{
-    tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, GEMM_BM, GEMM_MIN_ROWS,
-};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, GEMM_MIN_ROWS};
 
 /// Rows of the logits buffer (verify batch / prompt-logprob window).
 const MAX_LOGIT_ROWS: usize = 32;
@@ -181,8 +179,8 @@ impl G4Pipes {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[l],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -908,7 +906,7 @@ impl Gemma4GpuDecoder {
         }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             // Nothing else read back this step: drive the map callback.
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
         }
@@ -1008,10 +1006,10 @@ impl Gb<'_, '_> {
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
         if rows >= GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(gw.ty));
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm = MatvecParams {
                     n_in: n_in as u32,
                     n_out: n_out as u32,

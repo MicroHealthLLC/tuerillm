@@ -9,6 +9,7 @@ pub(crate) mod attn_tiled;
 pub mod backend;
 pub mod bench;
 pub mod config;
+pub(crate) mod coop_gemm;
 pub mod cpu;
 pub mod device;
 #[doc(hidden)]

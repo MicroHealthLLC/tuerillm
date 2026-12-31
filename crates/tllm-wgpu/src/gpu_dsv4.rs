@@ -28,7 +28,7 @@ use crate::gpu_decode::{
 use crate::gpu_dsv4_shaders::*;
 use crate::gpu_qwen4_shaders::Q4_EXPAND_WGSL;
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, GEMM_BM, GEMM_BN};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams};
 use crate::wview::AsWeight;
 
 /// Most keys one attention row may touch (`window + top_k`), bounded by the kernel's shared scores.
@@ -71,8 +71,8 @@ fn kern(device: &wgpu::Device, label: &str, wgsl: &str, spec: &str) -> Kern {
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
@@ -922,10 +922,10 @@ impl<'a, 'r> Gb<'a, 'r> {
         let xb = bind(x.0, x.1, (rows * n_in * 4) as u64);
         let ob = bind(out.0, out.1, (rows * n_out * 4) as u64);
         if rows >= crate::shaders::GEMM_MIN_ROWS {
-            if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+            if let Some(gemm) = pl.gemm_pipeline_for(gw.ty, n_in, n_out, rows) {
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn_for(gw.ty, n_out, rows));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
-                let gz = (rows as u32).div_ceil(GEMM_BM);
+                let gz = (rows as u32).div_ceil(pl.gemm_bm_for(gw.ty, n_out, rows));
                 let prm =
                     MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: rows as u32, out_tile_x: gx, w_off };
                 return self.r.dispatch_res(
@@ -1502,7 +1502,8 @@ mod tests {
         let cos = dot / (na.sqrt() * nb.sqrt());
         let md = c.iter().zip(g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
-        assert!(cos >= 0.9999 && md < 5e-3, "{what}: cosine {cos}, max diff {md}");
+        // 2e-2 absolute: tensor-core GEMMs stage f16 operands (observed: cosine 0.9999992, max diff 6e-3).
+        assert!(cos >= 0.9999 && md < 2e-2, "{what}: cosine {cos}, max diff {md}");
         assert_eq!(am(c), am(g), "{what}: argmax");
     }
 
@@ -1637,9 +1638,12 @@ mod tests {
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
         }
     }
 }
