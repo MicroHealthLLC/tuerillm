@@ -161,7 +161,9 @@ fn flush_window(w: KernelWindow) {
     );
     let mut kv: Vec<_> = w.kernels.iter().collect();
     kv.sort_by_key(|k| std::cmp::Reverse(k.1 .1));
-    for (n, (cnt, ns)) in kv.into_iter().take(12) {
+    for (n, (cnt, ns)) in
+        kv.into_iter().take(std::env::var("TLLM_WGPU_PROFILE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(12))
+    {
         eprintln!(
             "  {n:<28} {:>6.0}x/tok {:>8.3}ms/tok {:>5.1}%  avg {:>7.1}us",
             *cnt as f64 / toks,
