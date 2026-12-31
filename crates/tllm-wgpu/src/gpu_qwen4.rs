@@ -1055,6 +1055,7 @@ impl Qwen4GpuDecoder {
         let max_wg = accel.pipelines.max_workgroups_per_dim;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_forward") });
         let mut gs = self.seqs.remove(&seq).unwrap();
+        let mut timer = crate::profile::GpuTimer::new(device, queue, self.kernel_names(accel));
         let mut slot_used = 0usize;
         let mut consumed = n;
         let mut graph_slots = 0usize;
@@ -1074,7 +1075,7 @@ impl Qwen4GpuDecoder {
                         logits_row: need_logits.then_some(j),
                         from_row: true,
                     };
-                    slot_used = self.record_graph(accel, &mut enc, slot_used, &gs, &args)?;
+                    slot_used = self.record_graph(accel, &mut enc, slot_used, &gs, &args, &mut timer)?;
                     graph_slots = slot_used - before;
                     consumed = j + 1;
                 }
@@ -1087,7 +1088,7 @@ impl Qwen4GpuDecoder {
                     logits_row: need_logits.then_some(0),
                     from_row: false,
                 };
-                slot_used = self.record_graph(accel, &mut enc, 0, &gs, &args)?;
+                slot_used = self.record_graph(accel, &mut enc, 0, &gs, &args, &mut timer)?;
             }
             Ok(())
         })();
@@ -1148,6 +1149,7 @@ impl Qwen4GpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
+        let prof_buf = timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
         crate::profile::submit(queue, enc.finish());
         let (stx, srx) = std::sync::mpsc::channel();
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
@@ -1172,6 +1174,9 @@ impl Qwen4GpuDecoder {
                 }
             }
         };
+        if let (Some(t), Some(buf)) = (timer.take(), prof_buf) {
+            t.collect(device, &buf);
+        }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
@@ -1184,6 +1189,36 @@ impl Qwen4GpuDecoder {
         Ok((rows, consumed))
     }
 
+    fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
+        let mut out = HashMap::new();
+        self.base.names(&mut out);
+        crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
+        let ip = &self.ip;
+        for (p, n) in [
+            (&ip.expand, "q4/expand"),
+            (&ip.hc_in, "q4/hc_in"),
+            (&ip.hc_act, "q4/hc_act"),
+            (&ip.hc_mix, "q4/hc_mix"),
+            (&ip.dn_conv, "q4/dn_conv"),
+            (&ip.dn_step, "q4/dn_step"),
+            (&ip.dn_gnorm, "q4/dn_gnorm"),
+            (&ip.ple_gate, "q4/ple_gate"),
+            (&ip.ple_conv, "q4/ple_conv"),
+            (&ip.q_prep, "q4/q_prep"),
+            (&ip.k_prep, "q4/k_prep"),
+            (&ip.pool, "q4/pool"),
+            (&ip.select, "q4/select"),
+            (&ip.attn, "q4/attn"),
+            (&ip.route, "q4/route"),
+            (&ip.group_jobs, "q4/group_jobs"),
+            (&self.shared_gate_pipe, "q4/shared_gate"),
+        ] {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_graph(
         &self,
         accel: &WgpuAccel,
@@ -1191,12 +1226,13 @@ impl Qwen4GpuDecoder {
         slot_start: usize,
         gs: &GpuSeq,
         a: &GraphArgs,
+        timer: &mut Option<crate::profile::GpuTimer>,
     ) -> Result<usize> {
         let _rec = crate::profile::scope(crate::profile::Bucket::Record);
         let pass = enc
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("q4_graph"), timestamp_writes: None })
             .forget_lifetime();
-        let r = Rec {
+        let mut r = Rec {
             device: &accel.device,
             queue: &accel.queue,
             params: &self.params,
@@ -1206,10 +1242,21 @@ impl Qwen4GpuDecoder {
             enc: None,
             timer: None,
         };
+        if let Some(t) = timer.take() {
+            let fresh = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("q4_idle") });
+            r.enc = Some(std::mem::replace(enc, fresh));
+            r.timer = Some(t);
+        }
         let mut gb = Gb { d: self, accel, r, m: a.m, pos0: a.pos0 };
-        gb.run(gs, a)?;
+        let run = gb.run(gs, a);
         let slot = gb.r.slot;
         gb.r.pass = None;
+        let back = gb.r.enc.take();
+        *timer = gb.r.timer.take();
+        if let Some(e) = back {
+            *enc = e;
+        }
+        run?;
         crate::profile::note_dispatches(slot.saturating_sub(slot_start));
         Ok(slot)
     }
