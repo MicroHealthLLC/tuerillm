@@ -669,6 +669,13 @@ impl CpuGgufBackend {
         Ok(out)
     }
 
+    /// Plain LM-head matmul of already-normalized hidden rows `[m, hidden]` (no output norm, logit scale or
+    /// softcap): a DFlash drafter applies its own output norm and llama.cpp feeds its raw logits to the selector.
+    pub(crate) fn lm_head_raw(&self, accel: &dyn ComputeAccel, hidden_rows: &[f32], m: usize) -> Result<Vec<f32>> {
+        let lm_head = self.output.as_ref().unwrap_or(&self.token_embd);
+        lm_head.matmul(&self.gguf, accel, hidden_rows, m, self.n_threads)
+    }
+
     /// Score hidden rows `[m, hidden]` through the target model's output norm + LM head + scale/softcap.
     pub(crate) fn score_lm_head(&self, accel: &dyn ComputeAccel, hidden_rows: &[f32], m: usize) -> Result<Vec<f32>> {
         let h = self.cfg.hidden;

@@ -574,44 +574,53 @@ impl DflashDrafter {
             rms_norm(&mut draft_h[r * h..(r + 1) * h], &self.output_norm, c.eps);
         }
         let vocab = target.config().vocab;
-        let flat_logits = target.score_lm_head(accel, &draft_h, n_draft)?;
+        let flat_logits = target.lm_head_raw(accel, &draft_h, n_draft)?;
 
-        // Greedy selection (with optional low-rank token-tree selector walk).
+        // Greedy selection (with the DFlash-2 selector lattice walk, as llama.cpp `build_dflash2_selector` + the
+        // `draft_dflash2` walk): position `r` has `top_k` candidates (the top-k of its logits); the score of
+        // candidate `j` after predecessor `p` is `logit[j] + sum_k z[k] * pred[p][k] * succ[j][k]` with
+        // `z = selector_hidden(h)`, where the predecessor of the first position is the anchor token and of later
+        // positions the candidates of the previous position. The walk takes the argmax candidate given the
+        // predecessor chosen one position earlier.
         let mut out = Vec::with_capacity(n_draft);
         if let Some(sel) = &self.selector {
             let z_all = sel.hidden_proj.matmul(wgpu_accel, &draft_h, n_draft, self.n_threads)?;
+            let top_k = sel.top_k.min(vocab);
             let mut pred_vec = vec![0.0f32; sel.rank];
             let mut succ_vec = vec![0.0f32; sel.rank];
-            let mut prev = anchor;
+            let mut prev_cands: Vec<usize> = vec![anchor as usize];
+            let mut predecessor = 0usize;
             for r in 0..n_draft {
                 let lg = &flat_logits[r * vocab..(r + 1) * vocab];
-                let top_k = sel.top_k.min(vocab);
                 let mut idx: Vec<usize> = (0..vocab).collect();
                 idx.select_nth_unstable_by(top_k - 1, |&a, &b| lg[b].total_cmp(&lg[a]));
                 idx.truncate(top_k);
+                idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
                 let z = &z_all[r * sel.rank..(r + 1) * sel.rank];
-                if (prev as usize) < sel.pred_embd.n_out && sel.pred_embd.n_in == sel.rank {
-                    sel.pred_embd.gather_row(prev as usize, &mut pred_vec)?;
+                let pred_tok = prev_cands[predecessor.min(prev_cands.len() - 1)];
+                if pred_tok < sel.pred_embd.n_out && sel.pred_embd.n_in == sel.rank {
+                    sel.pred_embd.gather_row(pred_tok, &mut pred_vec)?;
                 } else {
                     pred_vec.fill(0.0);
                 }
-                let mut best_tok = idx[0] as u32;
+                let mut best = 0usize;
                 let mut best_sc = f32::NEG_INFINITY;
-                for &cand in &idx {
+                for (j, &cand) in idx.iter().enumerate() {
                     let tr = if cand < sel.succ_embd.n_out && sel.succ_embd.n_in == sel.rank {
                         sel.succ_embd.gather_row(cand, &mut succ_vec)?;
-                        z.iter().zip(&pred_vec).zip(&succ_vec).map(|((&zv, &pv), &sv)| (zv + pv) * sv).sum::<f32>()
+                        z.iter().zip(&pred_vec).zip(&succ_vec).map(|((&zv, &pv), &sv)| zv * pv * sv).sum::<f32>()
                     } else {
                         0.0
                     };
-                    let sc = lg[cand] + 0.05 * tr;
+                    let sc = lg[cand] + tr;
                     if sc > best_sc {
                         best_sc = sc;
-                        best_tok = cand as u32;
+                        best = j;
                     }
                 }
-                out.push(best_tok);
-                prev = best_tok;
+                out.push(idx[best] as u32);
+                predecessor = best;
+                prev_cands = idx;
             }
         } else {
             for r in 0..n_draft {
@@ -752,7 +761,7 @@ impl DflashDrafter {
                 }
             }
             rms_norm(&mut x, &self.output_norm, c.eps);
-            let lg = target.score_lm_head(accel, &x, 1)?;
+            let lg = target.lm_head_raw(accel, &x, 1)?;
             let tok =
                 lg.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0);
             out.push(tok);
