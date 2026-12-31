@@ -2719,48 +2719,88 @@ impl NhRank {
                 self.k.quantize_act_q8(&mut sc.z_act, normed, (m * h / 32) as u32)?;
                 &sc.z_act
             };
-            let max_tiles =
-                i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, &ids, ne, n_pairs)?;
-            i8m.launch_grouped(
-                &self.s,
-                up_i8.kind,
-                &mut sc.i8_inter,
-                act_in,
-                &sc.i8_tiles,
-                &sc.i8_tmeta,
-                &sc.i8_perm,
-                &up_i8.p0_ptrs,
-                &up_i8.p1_ptrs,
-                up_i8.p2_ptrs.as_ref(),
-                None,
-                h,
-                c.moe_ff,
-                tk,
-                max_tiles,
-                false,
-                false,
-            )?;
+            let max_tiles = if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    up_i8.kind,
+                    &mut sc.i8_inter,
+                    act_in,
+                    &ids,
+                    &up_i8.p0_ptrs,
+                    &up_i8.p1_ptrs,
+                    up_i8.p2_ptrs.as_ref(),
+                    None,
+                    h,
+                    c.moe_ff,
+                    tk,
+                    false,
+                    false,
+                )?;
+                0
+            } else {
+                let mt =
+                    i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, &ids, ne, n_pairs)?;
+                i8m.launch_grouped(
+                    &self.s,
+                    up_i8.kind,
+                    &mut sc.i8_inter,
+                    act_in,
+                    &sc.i8_tiles,
+                    &sc.i8_tmeta,
+                    &sc.i8_perm,
+                    &up_i8.p0_ptrs,
+                    &up_i8.p1_ptrs,
+                    up_i8.p2_ptrs.as_ref(),
+                    None,
+                    h,
+                    c.moe_ff,
+                    tk,
+                    mt,
+                    false,
+                    false,
+                )?;
+                mt
+            };
             self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
             self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
-            i8m.launch_grouped(
-                &self.s,
-                dn_i8.kind,
-                out,
-                &sc.inter_act,
-                &sc.i8_tiles,
-                &sc.i8_tmeta,
-                &sc.i8_perm,
-                &dn_i8.p0_ptrs,
-                &dn_i8.p1_ptrs,
-                dn_i8.p2_ptrs.as_ref(),
-                Some(&*tw),
-                c.moe_ff,
-                h,
-                tk,
-                max_tiles,
-                true,
-                true,
-            )?;
+            if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    dn_i8.kind,
+                    out,
+                    &sc.inter_act,
+                    &ids,
+                    &dn_i8.p0_ptrs,
+                    &dn_i8.p1_ptrs,
+                    dn_i8.p2_ptrs.as_ref(),
+                    Some(&*tw),
+                    c.moe_ff,
+                    h,
+                    tk,
+                    true,
+                    true,
+                )?;
+            } else {
+                i8m.launch_grouped(
+                    &self.s,
+                    dn_i8.kind,
+                    out,
+                    &sc.inter_act,
+                    &sc.i8_tiles,
+                    &sc.i8_tmeta,
+                    &sc.i8_perm,
+                    &dn_i8.p0_ptrs,
+                    &dn_i8.p1_ptrs,
+                    dn_i8.p2_ptrs.as_ref(),
+                    Some(&*tw),
+                    c.moe_ff,
+                    h,
+                    tk,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
         } else if w.up.frag {
             if m <= crate::moe::MAX_TOKENS {
                 let mut sc = self.moe_bufs.borrow_mut();

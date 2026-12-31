@@ -1742,74 +1742,139 @@ impl Ctx<'_> {
             unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
         }
         let mut combined = false;
-        if rows >= GROUPED_MIN_ROWS && c.n_experts <= 512 {
+        if (rows == 1 || rows >= GROUPED_MIN_ROWS) && c.n_experts <= 512 {
             if let (Some(i8m), Some(i8l), Some(i8_tiles), Some(i8_up)) =
                 (self.d.i8moe.as_ref(), l.i8_moe.as_ref(), sc.i8_tiles.as_mut(), sc.i8_up.as_mut())
             {
                 let n_pairs = rows * c.n_used;
                 self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
-                let max_tiles =
-                    i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?;
-                i8m.launch_grouped(
-                    self.s(),
-                    i8l.gate.kind,
-                    &mut sc.mid,
-                    &sc.a_xn,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    &i8l.gate.p0_ptrs,
-                    &i8l.gate.p1_ptrs,
-                    i8l.gate.p2_ptrs.as_ref(),
-                    None,
-                    c.hidden,
-                    l.n_ff,
-                    c.n_used,
-                    max_tiles,
-                    false,
-                    false,
-                )?;
-                i8m.launch_grouped(
-                    self.s(),
-                    i8l.up.kind,
-                    i8_up,
-                    &sc.a_xn,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    &i8l.up.p0_ptrs,
-                    &i8l.up.p1_ptrs,
-                    i8l.up.p2_ptrs.as_ref(),
-                    None,
-                    c.hidden,
-                    l.n_ff,
-                    c.n_used,
-                    max_tiles,
-                    false,
-                    false,
-                )?;
+                let max_tiles = if rows == 1 {
+                    None
+                } else {
+                    Some(i8m.sort_pairs(
+                        self.s(),
+                        &mut sc.order,
+                        i8_tiles,
+                        &mut sc.ntiles,
+                        &sc.ids,
+                        c.n_experts,
+                        n_pairs,
+                    )?)
+                };
+                if let Some(max_tiles) = max_tiles {
+                    i8m.launch_grouped(
+                        self.s(),
+                        i8l.gate.kind,
+                        &mut sc.mid,
+                        &sc.a_xn,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        &i8l.gate.p0_ptrs,
+                        &i8l.gate.p1_ptrs,
+                        i8l.gate.p2_ptrs.as_ref(),
+                        None,
+                        c.hidden,
+                        l.n_ff,
+                        c.n_used,
+                        max_tiles,
+                        false,
+                        false,
+                    )?;
+                    i8m.launch_grouped(
+                        self.s(),
+                        i8l.up.kind,
+                        i8_up,
+                        &sc.a_xn,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        &i8l.up.p0_ptrs,
+                        &i8l.up.p1_ptrs,
+                        i8l.up.p2_ptrs.as_ref(),
+                        None,
+                        c.hidden,
+                        l.n_ff,
+                        c.n_used,
+                        max_tiles,
+                        false,
+                        false,
+                    )?;
+                } else {
+                    i8m.launch_m1(
+                        self.s(),
+                        i8l.gate.kind,
+                        &mut sc.mid,
+                        &sc.a_xn,
+                        &sc.ids,
+                        &i8l.gate.p0_ptrs,
+                        &i8l.gate.p1_ptrs,
+                        i8l.gate.p2_ptrs.as_ref(),
+                        None,
+                        c.hidden,
+                        l.n_ff,
+                        c.n_used,
+                        false,
+                        false,
+                    )?;
+                    i8m.launch_m1(
+                        self.s(),
+                        i8l.up.kind,
+                        i8_up,
+                        &sc.a_xn,
+                        &sc.ids,
+                        &i8l.up.p0_ptrs,
+                        &i8l.up.p1_ptrs,
+                        i8l.up.p2_ptrs.as_ref(),
+                        None,
+                        c.hidden,
+                        l.n_ff,
+                        c.n_used,
+                        false,
+                        false,
+                    )?;
+                }
                 self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * l.n_ff, limit)?;
                 self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * l.n_ff / 32) as u32)?;
                 self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
-                i8m.launch_grouped(
-                    self.s(),
-                    i8l.down.kind,
-                    out,
-                    &sc.a_mid,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    &i8l.down.p0_ptrs,
-                    &i8l.down.p1_ptrs,
-                    i8l.down.p2_ptrs.as_ref(),
-                    Some(&sc.wts),
-                    l.n_ff,
-                    c.hidden,
-                    c.n_used,
-                    max_tiles,
-                    true,
-                    true,
-                )?;
+                if let Some(max_tiles) = max_tiles {
+                    i8m.launch_grouped(
+                        self.s(),
+                        i8l.down.kind,
+                        out,
+                        &sc.a_mid,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        &i8l.down.p0_ptrs,
+                        &i8l.down.p1_ptrs,
+                        i8l.down.p2_ptrs.as_ref(),
+                        Some(&sc.wts),
+                        l.n_ff,
+                        c.hidden,
+                        c.n_used,
+                        max_tiles,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    i8m.launch_m1(
+                        self.s(),
+                        i8l.down.kind,
+                        out,
+                        &sc.a_mid,
+                        &sc.ids,
+                        &i8l.down.p0_ptrs,
+                        &i8l.down.p1_ptrs,
+                        i8l.down.p2_ptrs.as_ref(),
+                        Some(&sc.wts),
+                        l.n_ff,
+                        c.hidden,
+                        c.n_used,
+                        true,
+                        true,
+                    )?;
+                }
                 combined = true;
             }
         }

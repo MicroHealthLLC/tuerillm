@@ -32,6 +32,7 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
 use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
+use crate::unified_moe::{SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -330,6 +331,80 @@ fn repack_i8_experts(
     Ok(Some(I8MoeExperts { kind, weights, p0_ptrs, p1_ptrs, p2_ptrs }))
 }
 
+/// Repack one 3-D expert tensor expert-by-expert into host `(p0, p1, p2)` bytes and wrap it in
+/// [`UnifiedI8Matrix::from_tiered_bytes`]. Peak VRAM is bounded to a single expert (`~tmp + 1 I8tcWeight`).
+fn load_tiered_i8_matrix(
+    g: &Gguf,
+    ctx: &Arc<CudaContext>,
+    s: &Arc<CudaStream>,
+    w4k: &crate::w4_marlin::W4MarlinKernels,
+    name: &str,
+    n_slots: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<(UnifiedI8Matrix, GgmlType)> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(
+        n_exp <= 512 && crate::w4_marlin::W4MarlinKernels::supports_i8tc(t.ty, n_in),
+        "{name}: tiered TLLM-INT8 fallback unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut b0 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut raw_p0 = Vec::new();
+    let mut raw_p1 = Vec::new();
+    let mut raw_p2: Option<Vec<u8>> = None;
+
+    for e in 0..n_exp {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        if e == 0 {
+            kind = w.kind;
+            b0 = w.p0.len();
+            b1 = w.p1.len();
+            b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
+            raw_p0 = vec![0u8; n_exp * b0];
+            raw_p1 = vec![0u8; n_exp * b1];
+            raw_p2 = (b2 > 0).then(|| vec![0u8; n_exp * b2]);
+        } else {
+            ensure!(
+                w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
+                "{name}: expert {e} repacked plane size mismatch"
+            );
+        }
+        s.memcpy_dtoh(&w.p0, &mut raw_p0[e * b0..(e + 1) * b0])?;
+        s.memcpy_dtoh(&w.p1, &mut raw_p1[e * b1..(e + 1) * b1])?;
+        if let (Some(p2), Some(dst2)) = (w.p2.as_ref(), raw_p2.as_mut()) {
+            s.memcpy_dtoh(p2, &mut dst2[e * b2..(e + 1) * b2])?;
+        }
+    }
+    s.synchronize()?;
+    let mat = UnifiedI8Matrix::from_tiered_bytes(
+        ctx,
+        s,
+        kind,
+        n_in,
+        n_out,
+        n_exp,
+        n_slots,
+        b0,
+        b1,
+        b2,
+        &raw_p0,
+        &raw_p1,
+        raw_p2.as_deref(),
+    )?;
+    Ok((mat, t.ty))
+}
+
 /// Contiguous layer ranges `(lo, hi)` per GPU, proportional to each GPU's free memory (embedding on the first stage,
 /// LM head on the last). `TLLM_LING_SPLIT=a,b,...` overrides the per-stage layer counts.
 fn split_layers(g: &Gguf, c: &LingConfig, ords: &[usize]) -> Result<Vec<(usize, usize)>> {
@@ -462,13 +537,39 @@ enum Mix {
     Mla(MlaW),
 }
 
+#[allow(clippy::large_enum_variant)]
+enum MoeExperts {
+    Resident {
+        gate: Experts,
+        up: Experts,
+        down: Experts,
+        i8: Option<I8MoeLayer>,
+    },
+    Tiered {
+        layer: Box<std::cell::RefCell<UnifiedMoeLayer>>,
+        #[allow(dead_code)]
+        gate_ty: GgmlType,
+        #[allow(dead_code)]
+        up_ty: GgmlType,
+        #[allow(dead_code)]
+        down_ty: GgmlType,
+    },
+}
+
+impl MoeExperts {
+    #[allow(dead_code)]
+    fn tys(&self) -> (GgmlType, GgmlType, GgmlType) {
+        match self {
+            Self::Resident { gate, up, down, .. } => (gate.ty, up.ty, down.ty),
+            Self::Tiered { gate_ty, up_ty, down_ty, .. } => (*gate_ty, *up_ty, *down_ty),
+        }
+    }
+}
+
 struct MoeW {
     router: QuantWeight,
     bias: CudaSlice<f32>,
-    gate: Experts,
-    up: Experts,
-    down: Experts,
-    i8: Option<I8MoeLayer>,
+    experts: MoeExperts,
     sh_gate: QuantWeight,
     sh_up: QuantWeight,
     sh_down: QuantWeight,
@@ -711,7 +812,7 @@ pub struct LingBackend {
     graphs: std::cell::RefCell<HashMap<usize, SendGraph>>,
     capturing: std::cell::Cell<bool>,
     graphs_broken: std::cell::Cell<bool>,
-    /// MoE layers resident in VRAM (always every layer; the second field is kept for tooling and is 0)
+    /// `(resident MoE layers, tiered MoE layers)` backed by [`UnifiedMoeLayer`].
     pub expert_split: (usize, usize),
     prof: bool,
     /// `TLLM_LING_SKIP=kda,mla,moe,shared` (timing experiments only: the output is garbage)
@@ -912,7 +1013,7 @@ impl LingBackend {
         }
         tracing::info!("Ling: latent KV pool {n_blocks} blocks x {BLOCK_SIZE} tokens x {} layers", pools.len());
 
-        // ---- experts: all resident in VRAM (server mode never offloads to host memory) -------
+        // ---- experts: resident in VRAM when they fit, else tiered via UnifiedMoeLayer --------
         let free = ctx.mem_get_info()?.0 as u64;
         let reserve =
             std::env::var("TLLM_LING_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
@@ -920,32 +1021,171 @@ impl LingBackend {
             Some(mb) => mb << 20,
             None => free.saturating_sub(reserve),
         };
+        let tiered_reserve =
+            std::env::var("TLLM_LING_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20;
+        let tiered_slots_override = std::env::var("TLLM_LING_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
+        let tiles_u32 = (c.n_experts + (max_rows * c.top_k).div_ceil(16) + 1) * 4;
+        let up_f32 = max_rows * c.top_k * c.n_ff_exp;
+        let i8_scratch_bytes = (tiles_u32 * 4 + up_f32 * 4) as u64;
+        let mut dense_max_w = c.hidden;
+        let mut dense_max_in = c.hidden;
+        let mut see_dims = |n_in: usize, n_out: usize| {
+            dense_max_w = dense_max_w.max(n_in * n_out);
+            dense_max_in = dense_max_in.max(n_in);
+        };
+        for l in &layers {
+            match &l.mix {
+                Mix::Kda(w) => {
+                    [&w.q, &w.k, &w.v, &w.f_a, &w.g_a, &w.out].into_iter().for_each(|q| see_dims(q.n_in, q.n_out));
+                }
+                Mix::Mla(w) => {
+                    [&w.kv_a, &w.gate, &w.out].into_iter().for_each(|q| see_dims(q.n_in, q.n_out));
+                    match &w.q {
+                        QProj::Plain(q) => see_dims(q.n_in, q.n_out),
+                        QProj::Lora { a, b, .. } => {
+                            see_dims(a.n_in, a.n_out);
+                            see_dims(b.n_in, b.n_out);
+                        }
+                    }
+                }
+            }
+            if let Ffn::Dense { gate, up, down } = &l.ffn {
+                [gate, up, down].into_iter().for_each(|q| see_dims(q.n_in, q.n_out));
+            }
+        }
+        see_dims(c.hidden, c.n_ff_shared);
+        see_dims(c.n_ff_shared, c.hidden);
+        let dense_scratch_bytes = ((dense_max_w + max_rows * dense_max_in) * std::mem::size_of::<u16>()) as u64;
+
         let mut n_res = 0usize;
+        let mut n_tiered = 0usize;
+        let mut tiered_logged = false;
         for il in c.n_dense.max(lo)..hi {
             let p = format!("blk.{il}");
-            let need = (expert_bytes(&g, &format!("{p}.ffn_gate_exps.weight"))?
-                + expert_bytes(&g, &format!("{p}.ffn_up_exps.weight"))?
-                + expert_bytes(&g, &format!("{p}.ffn_down_exps.weight"))?) as u64;
-            ensure!(
-                need <= budget,
-                "Ling: layer {il} experts ({:.2} GB) do not fit in the remaining {:.2} GB of VRAM; server mode keeps every \
-                 weight resident on the GPU, use a smaller quantisation or more GPUs",
-                need as f64 / 1e9,
-                budget as f64 / 1e9
-            );
-            budget -= need;
-            n_res += 1;
-            let moe = MoeW {
-                router: load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?,
-                bias: load_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?,
-                gate: load_experts(&g, &s, &format!("{p}.ffn_gate_exps.weight"))?,
-                up: load_experts(&g, &s, &format!("{p}.ffn_up_exps.weight"))?,
-                down: load_experts(&g, &s, &format!("{p}.ffn_down_exps.weight"))?,
-                i8: None,
-                sh_gate: load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?,
-                sh_up: load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?,
-                sh_down: load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?,
+            let g_name = format!("{p}.ffn_gate_exps.weight");
+            let u_name = format!("{p}.ffn_up_exps.weight");
+            let d_name = format!("{p}.ffn_down_exps.weight");
+            let need = (expert_bytes(&g, &g_name)? + expert_bytes(&g, &u_name)? + expert_bytes(&g, &d_name)?) as u64;
+            let router = load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?;
+            let bias = load_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?;
+            let sh_gate = load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?;
+            let sh_up = load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?;
+            let sh_down = load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?;
+            let experts = if need <= budget {
+                budget -= need;
+                n_res += 1;
+                MoeExperts::Resident {
+                    gate: load_experts(&g, &s, &g_name)?,
+                    up: load_experts(&g, &s, &u_name)?,
+                    down: load_experts(&g, &s, &d_name)?,
+                    i8: None,
+                }
+            } else {
+                let can = canon.as_ref().with_context(|| {
+                    format!(
+                        "Ling: layer {il} experts ({:.2} GB) do not fit in {:.2} GB remaining VRAM, \
+                         and CanonicalLinear PTX is unavailable for tiered TLLM-INT8 fallback",
+                        need as f64 / 1e9,
+                        budget as f64 / 1e9
+                    )
+                })?;
+                ensure!(
+                    i8moe.is_some(),
+                    "Ling: layer {il} experts ({:.2} GB) do not fit in {:.2} GB remaining VRAM, \
+                     and I8MoeKernels PTX is unavailable for tiered TLLM-INT8 fallback",
+                    need as f64 / 1e9,
+                    budget as f64 / 1e9
+                );
+                let mut rem_tiered = 0usize;
+                for j in il..hi {
+                    let pj = format!("blk.{j}");
+                    let j_need = (expert_bytes(&g, &format!("{pj}.ffn_gate_exps.weight"))?
+                        + expert_bytes(&g, &format!("{pj}.ffn_up_exps.weight"))?
+                        + expert_bytes(&g, &format!("{pj}.ffn_down_exps.weight"))?)
+                        as u64;
+                    if j_need > budget {
+                        rem_tiered += 1;
+                    }
+                }
+                let mut rem_shared_router_bytes = 0u64;
+                for j in (il + 1)..hi {
+                    let pj = format!("blk.{j}");
+                    for suffix in [
+                        "ffn_gate_inp.weight",
+                        "exp_probs_b.bias",
+                        "ffn_gate_shexp.weight",
+                        "ffn_up_shexp.weight",
+                        "ffn_down_shexp.weight",
+                    ] {
+                        if let Ok(t) = g.tensor(&format!("{pj}.{suffix}")) {
+                            rem_shared_router_bytes = rem_shared_router_bytes.saturating_add(t.n_bytes() as u64);
+                        }
+                    }
+                }
+                let g_t = g.tensor(&g_name)?;
+                let u_t = g.tensor(&u_name)?;
+                let d_t = g.tensor(&d_name)?;
+                let g_per_raw = g_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64);
+                let u_per_raw = u_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64);
+                let d_per_raw = d_t.ty.bytes_for((c.n_ff_exp * c.hidden) as u64);
+                let peak_per_raw = g_per_raw.max(u_per_raw).max(d_per_raw);
+                let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, c.hidden, c.n_ff_exp)
+                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, c.hidden, c.n_ff_exp)
+                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, c.n_ff_exp, c.hidden))
+                    as u64;
+                let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                let repack_tmp_bytes = (peak_per_raw + 64) as u64 + slot_bytes;
+                let headroom = tiered_reserve
+                    .saturating_add(dense_scratch_bytes)
+                    .saturating_add(i8_scratch_bytes)
+                    .saturating_add(rem_shared_router_bytes)
+                    .saturating_add(ptr_table_bytes)
+                    .saturating_add(repack_tmp_bytes);
+                let cur_free = ctx.mem_get_info()?.0 as u64;
+                ensure!(
+                    cur_free > headroom.saturating_add(slot_bytes),
+                    "Ling: layer {il} tiered experts need at least {:.1} MiB for 1 VRAM slot + {:.1} MiB headroom, \
+                     but only {:.1} MiB VRAM is free",
+                    slot_bytes as f64 / (1u64 << 20) as f64,
+                    headroom as f64 / (1u64 << 20) as f64,
+                    cur_free as f64 / (1u64 << 20) as f64
+                );
+                let pool_budget = cur_free.saturating_sub(headroom);
+                let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                let n_slots = match tiered_slots_override {
+                    Some(ov) => ov.clamp(1, c.n_experts),
+                    None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, c.n_experts),
+                };
+                if !tiered_logged {
+                    tiered_logged = true;
+                    tracing::info!(
+                        first_layer = il,
+                        rem_tiered,
+                        n_slots,
+                        top_k = c.top_k,
+                        slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                        free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                        headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                        "Ling: falling back to UnifiedMoeLayer::Tiered (pinned host RAM + bounded VRAM slots)"
+                    );
+                    if n_slots < c.top_k {
+                        tracing::warn!(
+                            n_slots,
+                            top_k = c.top_k,
+                            "Ling: tiered VRAM slots < top_k; single-token decode will split into multiple waves"
+                        );
+                    }
+                }
+                let mut tmp = s.alloc_zeros::<u8>(peak_per_raw + 64)?;
+                let (u_gate, gate_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &g_name, n_slots, &mut tmp)?;
+                let (u_up, up_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &u_name, n_slots, &mut tmp)?;
+                let (u_down, down_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &d_name, n_slots, &mut tmp)?;
+                let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
+                let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                n_tiered += 1;
+                MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
             };
+            let moe = MoeW { router, bias, experts, sh_gate, sh_up, sh_down };
             layers[il - lo].ffn = Ffn::Moe(Box::new(moe));
             if (il + 1) % 8 == 0 {
                 tracing::info!("Ling: loaded {}/{} layers", il + 1, c.n_layers);
@@ -1099,24 +1339,24 @@ impl LingBackend {
                 let mut peak_tmp = 0u64;
                 for l in &layers {
                     if let Ffn::Moe(m) = &l.ffn {
-                        let bg = i8_expert_bytes(m.gate.ty, c.hidden, c.n_ff_exp, c.n_experts);
-                        let bu = i8_expert_bytes(m.up.ty, c.hidden, c.n_ff_exp, c.n_experts);
-                        let bd = i8_expert_bytes(m.down.ty, c.n_ff_exp, c.hidden, c.n_experts);
-                        if bg > 0 && bu > 0 && bd > 0 {
-                            extra_i8 = extra_i8
-                                .saturating_add(bg as u64)
-                                .saturating_add(bu as u64)
-                                .saturating_add(bd as u64)
-                                .saturating_add((3 * 3 * c.n_experts * 8) as u64);
-                            peak_tmp = peak_tmp
-                                .max(m.gate.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
-                                .max(m.up.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
-                                .max(m.down.ty.bytes_for((c.n_ff_exp * c.hidden) as u64) as u64 + 64);
+                        if let MoeExperts::Resident { gate, up, down, .. } = &m.experts {
+                            let bg = i8_expert_bytes(gate.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                            let bu = i8_expert_bytes(up.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                            let bd = i8_expert_bytes(down.ty, c.n_ff_exp, c.hidden, c.n_experts);
+                            if bg > 0 && bu > 0 && bd > 0 {
+                                extra_i8 = extra_i8
+                                    .saturating_add(bg as u64)
+                                    .saturating_add(bu as u64)
+                                    .saturating_add(bd as u64)
+                                    .saturating_add((3 * 3 * c.n_experts * 8) as u64);
+                                peak_tmp = peak_tmp
+                                    .max(gate.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
+                                    .max(up.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
+                                    .max(down.ty.bytes_for((c.n_ff_exp * c.hidden) as u64) as u64 + 64);
+                            }
                         }
                     }
                 }
-                let tiles_u32 = (c.n_experts + (max_rows * c.top_k).div_ceil(16) + 1) * 4;
-                let up_f32 = max_rows * c.top_k * c.n_ff_exp;
                 let scratch_extra = (tiles_u32 * 4 + up_f32 * 4) as u64;
                 let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
                 if extra_i8 > 0
@@ -1126,48 +1366,50 @@ impl LingBackend {
                     let mut n_rep = 0usize;
                     for l in &mut layers {
                         if let Ffn::Moe(m) = &mut l.ffn {
-                            if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.gate.ty, c.hidden)
-                                || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.up.ty, c.hidden)
-                                || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(m.down.ty, c.n_ff_exp)
-                            {
-                                continue;
-                            }
-                            let g_i8 = repack_i8_experts(
-                                &s,
-                                &can.k,
-                                &m.gate.dev,
-                                m.gate.ty,
-                                c.hidden,
-                                c.n_ff_exp,
-                                c.n_experts,
-                                0,
-                                c.n_experts,
-                            )?;
-                            let u_i8 = repack_i8_experts(
-                                &s,
-                                &can.k,
-                                &m.up.dev,
-                                m.up.ty,
-                                c.hidden,
-                                c.n_ff_exp,
-                                c.n_experts,
-                                0,
-                                c.n_experts,
-                            )?;
-                            let dn_i8 = repack_i8_experts(
-                                &s,
-                                &can.k,
-                                &m.down.dev,
-                                m.down.ty,
-                                c.n_ff_exp,
-                                c.hidden,
-                                c.n_experts,
-                                0,
-                                c.n_experts,
-                            )?;
-                            if let (Some(gate), Some(up), Some(down)) = (g_i8, u_i8, dn_i8) {
-                                m.i8 = Some(I8MoeLayer { gate, up, down });
-                                n_rep += 1;
+                            if let MoeExperts::Resident { gate, up, down, i8 } = &mut m.experts {
+                                if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(gate.ty, c.hidden)
+                                    || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(up.ty, c.hidden)
+                                    || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(down.ty, c.n_ff_exp)
+                                {
+                                    continue;
+                                }
+                                let g_i8 = repack_i8_experts(
+                                    &s,
+                                    &can.k,
+                                    &gate.dev,
+                                    gate.ty,
+                                    c.hidden,
+                                    c.n_ff_exp,
+                                    c.n_experts,
+                                    0,
+                                    c.n_experts,
+                                )?;
+                                let u_i8 = repack_i8_experts(
+                                    &s,
+                                    &can.k,
+                                    &up.dev,
+                                    up.ty,
+                                    c.hidden,
+                                    c.n_ff_exp,
+                                    c.n_experts,
+                                    0,
+                                    c.n_experts,
+                                )?;
+                                let dn_i8 = repack_i8_experts(
+                                    &s,
+                                    &can.k,
+                                    &down.dev,
+                                    down.ty,
+                                    c.n_ff_exp,
+                                    c.hidden,
+                                    c.n_experts,
+                                    0,
+                                    c.n_experts,
+                                )?;
+                                if let (Some(g_mat), Some(u_mat), Some(d_mat)) = (g_i8, u_i8, dn_i8) {
+                                    *i8 = Some(I8MoeLayer { gate: g_mat, up: u_mat, down: d_mat });
+                                    n_rep += 1;
+                                }
                             }
                         }
                     }
@@ -1192,8 +1434,19 @@ impl LingBackend {
                 }
             }
         }
+        if n_tiered > 0 && sc.i8_tiles.is_none() {
+            sc.i8_tiles = Some(s.alloc_zeros::<u32>(tiles_u32)?);
+            sc.i8_up = Some(s.alloc_zeros::<f32>(up_f32)?);
+        }
         s.synchronize()?;
-        tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
+        if n_tiered == 0 {
+            tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
+        } else {
+            tracing::info!(
+                "Ling: {n_res} MoE layers resident in VRAM, {n_tiered} tiered via UnifiedMoeLayer ({:.1}s total)",
+                t0.elapsed().as_secs_f32()
+            );
+        }
         Ok(Self {
             cfg,
             ctx,
@@ -1223,7 +1476,7 @@ impl LingBackend {
             graphs: Default::default(),
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
-            expert_split: (n_res, 0),
+            expert_split: (n_res, n_tiered),
             prof: std::env::var("TLLM_LING_PROF").is_ok(),
             skip: std::cell::RefCell::new(std::env::var("TLLM_LING_SKIP").unwrap_or_default()),
             dense_scratch: std::cell::RefCell::new(dense_scratch),
@@ -1499,7 +1752,16 @@ impl LingBackend {
 
     /// Prefill MoE: sort the `(row, k)` pairs by expert, then one tensor-core GEMM per projection over all of an
     /// expert's pairs (the quantised expert rows are decoded once per 64 pairs instead of once per pair).
-    fn moe_grouped(&self, sc: &mut Scratch, layer: &Layer, w: &MoeW, rows: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped(
+        &self,
+        sc: &mut Scratch,
+        layer: &Layer,
+        gate: &Experts,
+        up: &Experts,
+        down: &Experts,
+        rows: usize,
+    ) -> Result<()> {
         let c = &self.cfg;
         let gemm = self.lk.moe_gemm.as_ref().context("grouped MoE kernel unavailable")?;
         let (d, nff, tk, ne) = (c.hidden as u32, c.n_ff_exp as u32, c.top_k as u32, c.n_experts as u32);
@@ -1515,18 +1777,18 @@ impl LingBackend {
             return Ok(());
         }
         if !self.skipped("g_up") {
-            let (tyg, tyu, mode) = (w.gate.ty as u32, w.up.ty as u32, self.gemm_dbg << 1);
+            let (tyg, tyu, mode) = (gate.ty as u32, up.ty as u32, self.gemm_dbg << 1);
             let mut lb = self.s.launch_builder(gemm);
-            lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.gate.ptrs);
-            lb.arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&layer.clamp_exp);
+            lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&gate.ptrs);
+            lb.arg(&up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&layer.clamp_exp);
             // SAFETY: tile table built above; `mid` holds `npairs * n_ff_exp`.
             unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
         }
         if !self.skipped("g_down") {
-            let (ty, mode, lim) = (w.down.ty as u32, 1u32 | (self.gemm_dbg << 1), 0.0f32);
+            let (ty, mode, lim) = (down.ty as u32, 1u32 | (self.gemm_dbg << 1), 0.0f32);
             let mut lb = self.s.launch_builder(gemm);
-            lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.down.ptrs);
-            lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
+            lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&down.ptrs);
+            lb.arg(&down.ptrs).arg(&nff).arg(&d).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
             // SAFETY: as above; `pair_out` holds `npairs * hidden`.
             unsafe { lb.launch(cfg1((d.div_ceil(64), max_tiles), 128)) }?;
         }
@@ -1538,14 +1800,233 @@ impl LingBackend {
     }
 
     /// True when the integer-dot decode kernels apply to this layer's experts (IQ types, 256-aligned widths).
-    fn q8_experts(&self, w: &MoeW) -> bool {
+    fn q8_experts(&self, gate: &Experts, up: &Experts, down: &Experts) -> bool {
         let c = &self.cfg;
         !self.skipped("noq8")
             && c.hidden.is_multiple_of(256)
             && c.n_ff_exp.is_multiple_of(256)
-            && [w.gate.ty, w.up.ty, w.down.ty]
+            && [gate.ty, up.ty, down.ty]
                 .iter()
                 .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
+    }
+
+    /// Run a tiered MoE layer via [`UnifiedMoeLayer::run_waves`]: `M=1` uses zero-sort `launch_m1`,
+    /// `M>1` uses grouped `BM=16` `launch_grouped`, and steps with `active_unique > n_slots` split
+    /// cleanly across slot-sized waves without double-counting experts.
+    fn run_unified_tiered_moe(
+        &self,
+        sc: &mut Scratch,
+        layer: &Layer,
+        unified: &std::cell::RefCell<UnifiedMoeLayer>,
+        rows: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let i8m = self.i8moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
+        let n_pairs = rows * c.top_k;
+        if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
+            self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+        }
+        self.s.synchronize()?;
+        let ids_u32 = self.s.clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+        let active_eids: Vec<usize> = ids_u32.iter().map(|&e| e as usize).collect();
+        let mut wts_host: Option<Vec<f32>> = None;
+        self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
+
+        let mut um = unified.borrow_mut();
+        let mut first_wave = true;
+        um.run_waves(&self.s, &active_eids, &[], |um_ref, plan| {
+            let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
+            first_wave = false;
+            let i8_tiles = sc.i8_tiles.as_mut().context("tiered MoE missing i8_tiles scratch")?;
+            let i8_up = sc.i8_up.as_mut().context("tiered MoE missing i8_up scratch")?;
+            let gate = um_ref.gate.as_ref().context("Ling tiered MoE missing gate matrix")?;
+            if rows == 1 {
+                if !multi_wave {
+                    gate.launch(
+                        i8m,
+                        &self.s,
+                        1,
+                        &mut sc.mid,
+                        &sc.a_xn,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        None,
+                        c.top_k,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    um_ref.up.launch(
+                        i8m, &self.s, 1, i8_up, &sc.a_xn, &sc.ids, i8_tiles, &sc.ntiles, &sc.order, None, c.top_k, 0,
+                        false, false,
+                    )?;
+                    self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+                    self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+                    um_ref.down.launch(
+                        i8m,
+                        &self.s,
+                        1,
+                        &mut sc.ffn_out,
+                        &sc.a_mid,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        Some(&sc.wts),
+                        c.top_k,
+                        0,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    if wts_host.is_none() {
+                        wts_host = Some(self.s.clone_dtoh(&sc.wts.slice(0..n_pairs))?);
+                    }
+                    let w_all = wts_host.as_deref().unwrap_or(&[]);
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let mut wave_ids = Vec::with_capacity(n_pairs);
+                    let mut wave_wts = Vec::with_capacity(n_pairs);
+                    for (p, &eid) in ids_u32.iter().enumerate() {
+                        if (eid as usize) < c.n_experts && in_wave[eid as usize] {
+                            wave_ids.push(eid);
+                            wave_wts.push(w_all[p]);
+                        }
+                    }
+                    if !wave_ids.is_empty() {
+                        let wave_k = wave_ids.len();
+                        let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
+                        let wave_wts_dev = self.s.clone_htod(&wave_wts)?;
+                        gate.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            &mut sc.mid,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        um_ref.up.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            i8_up,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * c.n_ff_exp, layer.clamp_exp)?;
+                        self.quant(&mut sc.a_mid, &sc.mid, wave_k * c.n_ff_exp)?;
+                        um_ref.down.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            &mut sc.ffn_out,
+                            &sc.a_mid,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            Some(&wave_wts_dev),
+                            wave_k,
+                            0,
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+            } else {
+                let max_tiles = if !multi_wave {
+                    i8m.sort_pairs(&self.s, &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+                } else {
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let wave_ids: Vec<u32> = ids_u32
+                        .iter()
+                        .map(|&eid| if (eid as usize) < c.n_experts && in_wave[eid as usize] { eid } else { u32::MAX })
+                        .collect();
+                    let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
+                    i8m.sort_pairs(
+                        &self.s,
+                        &mut sc.order,
+                        i8_tiles,
+                        &mut sc.ntiles,
+                        &wave_ids_dev,
+                        c.n_experts,
+                        n_pairs,
+                    )?
+                };
+                gate.launch(
+                    i8m,
+                    &self.s,
+                    rows,
+                    &mut sc.mid,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                um_ref.up.launch(
+                    i8m, &self.s, rows, i8_up, &sc.a_xn, &sc.ids, i8_tiles, &sc.ntiles, &sc.order, None, c.top_k,
+                    max_tiles, false, false,
+                )?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+                self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+                um_ref.down.launch(
+                    i8m,
+                    &self.s,
+                    rows,
+                    &mut sc.ffn_out,
+                    &sc.a_mid,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    Some(&sc.wts),
+                    c.top_k,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
+            // Wait for this wave's compute kernels before any next wave's async H2D overwrites VRAM slots
+            // (and before temporary `wave_ids_dev`/`wave_wts_dev` drop on a multi-wave step).
+            if multi_wave {
+                self.s.synchronize()?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn run_ffn(&self, sc: &mut Scratch, layer: &Layer, rows: usize) -> Result<()> {
@@ -1586,147 +2067,217 @@ impl LingBackend {
                     unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
                 }
                 self.mark("route");
-                let i8_ran =
-                    if !self.skipped("moe") && !self.skipped("i8moe") && rows >= self.i8moe_min && c.n_experts <= 512 {
-                        if let (Some(i8m), Some(i8l), Some(i8_tiles), Some(i8_up)) =
-                            (self.i8moe.as_ref(), w.i8.as_ref(), sc.i8_tiles.as_mut(), sc.i8_up.as_mut())
+                match &w.experts {
+                    MoeExperts::Tiered { layer: unified, .. } => {
+                        if !self.skipped("moe") {
+                            self.run_unified_tiered_moe(sc, layer, unified, rows)?;
+                        }
+                    }
+                    MoeExperts::Resident { gate, up, down, i8 } => {
+                        let i8_ran = if !self.skipped("moe")
+                            && !self.skipped("i8moe")
+                            && rows >= self.i8moe_min
+                            && c.n_experts <= 512
                         {
-                            let n_pairs = rows * c.top_k;
-                            if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
-                                self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                            if let (Some(i8m), Some(i8l), Some(i8_tiles), Some(i8_up)) =
+                                (self.i8moe.as_ref(), i8.as_ref(), sc.i8_tiles.as_mut(), sc.i8_up.as_mut())
+                            {
+                                let n_pairs = rows * c.top_k;
+                                if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
+                                    self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                                }
+                                let max_tiles = if rows == 1 {
+                                    None
+                                } else {
+                                    Some(i8m.sort_pairs(
+                                        &self.s,
+                                        &mut sc.order,
+                                        i8_tiles,
+                                        &mut sc.ntiles,
+                                        &sc.ids,
+                                        c.n_experts,
+                                        n_pairs,
+                                    )?)
+                                };
+                                if let Some(max_tiles) = max_tiles {
+                                    i8m.launch_grouped(
+                                        &self.s,
+                                        i8l.gate.kind,
+                                        &mut sc.mid,
+                                        &sc.a_xn,
+                                        i8_tiles,
+                                        &sc.ntiles,
+                                        &sc.order,
+                                        &i8l.gate.p0_ptrs,
+                                        &i8l.gate.p1_ptrs,
+                                        i8l.gate.p2_ptrs.as_ref(),
+                                        None,
+                                        c.hidden,
+                                        c.n_ff_exp,
+                                        c.top_k,
+                                        max_tiles,
+                                        false,
+                                        false,
+                                    )?;
+                                    i8m.launch_grouped(
+                                        &self.s,
+                                        i8l.up.kind,
+                                        i8_up,
+                                        &sc.a_xn,
+                                        i8_tiles,
+                                        &sc.ntiles,
+                                        &sc.order,
+                                        &i8l.up.p0_ptrs,
+                                        &i8l.up.p1_ptrs,
+                                        i8l.up.p2_ptrs.as_ref(),
+                                        None,
+                                        c.hidden,
+                                        c.n_ff_exp,
+                                        c.top_k,
+                                        max_tiles,
+                                        false,
+                                        false,
+                                    )?;
+                                } else {
+                                    i8m.launch_m1(
+                                        &self.s,
+                                        i8l.gate.kind,
+                                        &mut sc.mid,
+                                        &sc.a_xn,
+                                        &sc.ids,
+                                        &i8l.gate.p0_ptrs,
+                                        &i8l.gate.p1_ptrs,
+                                        i8l.gate.p2_ptrs.as_ref(),
+                                        None,
+                                        c.hidden,
+                                        c.n_ff_exp,
+                                        c.top_k,
+                                        false,
+                                        false,
+                                    )?;
+                                    i8m.launch_m1(
+                                        &self.s,
+                                        i8l.up.kind,
+                                        i8_up,
+                                        &sc.a_xn,
+                                        &sc.ids,
+                                        &i8l.up.p0_ptrs,
+                                        &i8l.up.p1_ptrs,
+                                        i8l.up.p2_ptrs.as_ref(),
+                                        None,
+                                        c.hidden,
+                                        c.n_ff_exp,
+                                        c.top_k,
+                                        false,
+                                        false,
+                                    )?;
+                                }
+                                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+                                self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+                                self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
+                                if let Some(max_tiles) = max_tiles {
+                                    i8m.launch_grouped(
+                                        &self.s,
+                                        i8l.down.kind,
+                                        &mut sc.ffn_out,
+                                        &sc.a_mid,
+                                        i8_tiles,
+                                        &sc.ntiles,
+                                        &sc.order,
+                                        &i8l.down.p0_ptrs,
+                                        &i8l.down.p1_ptrs,
+                                        i8l.down.p2_ptrs.as_ref(),
+                                        Some(&sc.wts),
+                                        c.n_ff_exp,
+                                        c.hidden,
+                                        c.top_k,
+                                        max_tiles,
+                                        true,
+                                        true,
+                                    )?;
+                                } else {
+                                    i8m.launch_m1(
+                                        &self.s,
+                                        i8l.down.kind,
+                                        &mut sc.ffn_out,
+                                        &sc.a_mid,
+                                        &sc.ids,
+                                        &i8l.down.p0_ptrs,
+                                        &i8l.down.p1_ptrs,
+                                        i8l.down.p2_ptrs.as_ref(),
+                                        Some(&sc.wts),
+                                        c.n_ff_exp,
+                                        c.hidden,
+                                        c.top_k,
+                                        true,
+                                        true,
+                                    )?;
+                                }
+                                true
+                            } else {
+                                false
                             }
-                            let max_tiles = i8m.sort_pairs(
-                                &self.s,
-                                &mut sc.order,
-                                i8_tiles,
-                                &mut sc.ntiles,
-                                &sc.ids,
-                                c.n_experts,
-                                n_pairs,
-                            )?;
-                            i8m.launch_grouped(
-                                &self.s,
-                                i8l.gate.kind,
-                                &mut sc.mid,
-                                &sc.a_xn,
-                                i8_tiles,
-                                &sc.ntiles,
-                                &sc.order,
-                                &i8l.gate.p0_ptrs,
-                                &i8l.gate.p1_ptrs,
-                                i8l.gate.p2_ptrs.as_ref(),
-                                None,
-                                c.hidden,
-                                c.n_ff_exp,
-                                c.top_k,
-                                max_tiles,
-                                false,
-                                false,
-                            )?;
-                            i8m.launch_grouped(
-                                &self.s,
-                                i8l.up.kind,
-                                i8_up,
-                                &sc.a_xn,
-                                i8_tiles,
-                                &sc.ntiles,
-                                &sc.order,
-                                &i8l.up.p0_ptrs,
-                                &i8l.up.p1_ptrs,
-                                i8l.up.p2_ptrs.as_ref(),
-                                None,
-                                c.hidden,
-                                c.n_ff_exp,
-                                c.top_k,
-                                max_tiles,
-                                false,
-                                false,
-                            )?;
-                            self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
-                            self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
-                            self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
-                            i8m.launch_grouped(
-                                &self.s,
-                                i8l.down.kind,
-                                &mut sc.ffn_out,
-                                &sc.a_mid,
-                                i8_tiles,
-                                &sc.ntiles,
-                                &sc.order,
-                                &i8l.down.p0_ptrs,
-                                &i8l.down.p1_ptrs,
-                                i8l.down.p2_ptrs.as_ref(),
-                                Some(&sc.wts),
-                                c.n_ff_exp,
-                                c.hidden,
-                                c.top_k,
-                                max_tiles,
-                                true,
-                                true,
-                            )?;
-                            true
                         } else {
                             false
+                        };
+                        if self.skipped("moe") || i8_ran {
+                        } else if rows >= self.grouped_min
+                            && self.lk.moe_gemm.is_some()
+                            && c.hidden.is_multiple_of(64)
+                            && c.n_ff_exp.is_multiple_of(64)
+                        {
+                            self.moe_grouped(sc, layer, gate, up, down, rows)?;
+                        } else if self.q8_experts(gate, up, down) {
+                            // decode: integer dot products against the Q8-quantised activations (as llama.cpp's mmvq)
+                            if rows > 1 {
+                                self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                            }
+                            {
+                                let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                                let mut lb = self.s.launch_builder(&self.lk.moe_up_q8);
+                                lb.arg(&mut sc.mid).arg(&sc.a_xn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                                lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
+                                // SAFETY: `a_xn` holds the quantised `xn` rows; expert tables hold `n_experts` device pointers.
+                                unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            self.quant(&mut sc.a_mid, &sc.mid, rows * c.top_k * c.n_ff_exp)?;
+                            {
+                                let ty = down.ty as u32;
+                                let mut lb = self.s.launch_builder(&self.lk.moe_down_q8);
+                                lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&down.ptrs);
+                                lb.arg(&nff).arg(&d).arg(&ty);
+                                // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                                unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            let mut lb = self.s.launch_builder(&self.lk.moe_combine);
+                            lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                            // SAFETY: one thread per (row, channel).
+                            unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
+                        } else {
+                            if !self.skipped("p_up") {
+                                let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                                let mut lb = self.s.launch_builder(&self.lk.moe_up);
+                                lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                                lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
+                                // SAFETY: expert pointer tables hold `n_experts` valid (device or UVA host) pointers.
+                                unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            self.mark("moe_up");
+                            if !self.skipped("p_down") {
+                                let ty = down.ty as u32;
+                                let mut lb = self.s.launch_builder(&self.lk.moe_down);
+                                lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&down.ptrs);
+                                lb.arg(&nff).arg(&d).arg(&ty);
+                                // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                                unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            if !self.skipped("p_comb") {
+                                let mut lb = self.s.launch_builder(&self.lk.moe_combine);
+                                lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                                // SAFETY: one thread per (row, channel).
+                                unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
+                            }
                         }
-                    } else {
-                        false
-                    };
-                if self.skipped("moe") || i8_ran {
-                } else if rows >= self.grouped_min
-                    && self.lk.moe_gemm.is_some()
-                    && c.hidden.is_multiple_of(64)
-                    && c.n_ff_exp.is_multiple_of(64)
-                {
-                    self.moe_grouped(sc, layer, w, rows)?;
-                } else if self.q8_experts(w) {
-                    // decode: integer dot products against the Q8-quantised activations (as llama.cpp's mmvq)
-                    if rows > 1 {
-                        self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
-                    }
-                    {
-                        let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-                        let mut lb = self.s.launch_builder(&self.lk.moe_up_q8);
-                        lb.arg(&mut sc.mid).arg(&sc.a_xn).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
-                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
-                        // SAFETY: `a_xn` holds the quantised `xn` rows; expert tables hold `n_experts` device pointers.
-                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
-                    }
-                    self.quant(&mut sc.a_mid, &sc.mid, rows * c.top_k * c.n_ff_exp)?;
-                    {
-                        let ty = w.down.ty as u32;
-                        let mut lb = self.s.launch_builder(&self.lk.moe_down_q8);
-                        lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&w.down.ptrs);
-                        lb.arg(&nff).arg(&d).arg(&ty);
-                        // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
-                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
-                    }
-                    let mut lb = self.s.launch_builder(&self.lk.moe_combine);
-                    lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
-                    // SAFETY: one thread per (row, channel).
-                    unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
-                } else {
-                    if !self.skipped("p_up") {
-                        let (tyg, tyu) = (w.gate.ty as u32, w.up.ty as u32);
-                        let mut lb = self.s.launch_builder(&self.lk.moe_up);
-                        lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.ids).arg(&w.gate.ptrs).arg(&w.up.ptrs);
-                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&layer.clamp_exp);
-                        // SAFETY: expert pointer tables hold `n_experts` valid (device or UVA host) pointers.
-                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
-                    }
-                    self.mark("moe_up");
-                    if !self.skipped("p_down") {
-                        let ty = w.down.ty as u32;
-                        let mut lb = self.s.launch_builder(&self.lk.moe_down);
-                        lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&w.down.ptrs);
-                        lb.arg(&nff).arg(&d).arg(&ty);
-                        // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
-                        unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
-                    }
-                    if !self.skipped("p_comb") {
-                        let mut lb = self.s.launch_builder(&self.lk.moe_combine);
-                        lb.arg(&mut sc.ffn_out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
-                        // SAFETY: one thread per (row, channel).
-                        unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
                     }
                 }
                 self.mark("moe_down");
@@ -1974,6 +2525,7 @@ impl LingBackend {
             }
             let decode = rows == segs.len() && nsel == segs.len();
             let graphed = decode
+                && self.expert_split.1 == 0
                 && !self.graphs_broken.get()
                 && std::env::var_os("TLLM_LING_NO_GRAPH").is_none()
                 && std::env::var_os("TLLM_LING_TRACE").is_none();
@@ -2407,9 +2959,10 @@ mod tests {
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => d += &format!(" ffn dense {:?}/{:?}/{:?}", gate.ty, up.ty, down.ty),
                 Ffn::Moe(m) => {
+                    let (gt, ut, dt) = m.experts.tys();
                     d += &format!(
                         " router={:?} sh={:?}/{:?}/{:?} exp={:?}/{:?}/{:?}",
-                        m.router.ty, m.sh_gate.ty, m.sh_up.ty, m.sh_down.ty, m.gate.ty, m.up.ty, m.down.ty
+                        m.router.ty, m.sh_gate.ty, m.sh_up.ty, m.sh_down.ty, gt, ut, dt
                     )
                 }
                 Ffn::Pending => {}

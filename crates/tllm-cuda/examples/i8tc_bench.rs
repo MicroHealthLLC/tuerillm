@@ -54,9 +54,15 @@ fn make_raw(ty: GgmlType, n_in: usize, n_out: usize, seed: u64) -> Result<(Vec<u
         for x in b.iter_mut() {
             *x = (rng() >> 3) as u8;
         }
-        b[0..2].copy_from_slice(&f16::from_f32(0.01 + (rng() % 50) as f32 * 1e-4).to_le_bytes());
-        if ty == GgmlType::Q4K {
-            b[2..4].copy_from_slice(&f16::from_f32(0.005 + (rng() % 20) as f32 * 1e-4).to_le_bytes());
+        if ty == GgmlType::MXFP4 {
+            b[0] = (120 + (rng() % 10)) as u8;
+        } else if ty == GgmlType::Q6K {
+            b[208..210].copy_from_slice(&f16::from_f32(0.01 + (rng() % 50) as f32 * 1e-4).to_le_bytes());
+        } else {
+            b[0..2].copy_from_slice(&f16::from_f32(0.01 + (rng() % 50) as f32 * 1e-4).to_le_bytes());
+            if matches!(ty, GgmlType::Q4K | GgmlType::Q5K) {
+                b[2..4].copy_from_slice(&f16::from_f32(0.005 + (rng() % 20) as f32 * 1e-4).to_le_bytes());
+            }
         }
     }
     let mut wdq = vec![0f32; n_in * n_out];
@@ -130,6 +136,82 @@ fn verify_iq2_q4(
             check_err(&format!("i8tc_q4 {ty:?}"), m, n_in, n_out, &x, &wdq, &s.clone_dtoh(&y_d)?, 1e-3);
         }
         println!("verify TLLM-INT8-Q4 {ty:<7?} (4.3125 bpw, m=1..16): OK");
+    }
+    Ok(())
+}
+
+fn verify_new_i8tc(
+    s: &std::sync::Arc<cudarc::driver::CudaStream>,
+    k: &Kernels,
+    m_i8: &std::sync::Arc<cudarc::driver::CudaModule>,
+) -> Result<()> {
+    let (n_in, n_out) = (512usize, 70usize);
+    let n_pad = n_out.div_ceil(64) * 64;
+    let (kg, sb, nb) = (n_in / 32, n_in / 256, n_pad / 64);
+    let (ki, nri, npi) = (n_in as i32, n_out as i32, n_pad as i32);
+    let total_g = (kg * nb) as u32;
+    let rep_cfg = LaunchConfig { grid_dim: (total_g.div_ceil(4), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+
+    let cases: [(GgmlType, &str, &str, usize, usize, usize); 5] = [
+        (
+            GgmlType::Q5K,
+            "tllm_repack_q5k_i8tc",
+            "tllm_i8tc_q5k_m16_at",
+            kg * nb * (64 * 16 + 32 * 8),
+            kg * nb * 8 * 16,
+            sb * nb * 16 * 16,
+        ),
+        (
+            GgmlType::Q6K,
+            "tllm_repack_q6k_i8tc",
+            "tllm_i8tc_q6k_m16_at",
+            kg * nb * (64 * 16 + 32 * 16),
+            kg * nb * 8 * 16,
+            sb * nb * 8 * 16,
+        ),
+        (GgmlType::Q4_0, "tllm_repack_q4_0_i8tc", "tllm_i8tc_q4_0_m16_at", kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+        (GgmlType::IQ4NL, "tllm_repack_iq4nl_i8tc", "tllm_i8tc_iq4nl_m16_at", kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+        (GgmlType::MXFP4, "tllm_repack_mxfp4_i8tc", "tllm_i8tc_mxfp4_m16_at", kg * nb * 64 * 16, kg * nb * 8 * 8, 0),
+    ];
+
+    for (ty, rep, gemm, b0, b1, b2) in cases {
+        let (raw, wdq) = make_raw(ty, n_in, n_out, 0x2400 + ty as u64)?;
+        let src_d = tllm_cuda::quant::upload_padded(s, &raw)?;
+        let mut p0 = s.alloc_zeros::<u8>(b0)?;
+        let mut p1 = s.alloc_zeros::<u8>(b1)?;
+        let mut p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(b2)).transpose()?;
+        let f_rep = m_i8.load_function(rep)?;
+        let mut lb = s.launch_builder(&f_rep);
+        lb.arg(&mut p0).arg(&mut p1);
+        if let Some(ref mut d) = p2 {
+            lb.arg(d);
+        }
+        lb.arg(&src_d).arg(&ki).arg(&nri).arg(&npi);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(rep_cfg) }?;
+
+        let f = m_i8.load_function(gemm)?;
+        for &m in &[1usize, 4, 8, 16] {
+            let (x, act) = make_act(s, k, m, n_in, 0x7000 + m as u64)?;
+            let mut y_d = s.alloc_zeros::<f32>(m * n_out)?;
+            let kg_ps = kg.div_ceil(if m <= 8 { 8 } else { 4 }).div_ceil(4) * 4;
+            let cfg = LaunchConfig {
+                grid_dim: (nb as u32, kg.div_ceil(kg_ps) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 3 * 1024 * 4,
+            };
+            let (mi, kgi) = (m as i32, kg_ps as i32);
+            let mut klb = s.launch_builder(&f);
+            klb.arg(&mut y_d).arg(&act).arg(&p0).arg(&p1);
+            if let Some(ref d) = p2 {
+                klb.arg(d);
+            }
+            klb.arg(&mi).arg(&ki).arg(&nri).arg(&kgi);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+            unsafe { klb.launch(cfg) }?;
+            check_err(&format!("i8tc {ty:?}"), m, n_in, n_out, &x, &wdq, &s.clone_dtoh(&y_d)?, 1e-3);
+        }
+        println!("verify TLLM-INT8 {ty:<7?} (m=1..16): OK");
     }
     Ok(())
 }
@@ -229,6 +311,7 @@ fn main() -> Result<()> {
     let m_i8 = ctx.load_module(cudarc::nvrtc::Ptx::from_src(&ptx))?;
 
     verify_iq2_q4(&s, &k, &m_i8)?;
+    verify_new_i8tc(&s, &k, &m_i8)?;
     bench_iq2_q4(&s, &m_i8, ora_path)?;
     Ok(())
 }

@@ -3642,14 +3642,16 @@ impl NemoChonkBackend {
             }
 
             // Optional `TLLM-INT8` grouped-by-expert (`BM=16`) MoE repack when enabled, `n_experts <= 512`,
-            // all expert matrices satisfy `supports_i8tc(ty, n_in)`, and VRAM has >= 3 GiB headroom
-            // (retains raw `QuantWeight`s so legacy fallback stays completely intact).
+            // all expert matrices satisfy `supports_i8tc(ty, n_in)`, and VRAM has >= 2 GiB headroom
+            // after accounting for net extra bytes (raw expert `QuantWeight.bytes` are stubbed to 16 B
+            // once `i8_moe` is installed, matching `qwen4.rs` / `inkling.rs` / `nemotron_h.rs`).
             if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
                 && cfg.n_experts > 0
                 && cfg.n_experts <= 512
                 && ws[gi].repack.i8_moe.is_some()
             {
-                let mut moe_extra = 0usize;
+                let mut moe_repacked = 0usize;
+                let mut moe_raw = 0usize;
                 let mut moe_peak = 0usize;
                 let mut eligible = vec![false; layers[gi].len()];
                 for (li, lw) in layers[gi].iter().enumerate() {
@@ -3681,20 +3683,24 @@ impl NemoChonkBackend {
                                 let gb = gate.as_ref().and_then(|gv| gv.first()).map_or(0, |g0| {
                                     crate::w4_marlin::W4MarlinKernels::i8tc_bytes(*gate_ty, g0.n_in, g0.n_out)
                                 });
-                                moe_extra = moe_extra.saturating_add(
-                                    ub * up.len() + db * down.len() + gb * gate.as_ref().map_or(0, Vec::len),
-                                );
+                                let rep_layer =
+                                    ub * up.len() + db * down.len() + gb * gate.as_ref().map_or(0, Vec::len);
+                                let raw_layer = up.iter().map(|w| w.bytes.len()).sum::<usize>()
+                                    + down.iter().map(|w| w.bytes.len()).sum::<usize>()
+                                    + gate.as_ref().map_or(0, |gv| gv.iter().map(|w| w.bytes.len()).sum::<usize>());
+                                moe_repacked = moe_repacked.saturating_add(rep_layer);
+                                moe_raw = moe_raw.saturating_add(raw_layer);
                                 moe_peak = moe_peak.max(ub).max(db).max(gb);
                             }
                         }
                     }
                 }
                 let ptr_overhead = cfg.n_experts * 8 * 9 * eligible.iter().filter(|&&b| b).count();
-                let need = moe_extra.saturating_add(moe_peak).saturating_add(ptr_overhead);
-                let fits_moe = moe_extra > 0
+                let need = moe_repacked.saturating_sub(moe_raw).saturating_add(ptr_overhead).saturating_add(moe_peak);
+                let fits_moe = moe_repacked > 0
                     && tp.ctxs[gi]
                         .mem_get_info()
-                        .is_ok_and(|(free, _)| (free as u64) > (need as u64).saturating_add(3u64 << 30));
+                        .is_ok_and(|(free, _)| (free as u64) > (need as u64).saturating_add(2u64 << 30));
                 if fits_moe {
                     let mut n_moe_rep = 0usize;
                     let t0 = std::time::Instant::now();
@@ -3708,17 +3714,20 @@ impl NemoChonkBackend {
                         } = &mut lw.ffn
                         {
                             let mut up_i8 = Vec::with_capacity(up.len());
-                            for w in up.iter() {
+                            for w in up.iter_mut() {
                                 up_i8.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                                w.bytes = s.alloc_zeros::<u8>(16)?;
                             }
                             let mut down_i8 = Vec::with_capacity(down.len());
-                            for w in down.iter() {
+                            for w in down.iter_mut() {
                                 down_i8.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                                w.bytes = s.alloc_zeros::<u8>(16)?;
                             }
-                            let gate_i8 = if let Some(gv) = gate.as_ref() {
+                            let gate_i8 = if let Some(gv) = gate.as_mut() {
                                 let mut out_g = Vec::with_capacity(gv.len());
-                                for w in gv.iter() {
+                                for w in gv.iter_mut() {
                                     out_g.push(c.k.repack_i8tc(s, &w.bytes, w.ty, w.n_in, w.n_out)?);
+                                    w.bytes = s.alloc_zeros::<u8>(16)?;
                                 }
                                 Some(out_g)
                             } else {
@@ -3768,7 +3777,7 @@ impl NemoChonkBackend {
                             "NemoChonk: TLLM-INT8 grouped MoE repack complete"
                         );
                     }
-                } else if moe_extra > 0 {
+                } else if moe_repacked > 0 {
                     tracing::info!(
                         rank = gi,
                         need_mib = need / (1 << 20),
@@ -6352,15 +6361,17 @@ fn run_i8_moe_tile(
     sqrelu_clamp: f32,
 ) -> Result<()> {
     let n_pairs = cnt * top_k;
-    let max_tiles_need = (i8.n_experts + n_pairs.div_ceil(16) + 1) * 4;
-    if i8_perm.len() < n_pairs.max(1) {
-        *i8_perm = s.alloc_zeros::<u32>(n_pairs.max(1))?;
-    }
-    if i8_tiles.len() < max_tiles_need {
-        *i8_tiles = s.alloc_zeros::<u32>(max_tiles_need)?;
-    }
-    if i8_tmeta.is_empty() {
-        *i8_tmeta = s.alloc_zeros::<u32>(1)?;
+    if cnt > 1 {
+        let max_tiles_need = (i8.n_experts + n_pairs.div_ceil(16) + 1) * 4;
+        if i8_perm.len() < n_pairs.max(1) {
+            *i8_perm = s.alloc_zeros::<u32>(n_pairs.max(1))?;
+        }
+        if i8_tiles.len() < max_tiles_need {
+            *i8_tiles = s.alloc_zeros::<u32>(max_tiles_need)?;
+        }
+        if i8_tmeta.is_empty() {
+            *i8_tmeta = s.alloc_zeros::<u32>(1)?;
+        }
     }
     let z_act_need = cnt * (exp_in_dim / 32) * 40;
     if z_lat_act.len() < z_act_need {
@@ -6375,49 +6386,89 @@ fn run_i8_moe_tile(
         *inter_act = s.alloc_zeros::<u8>(inter_act_need)?;
     }
     k.quantize_act_q8(z_lat_act, z_lat, (cnt * (exp_in_dim / 32)) as u32)?;
-    let max_tiles = i8m.sort_pairs(s, i8_perm, i8_tiles, i8_tmeta, top_ids, i8.n_experts, n_pairs)?;
-    i8m.launch_grouped(
-        s,
-        i8.up_kind,
-        inter,
-        z_lat_act,
-        i8_tiles,
-        i8_tmeta,
-        i8_perm,
-        &i8.up_p0_ptrs,
-        &i8.up_p1_ptrs,
-        i8.up_p2_ptrs.as_ref(),
-        None,
-        exp_in_dim,
-        exp_ff,
-        top_k,
-        max_tiles,
-        false,
-        false,
-    )?;
-    if let (Some(gk), Some(gp0), Some(gp1)) = (i8.gate_kind, i8.gate_p0_ptrs.as_ref(), i8.gate_p1_ptrs.as_ref()) {
-        if i8_gate_tmp.len() < n_inter {
-            *i8_gate_tmp = s.alloc_zeros::<f32>(n_inter)?;
-        }
-        i8m.launch_grouped(
+    let max_tiles = if cnt == 1 {
+        i8m.launch_m1(
             s,
-            gk,
-            i8_gate_tmp,
+            i8.up_kind,
+            inter,
             z_lat_act,
-            i8_tiles,
-            i8_tmeta,
-            i8_perm,
-            gp0,
-            gp1,
-            i8.gate_p2_ptrs.as_ref(),
+            top_ids,
+            &i8.up_p0_ptrs,
+            &i8.up_p1_ptrs,
+            i8.up_p2_ptrs.as_ref(),
             None,
             exp_in_dim,
             exp_ff,
             top_k,
-            max_tiles,
             false,
             false,
         )?;
+        0
+    } else {
+        let mt = i8m.sort_pairs(s, i8_perm, i8_tiles, i8_tmeta, top_ids, i8.n_experts, n_pairs)?;
+        i8m.launch_grouped(
+            s,
+            i8.up_kind,
+            inter,
+            z_lat_act,
+            i8_tiles,
+            i8_tmeta,
+            i8_perm,
+            &i8.up_p0_ptrs,
+            &i8.up_p1_ptrs,
+            i8.up_p2_ptrs.as_ref(),
+            None,
+            exp_in_dim,
+            exp_ff,
+            top_k,
+            mt,
+            false,
+            false,
+        )?;
+        mt
+    };
+    if let (Some(gk), Some(gp0), Some(gp1)) = (i8.gate_kind, i8.gate_p0_ptrs.as_ref(), i8.gate_p1_ptrs.as_ref()) {
+        if i8_gate_tmp.len() < n_inter {
+            *i8_gate_tmp = s.alloc_zeros::<f32>(n_inter)?;
+        }
+        if cnt == 1 {
+            i8m.launch_m1(
+                s,
+                gk,
+                i8_gate_tmp,
+                z_lat_act,
+                top_ids,
+                gp0,
+                gp1,
+                i8.gate_p2_ptrs.as_ref(),
+                None,
+                exp_in_dim,
+                exp_ff,
+                top_k,
+                false,
+                false,
+            )?;
+        } else {
+            i8m.launch_grouped(
+                s,
+                gk,
+                i8_gate_tmp,
+                z_lat_act,
+                i8_tiles,
+                i8_tmeta,
+                i8_perm,
+                gp0,
+                gp1,
+                i8.gate_p2_ptrs.as_ref(),
+                None,
+                exp_in_dim,
+                exp_ff,
+                top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+        }
         if act_kind == 2 {
             k.sqrelu_inplace(i8_gate_tmp, sqrelu_clamp, n_inter as u32)?;
         } else {
@@ -6431,25 +6482,44 @@ fn run_i8_moe_tile(
     }
     k.quantize_act_q8(inter_act, inter, (n_pairs * (exp_ff / 32)) as u32)?;
     // Caller zeroes `out[0 .. cnt * exp_in_dim]` before `accum_out = true`.
-    i8m.launch_grouped(
-        s,
-        i8.down_kind,
-        out,
-        inter_act,
-        i8_tiles,
-        i8_tmeta,
-        i8_perm,
-        &i8.down_p0_ptrs,
-        &i8.down_p1_ptrs,
-        i8.down_p2_ptrs.as_ref(),
-        Some(top_w),
-        exp_ff,
-        exp_in_dim,
-        top_k,
-        max_tiles,
-        true,
-        true,
-    )?;
+    if cnt == 1 {
+        i8m.launch_m1(
+            s,
+            i8.down_kind,
+            out,
+            inter_act,
+            top_ids,
+            &i8.down_p0_ptrs,
+            &i8.down_p1_ptrs,
+            i8.down_p2_ptrs.as_ref(),
+            Some(top_w),
+            exp_ff,
+            exp_in_dim,
+            top_k,
+            true,
+            true,
+        )?;
+    } else {
+        i8m.launch_grouped(
+            s,
+            i8.down_kind,
+            out,
+            inter_act,
+            i8_tiles,
+            i8_tmeta,
+            i8_perm,
+            &i8.down_p0_ptrs,
+            &i8.down_p1_ptrs,
+            i8.down_p2_ptrs.as_ref(),
+            Some(top_w),
+            exp_ff,
+            exp_in_dim,
+            top_k,
+            max_tiles,
+            true,
+            true,
+        )?;
+    }
     Ok(())
 }
 
@@ -6785,9 +6855,7 @@ fn exec_ffn_shard(
                     };
                     let grouped_ok = crate::moe::grouped_enabled()
                         && crate::moe::GroupedMoe::supports(&gshape, gate_ptrs_dev.is_some(), t_n);
-                    let use_i8_moe = i8_moe.is_some()
-                        && repack.i8_moe.is_some()
-                        && ((t_n > moe_gemv_max() && !w8a8_ok()) || (!grouped_ok && !use_grouped && !w8a8_ok()));
+                    let use_i8_moe = i8_moe.is_some() && repack.i8_moe.is_some();
                     if use_i8_moe && t_n <= MAX_MOE_MICRO_BATCH {
                         let i8 = i8_moe.as_ref().unwrap();
                         let i8m = repack.i8_moe.as_ref().unwrap();
@@ -6995,7 +7063,7 @@ fn exec_ffn_shard(
                                 *down_ty,
                             )?;
                         }
-                    } else if w8a8_ok() {
+                    } else if w8a8_ok() && !use_i8_moe {
                         // Prefill: expert-sorted tiles on int8 tensor cores (one weight pass per tile).
                         k.moe_route_topk(
                             moe_top_ids,

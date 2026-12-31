@@ -3268,27 +3268,47 @@ impl InklingBackend {
             self.give(logits);
             self.lap(b, "c4 route");
             self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
-            let max_tiles =
-                i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &ids, n_exp, n_pairs)?;
-            i8m.launch_grouped(
-                &self.s,
-                gu_i8.kind,
-                &mut sc.gu,
-                &sc.act_x,
-                &sc.tiles,
-                &sc.tmeta,
-                &sc.perm,
-                &gu_i8.p0_ptrs,
-                &gu_i8.p1_ptrs,
-                gu_i8.p2_ptrs.as_ref(),
-                None,
-                h,
-                2 * n_ff,
-                top_k,
-                max_tiles,
-                false,
-                false,
-            )?;
+            let max_tiles = if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    gu_i8.kind,
+                    &mut sc.gu,
+                    &sc.act_x,
+                    &ids,
+                    &gu_i8.p0_ptrs,
+                    &gu_i8.p1_ptrs,
+                    gu_i8.p2_ptrs.as_ref(),
+                    None,
+                    h,
+                    2 * n_ff,
+                    top_k,
+                    false,
+                    false,
+                )?;
+                0
+            } else {
+                let mt = i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &ids, n_exp, n_pairs)?;
+                i8m.launch_grouped(
+                    &self.s,
+                    gu_i8.kind,
+                    &mut sc.gu,
+                    &sc.act_x,
+                    &sc.tiles,
+                    &sc.tmeta,
+                    &sc.perm,
+                    &gu_i8.p0_ptrs,
+                    &gu_i8.p1_ptrs,
+                    gu_i8.p2_ptrs.as_ref(),
+                    None,
+                    h,
+                    2 * n_ff,
+                    top_k,
+                    mt,
+                    false,
+                    false,
+                )?;
+                mt
+            };
             self.ik.situ(
                 &mut mid,
                 &sc.gu,
@@ -3300,25 +3320,44 @@ impl InklingBackend {
             self.k.quantize_act_q8(&mut sc.act_mid, &mid, (need_mid / 32) as u32)?;
             let mut out = self.buf(h)?;
             self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
-            i8m.launch_grouped(
-                &self.s,
-                dn_i8.kind,
-                &mut out,
-                &sc.act_mid,
-                &sc.tiles,
-                &sc.tmeta,
-                &sc.perm,
-                &dn_i8.p0_ptrs,
-                &dn_i8.p1_ptrs,
-                dn_i8.p2_ptrs.as_ref(),
-                Some(&*wts),
-                n_ff,
-                h,
-                top_k,
-                max_tiles,
-                true,
-                true,
-            )?;
+            if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    dn_i8.kind,
+                    &mut out,
+                    &sc.act_mid,
+                    &ids,
+                    &dn_i8.p0_ptrs,
+                    &dn_i8.p1_ptrs,
+                    dn_i8.p2_ptrs.as_ref(),
+                    Some(&*wts),
+                    n_ff,
+                    h,
+                    top_k,
+                    true,
+                    true,
+                )?;
+            } else {
+                i8m.launch_grouped(
+                    &self.s,
+                    dn_i8.kind,
+                    &mut out,
+                    &sc.act_mid,
+                    &sc.tiles,
+                    &sc.tmeta,
+                    &sc.perm,
+                    &dn_i8.p0_ptrs,
+                    &dn_i8.p1_ptrs,
+                    dn_i8.p2_ptrs.as_ref(),
+                    Some(&*wts),
+                    n_ff,
+                    h,
+                    top_k,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
             self.lap(b, "c5 moe i8tc");
             return Ok(out);
         }

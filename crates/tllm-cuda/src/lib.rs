@@ -46,6 +46,7 @@ pub mod quant;
 pub mod qwen35;
 pub mod qwen4;
 pub mod tp;
+pub mod unified_moe;
 pub mod universal;
 pub mod w4_marlin;
 

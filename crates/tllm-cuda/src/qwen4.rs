@@ -1773,72 +1773,128 @@ impl Qwen4Backend {
             (self.i8_moe.as_ref().filter(|_| c.n_experts <= 512), &w.gate.i8, &w.up.i8, &w.down.i8)
         {
             let n_pairs = m * c.top_k;
-            let max_tiles =
-                i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &sc.ids, c.n_experts, n_pairs)?;
-            self.mark("k_moe_sort");
-            i8m.launch_grouped(
-                &self.s,
-                gi.kind,
-                &mut sc.mid,
-                &sc.a_mixed,
-                &sc.tiles,
-                &sc.tmeta,
-                &sc.perm,
-                &gi.p0_ptrs,
-                &gi.p1_ptrs,
-                gi.p2_ptrs.as_ref(),
-                None,
-                gi.n_in,
-                gi.n_out,
-                c.top_k,
-                max_tiles,
-                false,
-                false,
-            )?;
-            i8m.launch_grouped(
-                &self.s,
-                ui.kind,
-                &mut sc.mid_up,
-                &sc.a_mixed,
-                &sc.tiles,
-                &sc.tmeta,
-                &sc.perm,
-                &ui.p0_ptrs,
-                &ui.p1_ptrs,
-                ui.p2_ptrs.as_ref(),
-                None,
-                ui.n_in,
-                ui.n_out,
-                c.top_k,
-                max_tiles,
-                false,
-                false,
-            )?;
+            let max_tiles = if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    gi.kind,
+                    &mut sc.mid,
+                    &sc.a_mixed,
+                    &sc.ids,
+                    &gi.p0_ptrs,
+                    &gi.p1_ptrs,
+                    gi.p2_ptrs.as_ref(),
+                    None,
+                    gi.n_in,
+                    gi.n_out,
+                    c.top_k,
+                    false,
+                    false,
+                )?;
+                i8m.launch_m1(
+                    &self.s,
+                    ui.kind,
+                    &mut sc.mid_up,
+                    &sc.a_mixed,
+                    &sc.ids,
+                    &ui.p0_ptrs,
+                    &ui.p1_ptrs,
+                    ui.p2_ptrs.as_ref(),
+                    None,
+                    ui.n_in,
+                    ui.n_out,
+                    c.top_k,
+                    false,
+                    false,
+                )?;
+                0
+            } else {
+                let mt =
+                    i8m.sort_pairs(&self.s, &mut sc.perm, &mut sc.tiles, &mut sc.tmeta, &sc.ids, c.n_experts, n_pairs)?;
+                self.mark("k_moe_sort");
+                i8m.launch_grouped(
+                    &self.s,
+                    gi.kind,
+                    &mut sc.mid,
+                    &sc.a_mixed,
+                    &sc.tiles,
+                    &sc.tmeta,
+                    &sc.perm,
+                    &gi.p0_ptrs,
+                    &gi.p1_ptrs,
+                    gi.p2_ptrs.as_ref(),
+                    None,
+                    gi.n_in,
+                    gi.n_out,
+                    c.top_k,
+                    mt,
+                    false,
+                    false,
+                )?;
+                i8m.launch_grouped(
+                    &self.s,
+                    ui.kind,
+                    &mut sc.mid_up,
+                    &sc.a_mixed,
+                    &sc.tiles,
+                    &sc.tmeta,
+                    &sc.perm,
+                    &ui.p0_ptrs,
+                    &ui.p1_ptrs,
+                    ui.p2_ptrs.as_ref(),
+                    None,
+                    ui.n_in,
+                    ui.n_out,
+                    c.top_k,
+                    mt,
+                    false,
+                    false,
+                )?;
+                mt
+            };
             let mid_n = n_pairs * c.n_ff_exp;
             self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
             self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
             self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
             self.mark("k_moe_up");
             self.s.memset_zeros(&mut sc.blk.slice_mut(0..m * c.hidden))?;
-            i8m.launch_grouped(
-                &self.s,
-                di.kind,
-                &mut sc.blk,
-                &sc.a_mid,
-                &sc.tiles,
-                &sc.tmeta,
-                &sc.perm,
-                &di.p0_ptrs,
-                &di.p1_ptrs,
-                di.p2_ptrs.as_ref(),
-                Some(&sc.wts),
-                di.n_in,
-                di.n_out,
-                c.top_k,
-                max_tiles,
-                true,
-                true,
-            )?;
+            if m == 1 {
+                i8m.launch_m1(
+                    &self.s,
+                    di.kind,
+                    &mut sc.blk,
+                    &sc.a_mid,
+                    &sc.ids,
+                    &di.p0_ptrs,
+                    &di.p1_ptrs,
+                    di.p2_ptrs.as_ref(),
+                    Some(&sc.wts),
+                    di.n_in,
+                    di.n_out,
+                    c.top_k,
+                    true,
+                    true,
+                )?;
+            } else {
+                i8m.launch_grouped(
+                    &self.s,
+                    di.kind,
+                    &mut sc.blk,
+                    &sc.a_mid,
+                    &sc.tiles,
+                    &sc.tmeta,
+                    &sc.perm,
+                    &di.p0_ptrs,
+                    &di.p1_ptrs,
+                    di.p2_ptrs.as_ref(),
+                    Some(&sc.wts),
+                    di.n_in,
+                    di.n_out,
+                    c.top_k,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
             self.mark("moe_experts");
         } else if grouped {
             let pairs = (m * c.top_k) as u32;
