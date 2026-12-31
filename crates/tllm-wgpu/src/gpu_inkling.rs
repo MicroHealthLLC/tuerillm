@@ -883,6 +883,128 @@ fn main(
 }
 "#;
 
+/// Decode (`m == 1`) loop-control stage 1: `down = W_down . [rmsnorm(cur) | rmsnorm(msg)]` for the `rank` rows of an
+/// F32 weight; one workgroup per output row recomputes both (tiny) inverse RMS values itself, so the `cat` pass
+/// and its barrier disappear.
+pub const INK_CTRL_DOWN_WGSL: &str = r#"
+struct Params {
+    h: u32,
+    rank: u32,
+    eps: f32,
+    w_off: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> cur: array<f32>;
+@group(0) @binding(2) var<storage, read> msg: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+var<workgroup> sm: array<f32, 512>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.x;
+    let tid = lid.x;
+    let h = p.h;
+    var s0: f32 = 0.0;
+    var s1: f32 = 0.0;
+    for (var d: u32 = tid; d < h; d = d + 256u) {
+        let a = cur[d];
+        let b = msg[d];
+        s0 = s0 + a * a;
+        s1 = s1 + b * b;
+    }
+    sm[tid] = s0;
+    sm[256u + tid] = s1;
+    workgroupBarrier();
+    var st: u32 = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sm[tid] = sm[tid] + sm[tid + st];
+            sm[256u + tid] = sm[256u + tid] + sm[256u + tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    let i0 = inverseSqrt(sm[0] / f32(h) + p.eps);
+    let i1 = inverseSqrt(sm[256] / f32(h) + p.eps);
+    workgroupBarrier();
+    let wb = p.w_off + row * 2u * h;
+    var acc: f32 = 0.0;
+    for (var d: u32 = tid; d < h; d = d + 256u) {
+        acc = acc + w[wb + d] * cur[d] * i0 + w[wb + h + d] * msg[d] * i1;
+    }
+    sm[tid] = acc;
+    workgroupBarrier();
+    st = 128u;
+    loop {
+        if (st == 0u) { break; }
+        if (tid < st) {
+            sm[tid] = sm[tid] + sm[tid + st];
+        }
+        workgroupBarrier();
+        st = st >> 1u;
+    }
+    if (tid == 0u) {
+        out[row] = sm[0];
+    }
+}
+"#;
+
+/// Decode loop-control stage 2: `gn = W_gain . g`, `fg = W_forget . g` (rank <= 256) for the whole row range in one
+/// dispatch (rows `0..h` read the gain weight, `h..2h` the forget weight), one thread per output row.
+pub const INK_CTRL_GF_WGSL: &str = r#"
+struct Params {
+    h: u32,
+    rank: u32,
+    off_g: u32,
+    off_f: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> g: array<f32>;
+@group(0) @binding(2) var<storage, read> wg_: array<f32>;
+@group(0) @binding(3) var<storage, read> wf_: array<f32>;
+@group(0) @binding(4) var<storage, read_write> gn: array<f32>;
+@group(0) @binding(5) var<storage, read_write> fg: array<f32>;
+
+var<workgroup> gs: array<f32, 256>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let tid = lid.x;
+    for (var k: u32 = tid; k < p.rank; k = k + 64u) {
+        gs[k] = g[k];
+    }
+    workgroupBarrier();
+    let row = wg.x * 64u + tid;
+    if (row >= 2u * p.h) {
+        return;
+    }
+    var acc: f32 = 0.0;
+    if (row < p.h) {
+        let b = p.off_g + row * p.rank;
+        for (var k: u32 = 0u; k < p.rank; k = k + 1u) {
+            acc = acc + wg_[b + k] * gs[k];
+        }
+        gn[row] = acc;
+    } else {
+        let r = row - p.h;
+        let b = p.off_f + r * p.rank;
+        for (var k: u32 = 0u; k < p.rank; k = k + 1u) {
+            acc = acc + wf_[b + k] * gs[k];
+        }
+        fg[r] = acc;
+    }
+}
+"#;
+
 /// Loop-control gate fused with the RMSNorm that follows it: `co = cur - tanh(forget) cur + tanh(gain) msg`
 /// is written (the FFN path and the expert predictor read it) and `out = co * rsqrt(mean(co^2) + eps) * w`.
 /// One workgroup per row.
@@ -1061,6 +1183,9 @@ struct InkPipes {
     attn_combine: wgpu::ComputePipeline,
     ctrl_cat: wgpu::ComputePipeline,
     ctrl_apply_rms: wgpu::ComputePipeline,
+    ctrl_down: wgpu::ComputePipeline,
+    ctrl_gf: wgpu::ComputePipeline,
+    l_ctrl_gf: wgpu::BindGroupLayout,
     l_apply_rms: wgpu::BindGroupLayout,
     route: wgpu::ComputePipeline,
     group_jobs: wgpu::ComputePipeline,
@@ -1127,6 +1252,7 @@ impl InkPipes {
         let l_attn_split = layout("ink-attn-split", &[true, true, true, true, true, true, false]);
         let l_attn_combine = layout("ink-attn-combine", &[true, true, false]);
         let l_apply_rms = layout("ink-apply-rms", &[true, true, true, true, true, false, false]);
+        let l_ctrl_gf = layout("ink-ctrl-gf", &[true, true, true, false, false]);
         let l_group_jobs = layout("ink-group-jobs", &[true, false, false, false]);
         let l_route = layout("ink-route", &[true, true, false, false, false, false]);
         Self {
@@ -1138,6 +1264,9 @@ impl InkPipes {
             attn_combine: make("ink-attn-combine", INK_ATTN_COMBINE_WGSL, &l_attn_combine),
             ctrl_cat: make("ink-ctrl-cat", INK_CTRL_CAT_WGSL, &base.layout_ro_ro_rw),
             ctrl_apply_rms: make("ink-ctrl-apply-rms", INK_CTRL_APPLY_RMS_WGSL, &l_apply_rms),
+            ctrl_down: make("ink-ctrl-down", INK_CTRL_DOWN_WGSL, &base.layout_ro3_rw),
+            ctrl_gf: make("ink-ctrl-gf", INK_CTRL_GF_WGSL, &l_ctrl_gf),
+            l_ctrl_gf,
             l_apply_rms,
             group_jobs: make("ink-group-jobs", INK_GROUP_JOBS_WGSL, &l_group_jobs),
             l_group_jobs,
@@ -2132,6 +2261,8 @@ impl InklingGpuDecoder {
             (&ip.attn_combine, "attn/split_combine"),
             (&ip.ctrl_cat, "ctrl/cat"),
             (&ip.ctrl_apply_rms, "ctrl/apply_rms"),
+            (&ip.ctrl_down, "ctrl/down_fused"),
+            (&ip.ctrl_gf, "ctrl/gain_forget"),
             (&ip.route, "moe/route_fused"),
             (&ip.group_jobs, "moe/group_jobs"),
         ] {
@@ -2552,6 +2683,25 @@ impl<'a, 'r> Gb<'a, 'r> {
     /// Loop controller `j` of core layer `li`: `co = cur - tanh(forget) cur + tanh(gain) msg`, then
     /// `normed = rmsnorm(co) * norm_w` in the same dispatch.
     #[allow(clippy::too_many_arguments)]
+    /// The fused decode loop-control kernels need single-chunk F32 weights with `rank <= 256`.
+    fn fused_ctrl_ok(&self, lp: &crate::cpu::InkLoopDesc, j: usize) -> bool {
+        if std::env::var_os("TLLM_WGPU_INK_NO_FUSED_CTRL").is_some() {
+            return false;
+        }
+        let ok = |w: &InkWRef| {
+            self.accel
+                .weights
+                .get(&w.name)
+                .is_some_and(|g| g.ty == tllm_gguf::GgmlType::F32 && g.chunks.len() == 1 && g.scale == 1.0)
+        };
+        lp.down[j].n_out <= 256
+            && lp.gain[j].n_in == lp.down[j].n_out
+            && lp.forget[j].n_in == lp.down[j].n_out
+            && ok(&lp.down[j])
+            && ok(&lp.gain[j])
+            && ok(&lp.forget[j])
+    }
+
     fn control(
         &mut self,
         cur: &wgpu::Buffer,
@@ -2566,7 +2716,29 @@ impl<'a, 'r> Gb<'a, 'r> {
         let h = d.desc.hidden;
         let m = self.m;
         let lp = &d.desc.loops[li];
-        {
+        if m == 1 && self.fused_ctrl_ok(lp, j) {
+            // Decode: two dispatches (down incl. the cat RMSNorms, gain+forget) instead of cat + three matvecs.
+            let wd = &self.accel.weights[&lp.down[j].name].chunks[0].buf;
+            let wg = &self.accel.weights[&lp.gain[j].name].chunks[0].buf;
+            let wf = &self.accel.weights[&lp.forget[j].name].chunks[0].buf;
+            let rank = lp.down[j].n_out;
+            let prm = [h as u32, rank as u32, 1e-6f32.to_bits(), wd.w_off()];
+            self.r.dispatch(
+                &d.ip.ctrl_down,
+                &self.accel.pipelines.layout_ro3_rw,
+                &[cur, msg, wd, &s.ctl_gate],
+                bytemuck::bytes_of(&prm),
+                (rank as u32, 1, 1),
+            )?;
+            let prm = [h as u32, rank as u32, wg.w_off(), wf.w_off()];
+            self.r.dispatch(
+                &d.ip.ctrl_gf,
+                &d.ip.l_ctrl_gf,
+                &[&s.ctl_gate, wg, wf, &s.gn, &s.fg],
+                bytemuck::bytes_of(&prm),
+                ((2 * h as u32).div_ceil(64), 1, 1),
+            )?;
+        } else {
             let (gx, gy) = tiled_workgroups(m as u32, self.r.max_wg);
             let prm = CtrlCatParams { n_rows: m as u32, h: h as u32, eps: 1e-6, wg_x: gx };
             self.r.dispatch(
@@ -2576,10 +2748,10 @@ impl<'a, 'r> Gb<'a, 'r> {
                 bytemuck::bytes_of(&prm),
                 (gx, gy, 1),
             )?;
+            self.matmul(&lp.down[j], &s.cat, &s.ctl_gate, m)?;
+            self.matmul(&lp.gain[j], &s.ctl_gate, &s.gn, m)?;
+            self.matmul(&lp.forget[j], &s.ctl_gate, &s.fg, m)?;
         }
-        self.matmul(&lp.down[j], &s.cat, &s.ctl_gate, m)?;
-        self.matmul(&lp.gain[j], &s.ctl_gate, &s.gn, m)?;
-        self.matmul(&lp.forget[j], &s.ctl_gate, &s.fg, m)?;
         let (gx, gy) = tiled_workgroups(m as u32, self.r.max_wg);
         let prm = CtrlCatParams { n_rows: m as u32, h: h as u32, eps: d.desc.eps, wg_x: gx };
         self.r.dispatch(
@@ -3164,6 +3336,8 @@ mod tests {
             ("INK_ATTN_WGSL", INK_ATTN_WGSL),
             ("INK_CTRL_CAT_WGSL", INK_CTRL_CAT_WGSL),
             ("INK_CTRL_APPLY_RMS_WGSL", INK_CTRL_APPLY_RMS_WGSL),
+            ("INK_CTRL_DOWN_WGSL", INK_CTRL_DOWN_WGSL),
+            ("INK_CTRL_GF_WGSL", INK_CTRL_GF_WGSL),
             ("INK_ATTN_SPLIT_WGSL", INK_ATTN_SPLIT_WGSL),
             ("INK_ATTN_COMBINE_WGSL", INK_ATTN_COMBINE_WGSL),
         ] {
