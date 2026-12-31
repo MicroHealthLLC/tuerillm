@@ -20,6 +20,9 @@ mod decode_api;
 mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
+mod gemma4;
+#[cfg(test)]
+pub(crate) mod gemma4_test;
 mod inkling2;
 pub(crate) mod mimo2;
 #[cfg(test)]
@@ -272,6 +275,10 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         // Qwen4 hyper-connection mixers (`hc_*`, `output_hc_*`) and PLE projections (`ple_*`): tiny, hot every layer.
         || name.contains("hc_")
         || name.contains(".ple_")
+        // Gemma 4 PLE: the per-token table is a cold row gather, the model projection and the per-layer gates are hot.
+        || name == "per_layer_model_proj.weight"
+        || name.ends_with(".inp_gate.weight")
+        || name.ends_with(".proj.weight")
         || name.contains(".indexer.")
         // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
         || name.starts_with("state_update")
@@ -1267,6 +1274,8 @@ pub struct CpuGgufBackend {
     inkling2: Option<inkling2::Inkling2Model>,
     /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
     qwen4: Option<qwen4::Qwen4Model>,
+    /// Gemma 4 (`gemma4`): PLE + per-layer head dim + shared KV layer program.
+    gemma4: Option<gemma4::Gemma4Model>,
     /// NemoChonk hyper-connection / latent-MoE extras (`nemochonk`).
     nemochonk: Option<nemochonk::NemoModel>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
@@ -1360,6 +1369,14 @@ impl CpuGgufBackend {
             qwen4_model = Some(m);
         }
 
+        let mut gemma4_model = None;
+        if cfg.family == Family::Gemma4 {
+            let m = gemma4::Gemma4Model::load(&gguf, &cfg, &plan)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = (0..cfg.n_layers).map(|_| None).collect();
+            gemma4_model = Some(m);
+        }
+
         let mut nemo_model = None;
         if cfg.family == Family::NemoChonk {
             let (l, m, kvd, init, snap) = nemochonk::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
@@ -1371,13 +1388,16 @@ impl CpuGgufBackend {
             nemo_model = Some(m);
         }
 
-        for i in
-            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() || nemo_model.is_some() {
-                0
-            } else {
-                cfg.n_layers
-            }
+        for i in 0..if inkling2_model.is_some()
+            || dory2_model.is_some()
+            || qwen4_model.is_some()
+            || nemo_model.is_some()
+            || gemma4_model.is_some()
         {
+            0
+        } else {
+            cfg.n_layers
+        } {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1578,7 +1598,8 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::NemoChonk => (
+                | Family::NemoChonk
+                | Family::Gemma4 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1672,7 +1693,8 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::NemoChonk => (None, None),
+                | Family::NemoChonk
+                | Family::Gemma4 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1733,6 +1755,7 @@ impl CpuGgufBackend {
             layers,
             inkling2: inkling2_model,
             qwen4: qwen4_model,
+            gemma4: gemma4_model,
             nemochonk: nemo_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
@@ -2668,6 +2691,9 @@ impl CpuGgufBackend {
         }
         if self.nemochonk.is_some() {
             return self.forward_nemochonk(it, accel, all_logits);
+        }
+        if self.gemma4.is_some() {
+            return self.forward_gemma4(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
@@ -4024,7 +4050,7 @@ pub(crate) mod tests {
         let d_inner = n_v_heads * head_v_dim; // 16
         let k_dim = n_k_heads * d_state; // 8
         let qkv_dim = 2 * k_dim + d_inner; // 32
-        // Source channel (of the `n_k_orig` model) of every `qkv_dim` channel.
+                                           // Source channel (of the `n_k_orig` model) of every `qkv_dim` channel.
         let orig_k_dim = n_k_orig * d_state;
         let src_ch: Vec<usize> = (0..qkv_dim)
             .map(|c| {
@@ -4076,12 +4102,7 @@ pub(crate) mod tests {
             )
             // Layer 0: Gated DeltaNet + MoE + shared expert (uses `post_attention_norm` as pre-FFN norm!)
             .tensor("blk.0.attn_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
-            .tensor(
-                "blk.0.attn_qkv.weight",
-                &[hidden as u64, qkv_dim as u64],
-                GgmlType::F32,
-                f32_bytes(&qkv_w),
-            )
+            .tensor("blk.0.attn_qkv.weight", &[hidden as u64, qkv_dim as u64], GgmlType::F32, f32_bytes(&qkv_w))
             .tensor(
                 "blk.0.attn_gate.weight",
                 &[hidden as u64, d_inner as u64],
@@ -4102,12 +4123,7 @@ pub(crate) mod tests {
             )
             .tensor("blk.0.ssm_a", &[n_v_heads as u64], GgmlType::F32, f32_bytes(&[-0.5, -0.8, -0.3, -1.0]))
             .tensor("blk.0.ssm_dt.bias", &[n_v_heads as u64], GgmlType::F32, f32_bytes(&[0.1, -0.1, 0.2, 0.0]))
-            .tensor(
-                "blk.0.ssm_conv1d.weight",
-                &[d_conv as u64, qkv_dim as u64],
-                GgmlType::F32,
-                f32_bytes(&conv_w),
-            )
+            .tensor("blk.0.ssm_conv1d.weight", &[d_conv as u64, qkv_dim as u64], GgmlType::F32, f32_bytes(&conv_w))
             .tensor("blk.0.ssm_norm.weight", &[head_v_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0; head_v_dim]))
             .tensor(
                 "blk.0.ssm_out.weight",

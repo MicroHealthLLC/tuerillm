@@ -2396,6 +2396,40 @@ mod tests {
         std::fs::remove_dir_all(ref_path.parent().unwrap()).ok();
     }
 
+    /// Gemma 4 (PLE, per-layer head dim, shared-KV tail, sliding window) on the per-op GPU path must match the CPU
+    /// reference across prefill and decode.
+    #[test]
+    fn gemma4_per_op_gpu_matches_cpu() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::gemma4_test::build_synthetic_gemma4_gguf("gpu");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU");
+        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let c = cpu.forward(&[item(vec![1, 4, 7, 2, 9], 0)]).unwrap();
+        let g = gpu.forward(&[item(vec![1, 4, 7, 2, 9], 0)]).unwrap();
+        let (cos, top) = logits_agree(&c[0], &g[0]);
+        assert!(cos >= 0.9999 && top, "prefill: cosine {cos}");
+        for (pos, tok) in (5usize..).zip([3u32, 8, 0, 11]) {
+            let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+            let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+            let (cos, top) = logits_agree(&c[0], &g[0]);
+            assert!(cos >= 0.9999 && top, "decode pos {pos}: cosine {cos}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     /// Nemotron-H under shrinking VRAM budgets (experts spill to the CPU tier): every budget that still
     /// loads must match the CPU reference.
     #[test]

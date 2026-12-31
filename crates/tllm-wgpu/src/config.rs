@@ -78,6 +78,9 @@ pub enum Family {
     /// Mistral 5 NemoChonk (`nemochonk`): 3 residual hyper-connection streams, Gated DeltaProduct (3 Householder steps) and
     /// NoPE MQA attention (QSA indexer past `top_k`), dense squared-ReLU MLPs and a 512-expert latent MoE.
     NemoChonk,
+    /// Google Gemma 4 (`gemma4`: E2B / E4B): Per-Layer Embeddings, per-layer head dim (sliding 256 / global 512),
+    /// shared-KV tail layers, V-norm, sandwich norms, per-layer FFN width and a logit softcap.
+    Gemma4,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -155,6 +158,7 @@ impl Family {
             "qwen4exp" => Self::Qwen4,
             "mimo2" => Self::Mimo2,
             "nemochonk" => Self::NemoChonk,
+            "gemma4" => Self::Gemma4,
             _ => Self::Generic,
         }
     }
@@ -188,6 +192,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "qwen4exp"
             | "mimo2"
             | "nemochonk"
+            | "gemma4"
     )
 }
 
@@ -420,6 +425,7 @@ impl DesktopModelConfig {
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => RopeKind::None,
+            Family::Gemma4 => RopeKind::Neox,
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -664,7 +670,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, gemma4.",
                 self.arch_raw
             );
         }
