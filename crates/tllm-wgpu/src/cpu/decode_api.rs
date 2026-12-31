@@ -605,7 +605,9 @@ impl CpuGgufBackend {
         }
         cache.len = start_pos + n_tokens;
         // Dory2.0's recurrent state lives only on the GPU (the host copy is never advanced), so there is nothing to snapshot.
-        if self.has_recurrent && self.dory2.is_none() {
+        // Likewise DeltaNet / Mamba-2 state: only host-mirrored conv state (`conv_rows`, ShortConv) is worth snapshotting.
+        // Cloning the stale multi-MiB delta matrices every token cost ~7 ms/token on Qwen3.6-35B-A3B (30 layers x 2 MiB).
+        if self.has_recurrent && self.dory2.is_none() && !conv_rows.is_empty() {
             cache.save_snapshot(cache.len, self.max_recurrent_snapshots);
         }
     }
