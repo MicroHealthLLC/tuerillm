@@ -861,14 +861,55 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// consecutive bytes (coalesced) and a long row (`K = 8192`, only 260 outputs) is spread over up to 256 threads instead
 /// of one 32-lane subgroup walking 256 blocks serially. Bindings and `Params` match `MatvecParams`
 /// (`x4`, `w`, `out`; `w_off` in words).
+///
+/// `act`: the input is a hyper-connection `li` row and the kernel reads `silu(li * inv_hc)` (`inv_hc` bits travel in
+/// `n_rows`). `q4_q8_glu_wgsl`: two weights (`w`, `w2`; extra `w2_off` after `w_off`) and `out = silu(w.x) * (w2.x)`
+/// (bindings `x4, w, w2, out`).
 pub fn q4_q8_matvec_wgsl(t: u32, unroll: u32, act: bool) -> String {
-    let src = r#"
-struct P { n_in: u32, n_out: u32, n_rows: u32, out_tile_x: u32, w_off: u32 };
+    q4_q8_kernel(t, unroll, act, false)
+}
+
+pub fn q4_q8_glu_wgsl(t: u32) -> String {
+    q4_q8_kernel(t, 1, false, true)
+}
+
+fn q4_q8_kernel(t: u32, unroll: u32, act: bool, glu: bool) -> String {
+    let block = |w: &str, rb: &str, acc: &str| {
+        format!(
+            r#"
+                    let bo_{w} = {rb} + bb * 34u;
+                    let wd_{w} = {w}[bo_{w} >> 2u];
+                    let d_{w} = unpack2x16float(select(wd_{w} & 0xffffu, wd_{w} >> 16u, (bo_{w} & 2u) != 0u)).x;
+                    let qo_{w} = bo_{w} + 2u + part * 8u;
+                    let wi_{w} = qo_{w} >> 2u;
+                    let a0_{w} = {w}[wi_{w}];
+                    let a1_{w} = {w}[wi_{w} + 1u];
+                    var q0_{w} = a0_{w};
+                    var q1_{w} = a1_{w};
+                    if ((qo_{w} & 2u) != 0u) {{
+                        let a2_{w} = {w}[wi_{w} + 2u];
+                        q0_{w} = (a0_{w} >> 16u) | (a1_{w} << 16u);
+                        q1_{w} = (a1_{w} >> 16u) | (a2_{w} << 16u);
+                    }}
+                    {acc} = {acc} + d_{w} * (dot(sext4(q0_{w}), xa) + dot(sext4(q1_{w}), xb));"#
+        )
+    };
+    let mut src = String::from(
+        r#"
+struct P { n_in: u32, n_out: u32, n_rows: u32, out_tile_x: u32, w_off: u32@P2@ };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> w: array<u32>;
-@group(0) @binding(3) var<storage, read_write> out: array<f32>;
-var<workgroup> red: array<f32, 256>;
+"#,
+    );
+    if glu {
+        src.push_str("@group(0) @binding(3) var<storage, read> w2: array<u32>;\n@group(0) @binding(4) var<storage, read_write> out: array<f32>;\n");
+    } else {
+        src.push_str("@group(0) @binding(3) var<storage, read_write> out: array<f32>;\n");
+    }
+    src.push_str(
+        r#"var<workgroup> red: array<f32, 256>;
+var<workgroup> red2: array<f32, 256>;
 
 fn sext4(u: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -879,7 +920,6 @@ fn sext4(u: u32) -> vec4<f32> {
     );
 }
 
-// `ACT`: the input is a hyper-connection `li` row, `silu(li * inv_hc)` (`inv_hc` bits travel in `n_rows`).
 fn xin(i: u32) -> vec4<f32> {
     if (@ACT@) {
         let v = x4[i] * bitcast<f32>(p.n_rows);
@@ -902,43 +942,90 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let part = t & 3u;
     let b0 = t >> 2u;
     var acc = 0.0;
+    var acc2 = 0.0;
     if (o < p.n_out) {
         let rb = (p.w_off << 2u) + o * n_blk * 34u;
-        for (var b = b0; b < n_blk; b = b + BPI * UNROLL) {
+@RB2@        for (var b = b0; b < n_blk; b = b + BPI * UNROLL) {
             for (var u: u32 = 0u; u < UNROLL; u = u + 1u) {
                 let bb = b + u * BPI;
                 if (bb < n_blk) {
-                    let bo = rb + bb * 34u;
-                    let wd = w[bo >> 2u];
-                    let odd = (bo & 2u) != 0u;
-                    let d = unpack2x16float(select(wd & 0xffffu, wd >> 16u, odd)).x;
-                    let qo = bo + 2u + part * 8u;
-                    let wi = qo >> 2u;
-                    let a0 = w[wi];
-                    let a1 = w[wi + 1u];
-                    var q0 = a0;
-                    var q1 = a1;
-                    if ((qo & 2u) != 0u) {
-                        let a2 = w[wi + 2u];
-                        q0 = (a0 >> 16u) | (a1 << 16u);
-                        q1 = (a1 >> 16u) | (a2 << 16u);
-                    }
                     let xi = bb * 8u + part * 2u;
-                    acc = acc + d * (dot(sext4(q0), xin(xi)) + dot(sext4(q1), xin(xi + 1u)));
+                    let xa = xin(xi);
+                    let xb = xin(xi + 1u);
+"#,
+    );
+    src.push_str(&block("w", "rb", "acc"));
+    if glu {
+        src.push_str(&block("w2", "rb2", "acc2"));
+    }
+    src.push_str(
+        r#"
                 }
             }
         }
     }
     red[lid.x] = acc;
+    red2[lid.x] = acc2;
     workgroupBarrier();
     for (var s: u32 = T / 2u; s > 0u; s = s >> 1u) {
-        if (t < s) { red[lid.x] = red[lid.x] + red[lid.x + s]; }
+        if (t < s) {
+            red[lid.x] = red[lid.x] + red[lid.x + s];
+            red2[lid.x] = red2[lid.x] + red2[lid.x + s];
+        }
         workgroupBarrier();
     }
-    if (t == 0u && o < p.n_out) { out[o] = red[lid.x]; }
+    if (t == 0u && o < p.n_out) {
+        let g = red[lid.x];
+        out[o] = @EPI@;
+    }
 }
-"#;
+"#,
+    );
+    if !glu {
+        src = src.lines().filter(|l| !l.contains("red2")).collect::<Vec<_>>().join("\n");
+    }
     src.replace("@T@", &t.to_string())
         .replace("@UNROLL@", &unroll.to_string())
         .replace("@ACT@", if act { "true" } else { "false" })
+        .replace("@P2@", if glu { ", w2_off: u32" } else { "" })
+        .replace("@RB2@", if glu { "        let rb2 = (p.w2_off << 2u) + o * n_blk * 34u;\n" } else { "" })
+        .replace("@EPI@", if glu { "g / (1.0 + exp(-g)) * red2[lid.x]" } else { "g" })
 }
+
+/// Routed-expert combine fused with the sigmoid-gated shared expert: per token (one workgroup),
+/// `out = sum_k route_w[k] * expert_out[slot k] + sigmoid(mixed . gate_w) * shared_out`.
+pub const Q4_MOE_FINAL_WGSL: &str = r#"
+struct P { hidden: u32, top_k: u32, p2: u32, p3: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> gw: array<f32>;
+@group(0) @binding(3) var<storage, read> sh: array<f32>;
+@group(0) @binding(4) var<storage, read> fd: array<f32>;
+@group(0) @binding(5) var<storage, read> route: array<u32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * p.hidden;
+    var acc = 0.0;
+    for (var i: u32 = lid.x; i < p.hidden; i = i + 256u) {
+        acc = acc + x[base + i] * gw[i];
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var off: u32 = 128u; off > 0u; off = off >> 1u) {
+        if (lid.x < off) { red[lid.x] = red[lid.x] + red[lid.x + off]; }
+        workgroupBarrier();
+    }
+    let a = 1.0 / (1.0 + exp(-red[0]));
+    let sb = wg.x * p.top_k;
+    for (var i: u32 = lid.x; i < p.hidden; i = i + 256u) {
+        var v = a * sh[base + i];
+        for (var k: u32 = 0u; k < p.top_k; k = k + 1u) {
+            v = v + bitcast<f32>(route[(sb + k) * 2u + 1u]) * fd[(sb + k) * p.hidden + i];
+        }
+        out[base + i] = v;
+    }
+}
+"#;
