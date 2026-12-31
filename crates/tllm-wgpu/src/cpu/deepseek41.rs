@@ -937,6 +937,7 @@ impl CpuGgufBackend {
         let mut topk: HashMap<usize, Vec<Vec<usize>>> = HashMap::new();
         let mut pre_prev: Option<Vec<Vec<f32>>> = None;
         let d = m.cfg.clone();
+        let trace = std::env::var_os("TLLM_DS_TRACE").is_some();
         for il in 0..m.layers.len() {
             let layer = &m.layers[il];
             if let (Some(ew), Some(ec), Some(rows)) = (&layer.engram, &m.engram, &engram_rows) {
@@ -971,6 +972,10 @@ impl CpuGgufBackend {
             let y = self.run_ffn(&layer.ffn, accel, &cur, t_n)?;
             pre_prev = Some(ffn_mix.iter().map(|x| x.pre.clone()).collect());
             res = Self::ds_hc_post(&y, &residual, &ffn_mix, hc, n, t_n);
+            if trace {
+                let sum = |v: &[f32]| v.iter().map(|&x| f64::from(x)).sum::<f64>();
+                eprintln!("[ds] l_out-{il} sum={:.4} attn_sum={:.4}", sum(&res), sum(&att));
+            }
         }
         cache.len = target;
         if !it.need_logits {

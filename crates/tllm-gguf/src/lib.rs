@@ -451,7 +451,8 @@ fn ple_only_extras(path: &Path) -> Vec<PathBuf> {
     if !name.contains("-of-") {
         return vec![];
     }
-    let Ok(rd) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return vec![] };
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut v: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
