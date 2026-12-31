@@ -28,8 +28,7 @@ use crate::expert_predict::MAX_LEAD;
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{
-    tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_BN,
-    GEMM_MIN_ROWS,
+    tiled_workgroups, ElemParams, MatvecParams, PrefillAttnParams, RmsNormParams, RopeParams, GEMM_BM, GEMM_MIN_ROWS,
 };
 use fused::{FusedPipes, GluAct};
 use tllm_core::device_sample::SampleCandidates;
@@ -2654,7 +2653,7 @@ impl GpuDecoder {
                 let w = accel.gpu_weight(name).context("resident weight missing")?;
                 if rows >= GEMM_MIN_ROWS && w.chunks.len() == 1 && !no_gemm {
                     if let Some(gemm) = pl.gemm_pipeline(w.ty, n_in) {
-                        let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+                        let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(w.ty));
                         let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
                         let gz = (rows as u32).div_ceil(GEMM_BM);
                         let prm = MatvecParams {

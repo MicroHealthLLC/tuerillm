@@ -74,7 +74,7 @@ impl NemoGpuDecoder {
             .then(|| pl.gemm_pipeline(gw.ty, n_in))
             .flatten();
         if let Some(gemm) = gemm {
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(GEMM_BN), max_wg);
+            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(pl.gemm_bn(gw.ty)), max_wg);
             let gz = (rows as u32).div_ceil(GEMM_BM);
             let prm = MatvecParams {
                 n_in: n_in as u32,

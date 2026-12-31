@@ -45,7 +45,7 @@ use crate::gpu_decode::{
 };
 use crate::gpu_sample::{GpuSampler, SampleReq};
 use crate::moe_shaders::{MoeCombineParams, MoePackJobsParams, MoeRouteParams, MulMatIdParams};
-use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, SituParams, GEMM_BM, GEMM_BN};
+use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams, RmsNormParams, SituParams, GEMM_BM};
 
 /// Maximum number of states (`blocks + 1`) the depth-mix kernel keeps in workgroup memory.
 const MAX_MIX_STATES: usize = 128;
@@ -2502,7 +2502,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         let (n_in, n_out) = (w.n_in, w.n_out);
         if rows >= crate::shaders::GEMM_MIN_ROWS {
             if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
-                let n_tiles = (n_out as u32).div_ceil(GEMM_BN);
+                let n_tiles = (n_out as u32).div_ceil(pl.gemm_bn(gw.ty));
                 let (gx, gy) = tiled_workgroups(n_tiles, max_wg);
                 let gz = (rows as u32).div_ceil(GEMM_BM);
                 let prm = MatvecParams {

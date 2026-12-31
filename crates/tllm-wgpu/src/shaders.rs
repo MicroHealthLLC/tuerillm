@@ -4234,19 +4234,30 @@ impl WgpuComputePipelines {
         }))
     }
 
+    /// Output columns per workgroup of the GEMM [`Self::gemm_pipeline`] returns for `ty`: the 64x64 tile kernel
+    /// ([`GEMM_BN`]) for [`crate::moe_shaders::TILED_TYPES`], the `BN=32` generated kernels otherwise.
+    pub(crate) fn gemm_bn(&self, ty: tllm_gguf::GgmlType) -> u32 {
+        if crate::moe_shaders::TILED_TYPES.contains(&ty) {
+            GEMM_BN
+        } else {
+            crate::gemm_shaders::GEMM_X_BN
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_gemm_chunk(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipeline: &wgpu::ComputePipeline,
+        bn: u32,
         w_buf: &impl crate::wview::AsWeight,
         x: &[f32],
         n_in: usize,
         n_out: usize,
         n_rows: usize,
     ) -> Result<Vec<f32>> {
-        let n_out_tiles = (n_out as u32).div_ceil(GEMM_BN);
+        let n_out_tiles = (n_out as u32).div_ceil(bn);
         let (gx, gy) = tiled_workgroups(n_out_tiles, self.max_workgroups_per_dim);
         let gz = (n_rows as u32).div_ceil(GEMM_BM);
         let params = MatvecParams {
@@ -4319,7 +4330,7 @@ impl WgpuComputePipelines {
             if gz > self.max_workgroups_per_dim {
                 return false;
             }
-            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(GEMM_BN), self.max_workgroups_per_dim);
+            let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(self.gemm_bn(ty)), self.max_workgroups_per_dim);
             (g, gx, gy, gz)
         } else {
             let Some((p, rows_per_wg)) = self.matvec_pipeline_for(ty, n_in) else {
@@ -4386,14 +4397,33 @@ impl WgpuComputePipelines {
             if let Some(gemm) = self.gemm_pipeline(ty, n_in) {
                 let row_chunk = (self.max_workgroups_per_dim as usize) * (GEMM_BM as usize);
                 if n_rows <= row_chunk {
-                    return self.dispatch_gemm_chunk(device, queue, gemm, w_buf, x, n_in, n_out, n_rows);
+                    return self.dispatch_gemm_chunk(
+                        device,
+                        queue,
+                        gemm,
+                        self.gemm_bn(ty),
+                        w_buf,
+                        x,
+                        n_in,
+                        n_out,
+                        n_rows,
+                    );
                 }
                 let mut out = Vec::with_capacity(n_rows * n_out);
                 for row_start in (0..n_rows).step_by(row_chunk) {
                     let chunk_rows = (n_rows - row_start).min(row_chunk);
                     let x_slice = &x[row_start * n_in..(row_start + chunk_rows) * n_in];
-                    let part =
-                        self.dispatch_gemm_chunk(device, queue, gemm, w_buf, x_slice, n_in, n_out, chunk_rows)?;
+                    let part = self.dispatch_gemm_chunk(
+                        device,
+                        queue,
+                        gemm,
+                        self.gemm_bn(ty),
+                        w_buf,
+                        x_slice,
+                        n_in,
+                        n_out,
+                        chunk_rows,
+                    )?;
                     out.extend_from_slice(&part);
                 }
                 return Ok(out);

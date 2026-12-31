@@ -14,6 +14,9 @@
 use crate::shaders::IqKind;
 use tllm_gguf::GgmlType;
 
+/// Output columns per workgroup of these kernels (the `GEMM_Q8_0_WGSL` tiling: `o0 = tile * 32`).
+pub(crate) const GEMM_X_BN: u32 = 32;
+
 /// Types with a generated GEMM from this module.
 pub(crate) const GEMM_TYPES: [GgmlType; 20] = [
     GgmlType::Q4_0,
