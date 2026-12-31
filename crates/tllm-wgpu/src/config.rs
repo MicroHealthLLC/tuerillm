@@ -480,7 +480,14 @@ impl DesktopModelConfig {
             .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
             .context("missing vocab_size")? as usize;
 
-        let max_context = u("context_length").unwrap_or(8192) as usize;
+        let mut max_context = u("context_length").unwrap_or(8192) as usize;
+        // Ling-3.3 selects `indexer.top_k` keys per MLA query with a learned indexer (DSA). Until that indexer is
+        // ported the graph attends over every key, which is exactly equal while the context fits in `top_k`.
+        if family == Family::Ling {
+            if let Some(top_k) = u("attention.indexer.top_k") {
+                max_context = max_context.min(top_k as usize);
+            }
+        }
         let is_layernorm = g.arch_key("attention.layer_norm_epsilon").is_some()
             && g.arch_key("attention.layer_norm_rms_epsilon").is_none();
         let norm_kind = if is_layernorm { NormKind::LayerNorm } else { NormKind::RmsNorm };
