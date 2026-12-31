@@ -431,6 +431,31 @@ pub(crate) fn coopmat_adapter_supported(adapter: &wgpu::Adapter) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_COOPMAT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: run `f` (which opens devices on this thread) with the tensor-core GEMM off, without touching the
+/// process-wide `TLLM_WGPU_NO_COOPMAT` that parallel tests share.
+#[cfg(test)]
+pub(crate) fn without_coopmat<R>(f: impl FnOnce() -> R) -> R {
+    let prev = NO_COOPMAT_HERE.with(|c| c.replace(true));
+    let r = f();
+    NO_COOPMAT_HERE.with(|c| c.set(prev));
+    r
+}
+
+#[cfg(test)]
+fn coopmat_off_on_this_thread() -> bool {
+    NO_COOPMAT_HERE.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn coopmat_off_on_this_thread() -> bool {
+    false
+}
+
 /// Allocator block sizes for the device. wgpu-hal 29 sub-allocates Vulkan/DX12 buffers from 128-256 MiB blocks
 /// (`MemoryHints::Performance`), and a ~150 MiB weight chunk that does not fit the rest of a block starts a new one,
 /// wasting up to 40% of VRAM (Qwen3-Coder-Next on a 24 GB card ran out at ~15 GiB of weights). Weight buffers are
@@ -605,6 +630,7 @@ pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wg
     if required_features.contains(wgpu::Features::SUBGROUP)
         && coopmat_adapter_supported(&adapter)
         && !std::env::var_os("TLLM_WGPU_NO_COOPMAT").is_some_and(|v| v != "0")
+        && !coopmat_off_on_this_thread()
     {
         required_features |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX | wgpu::Features::SHADER_F16;
         // SAFETY: opting in to wgpu's experimental cooperative-matrix path; the kernels using it are parity-tested

@@ -1502,10 +1502,7 @@ mod tests {
         let cos = dot / (na.sqrt() * nb.sqrt());
         let md = c.iter().zip(g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
-        // Tensor-core GEMMs stage f16 operands. Observed on an RTX A5000 (driver 580): cosine >= 0.9998, max diff <= 8.4e-2 (the BF16 decode step) /
-        // 6e-3 on the branch author's GPU; with TLLM_WGPU_NO_COOPMAT=1 the FMA path passes the old 2e-2 bound. Structural graph bugs
-        // give cosine << 0.99, and the argmax check below stays exact.
-        assert!(cos >= 0.999 && md < 0.15, "{what}: cosine {cos}, max diff {md}");
+        assert!(cos >= 0.9999 && md < 5e-3, "{what}: cosine {cos}, max diff {md}");
         assert_eq!(am(c), am(g), "{what}: argmax");
     }
 
@@ -1558,7 +1555,10 @@ mod tests {
         let budget =
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
-        let mut gpu = WgpuBackend::load(&path, gpu_budget, None).unwrap();
+        // This graph is compared with the f32 CPU reference at 5e-3: the f16 operands of the tensor-core GEMM
+        // (coop_gemm, covered by its own parity tests) flip near-tied MoE routes of this random synthetic model
+        // (verify row cosine 0.93 on an RTX A5000), so the FMA tile GEMM is used here.
+        let mut gpu = crate::device::without_coopmat(|| WgpuBackend::load(&path, gpu_budget, None)).unwrap();
         assert!(gpu.deepseek41_decode_active(), "DeepSeek-V4.1 GPU graph must be active");
         if split {
             assert!(gpu.ds_decoder.as_ref().unwrap().split_layers() > 0, "expected split MoE layers");
