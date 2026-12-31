@@ -509,7 +509,7 @@ pub(crate) fn compute_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limi
 }
 
 /// Open a `wgpu::Device` + `wgpu::Queue` for the selected hardware adapter.
-pub(crate) fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
+pub fn open_device(prefer_gpu_idx: Option<usize>) -> Result<(WgpuAdapterInfo, wgpu::Device, wgpu::Queue)> {
     let instance =
         wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: hardware_backends(), ..Default::default() });
     let raw_adapters = instance.enumerate_adapters(hardware_backends());
