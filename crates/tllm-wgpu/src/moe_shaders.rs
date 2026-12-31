@@ -1634,7 +1634,7 @@ pub(crate) struct MoePipelines {
 }
 
 /// Quant types the tiled expert GEMM is generated for (order = slot in `MoePipelines::tiled`).
-pub(crate) const TILED_TYPES: [GgmlType; 20] = [
+pub(crate) const TILED_TYPES: [GgmlType; 22] = [
     GgmlType::Q4K,
     GgmlType::Q5K,
     GgmlType::Q6K,
@@ -1652,6 +1652,8 @@ pub(crate) const TILED_TYPES: [GgmlType; 20] = [
     GgmlType::MXFP4,
     GgmlType::IQ4NL,
     GgmlType::IQ4XS,
+    GgmlType::IQ2XXS,
+    GgmlType::IQ2XS,
     GgmlType::IQ2S,
     GgmlType::IQ3XXS,
     GgmlType::IQ3S,

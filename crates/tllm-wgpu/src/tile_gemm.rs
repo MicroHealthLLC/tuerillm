@@ -271,9 +271,147 @@ pub(crate) fn dq_spec(ty: GgmlType) -> Option<DqSpec> {
                 + "    for (var i: u32 = 0u; i < 8u; i = i + 1u) { t[i] = t[i] * dl; }\n";
             mk("(params.n_in >> 8u) * 136u", body, 256, KV_IQ4NL)
         }
+        GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S => {
+            use tllm_core::iq_grids as g;
+            let mut tab = String::from(IQ_GRID_HELPERS);
+            let (row, body, table) = match ty {
+                GgmlType::IQ2XXS => ("66u", IQ2XXS_DQ, ("iq2xxs_grid", &g::IQ2XXS_GRID[..])),
+                GgmlType::IQ2XS => ("74u", IQ2XS_DQ, ("iq2xs_grid", &g::IQ2XS_GRID[..])),
+                GgmlType::IQ2S => ("82u", IQ2S_DQ, ("iq2s_grid", &g::IQ2S_GRID[..])),
+                GgmlType::IQ3XXS => ("98u", IQ3XXS_DQ, ("iq3xxs_grid", &g::IQ3XXS_GRID[..])),
+                _ => ("110u", IQ3S_DQ, ("iq3s_grid", &g::IQ3S_GRID[..])),
+            };
+            crate::shaders::wgsl_u32_table(&mut tab, table.0, table.1);
+            if matches!(ty, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ3XXS) {
+                crate::shaders::wgsl_u32_table(&mut tab, "ksigns_iq2xs", &g::KSIGNS_IQ2XS);
+                tab.push_str(
+                    "fn ksign(i: u32) -> u32 {\n    return (ksigns_iq2xs[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;\n}\n",
+                );
+            }
+            mk(&format!("(params.n_in >> 8u) * {row}"), body.to_string(), 256, &tab)
+        }
         _ => return None,
     })
 }
+
+/// `unpack_g4` of the i-quant kernels: 4 grid bytes with 4 sign bits starting at `sh`.
+const IQ_GRID_HELPERS: &str = r#"
+fn unpack_g4(g: u32, signs: u32, sh: u32) -> vec4<f32> {
+    let s0 = select(1.0, -1.0, ((signs >> sh) & 1u) != 0u);
+    let s1 = select(1.0, -1.0, ((signs >> (sh + 1u)) & 1u) != 0u);
+    let s2 = select(1.0, -1.0, ((signs >> (sh + 2u)) & 1u) != 0u);
+    let s3 = select(1.0, -1.0, ((signs >> (sh + 3u)) & 1u) != 0u);
+    return vec4<f32>(
+        f32(g & 0xffu) * s0,
+        f32((g >> 8u) & 0xffu) * s1,
+        f32((g >> 16u) & 0xffu) * s2,
+        f32(g >> 24u) * s3,
+    );
+}
+"#;
+
+const IQ2XXS_DQ: &str = concat!(
+    r#"    let b = row_b + (k0 >> 8u) * 66u;
+    let it = (k0 >> 5u) & 7u;
+    let d = load_f16_2b(b);
+    let off = b + 2u + it * 8u;
+    let qw = load_u32_2b(off);
+    let aux = load_u32_2b(off + 4u);
+    let dl = d * (0.5 + f32(aux >> 28u)) * 0.25;
+    let gi = ((qw >> (8u * lane)) & 0xffu) * 2u;
+    let sg = ksign((aux >> (7u * lane)) & 127u);
+    let ga = iq2xxs_grid[gi];
+    let gb = iq2xxs_grid[gi + 1u];
+"#,
+    r#"    let va = unpack_g4(ga, sg, 0u) * dl;
+    let vb = unpack_g4(gb, sg, 4u) * dl;
+    t[0] = va.x; t[1] = va.y; t[2] = va.z; t[3] = va.w;
+    t[4] = vb.x; t[5] = vb.y; t[6] = vb.z; t[7] = vb.w;
+"#
+);
+
+const IQ2XS_DQ: &str = concat!(
+    r#"    let b = row_b + (k0 >> 8u) * 74u;
+    let it = (k0 >> 5u) & 7u;
+    let d = load_f16_2b(b);
+    let off = b + 2u + it * 8u;
+    let qw = select(load_u32_2b(off), load_u32_2b(off + 4u), lane >= 2u);
+    let q = (qw >> (16u * (lane & 1u))) & 0xffffu;
+    let sc = load_u8(b + 66u + it);
+    let dl = d * (0.5 + f32(select(sc & 15u, sc >> 4u, lane >= 2u))) * 0.25;
+    let gi = (q & 511u) * 2u;
+    let sg = ksign(q >> 9u);
+    let ga = iq2xs_grid[gi];
+    let gb = iq2xs_grid[gi + 1u];
+"#,
+    r#"    let va = unpack_g4(ga, sg, 0u) * dl;
+    let vb = unpack_g4(gb, sg, 4u) * dl;
+    t[0] = va.x; t[1] = va.y; t[2] = va.z; t[3] = va.w;
+    t[4] = vb.x; t[5] = vb.y; t[6] = vb.z; t[7] = vb.w;
+"#
+);
+
+const IQ2S_DQ: &str = concat!(
+    r#"    let b = row_b + (k0 >> 8u) * 82u;
+    let it = (k0 >> 5u) & 7u;
+    let d = load_f16_2b(b);
+    let qsw = load_u32_2b(b + 2u + it * 4u);
+    let sgw = load_u32_2b(b + 34u + it * 4u);
+    let qh = load_u8(b + 66u + it);
+    let sc = load_u8(b + 74u + it);
+    let dl = d * (0.5 + f32(select(sc & 15u, sc >> 4u, lane >= 2u))) * 0.25;
+    let gi = (((qsw >> (8u * lane)) & 0xffu) | ((qh << (8u - 2u * lane)) & 0x300u)) * 2u;
+    let sg = (sgw >> (8u * lane)) & 0xffu;
+    let ga = iq2s_grid[gi];
+    let gb = iq2s_grid[gi + 1u];
+"#,
+    r#"    let va = unpack_g4(ga, sg, 0u) * dl;
+    let vb = unpack_g4(gb, sg, 4u) * dl;
+    t[0] = va.x; t[1] = va.y; t[2] = va.z; t[3] = va.w;
+    t[4] = vb.x; t[5] = vb.y; t[6] = vb.z; t[7] = vb.w;
+"#
+);
+
+const IQ3XXS_DQ: &str = concat!(
+    r#"    let b = row_b + (k0 >> 8u) * 98u;
+    let it = (k0 >> 5u) & 7u;
+    let d = load_f16_2b(b);
+    let off = b + 2u + it * 8u;
+    let qw = select(load_u32_2b(off), load_u32_2b(off + 4u), lane >= 2u);
+    let sh = 16u * (lane & 1u);
+    let aux = load_u32_2b(b + 66u + it * 4u);
+    let dl = d * (0.5 + f32(aux >> 28u)) * 0.5;
+    let sg = ksign((aux >> (7u * lane)) & 127u);
+    let ga = iq3xxs_grid[(qw >> sh) & 0xffu];
+    let gb = iq3xxs_grid[(qw >> (sh + 8u)) & 0xffu];
+"#,
+    r#"    let va = unpack_g4(ga, sg, 0u) * dl;
+    let vb = unpack_g4(gb, sg, 4u) * dl;
+    t[0] = va.x; t[1] = va.y; t[2] = va.z; t[3] = va.w;
+    t[4] = vb.x; t[5] = vb.y; t[6] = vb.z; t[7] = vb.w;
+"#
+);
+
+const IQ3S_DQ: &str = concat!(
+    r#"    let b = row_b + (k0 >> 8u) * 110u;
+    let it = (k0 >> 5u) & 7u;
+    let d = load_f16_2b(b);
+    let sc_b = load_u8(b + 106u + (it >> 1u));
+    let sc = select(sc_b & 0x0fu, sc_b >> 4u, (it & 1u) != 0u);
+    let dl = d * f32(1u + 2u * sc);
+    let qh = load_u8(b + 66u + it);
+    let qs0 = load_u8(b + 2u + it * 8u + 2u * lane);
+    let qs1 = load_u8(b + 2u + it * 8u + 2u * lane + 1u);
+    let sg = load_u8(b + 74u + it * 4u + lane);
+    let ga = iq3s_grid[qs0 | ((qh << (8u - 2u * lane)) & 256u)];
+    let gb = iq3s_grid[qs1 | ((qh << (7u - 2u * lane)) & 256u)];
+"#,
+    r#"    let va = unpack_g4(ga, sg, 0u) * dl;
+    let vb = unpack_g4(gb, sg, 4u) * dl;
+    t[0] = va.x; t[1] = va.y; t[2] = va.z; t[3] = va.w;
+    t[4] = vb.x; t[5] = vb.y; t[6] = vb.z; t[7] = vb.w;
+"#
+);
 
 const KV_IQ4NL: &str = r#"
 const kv_iq4nl = array<f32, 16>(-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
