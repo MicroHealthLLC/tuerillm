@@ -20,6 +20,9 @@ mod decode_api;
 mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
+mod gemma4;
+#[cfg(test)]
+pub(crate) mod gemma4_test;
 mod inkling2;
 mod ling;
 #[cfg(test)]
@@ -276,6 +279,10 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         // Qwen4 hyper-connection mixers (`hc_*`, `output_hc_*`) and PLE projections (`ple_*`): tiny, hot every layer.
         || name.contains("hc_")
         || name.contains(".ple_")
+        // Gemma 4 PLE: the per-token table is a cold row gather, the model projection and the per-layer gates are hot.
+        || name == "per_layer_model_proj.weight"
+        || name.ends_with(".inp_gate.weight")
+        || name.ends_with(".proj.weight")
         || name.contains(".indexer.")
         // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
         || name.starts_with("state_update")
@@ -382,7 +389,20 @@ pub fn plan_tiered_placement(
         let n_moe_layers = layer_ids.len() as u64;
         let rem_vram = budget.vram_bytes.saturating_sub(vram_used);
         let rem_ram = budget.ram_bytes.saturating_sub(ram_used);
-        let per_layer_vram = rem_vram / n_moe_layers.max(1);
+        // Every GPU-eligible expert byte of every layer: when that fits the remaining VRAM the even per-layer split
+        // below must not strand the headroom of light layers while a heavy mixed-quant layer (Q5_K/Q6_K down banks) is
+        // cut short and then streams through the arena (Qwen3.6-35B-A3B-UD-Q4_K_XL in 23 GiB lost half its decode speed).
+        let gpu_need: u64 = moe_layers
+            .values()
+            .flat_map(|ts| ts.iter())
+            .filter(|(_, bytes, ne, ty)| {
+                budget.vram_bytes > 0
+                    && crate::shaders::has_wgsl_matvec(*ty)
+                    && bytes / (*ne).max(1) as u64 <= max_single_gpu_buffer
+            })
+            .map(|(_, bytes, _, _)| *bytes)
+            .sum();
+        let per_layer_vram = if gpu_need <= rem_vram { u64::MAX } else { rem_vram / n_moe_layers.max(1) };
         let per_layer_ram = rem_ram / n_moe_layers.max(1);
 
         for lid in layer_ids {
@@ -1280,6 +1300,8 @@ pub struct CpuGgufBackend {
     inkling2: Option<inkling2::Inkling2Model>,
     /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
     qwen4: Option<qwen4::Qwen4Model>,
+    /// Gemma 4 (`gemma4`): PLE + per-layer head dim + shared KV layer program.
+    gemma4: Option<gemma4::Gemma4Model>,
     /// NemoChonk hyper-connection / latent-MoE extras (`nemochonk`).
     nemochonk: Option<nemochonk::NemoModel>,
     /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention + absorbed MLA + group-limited MoE.
@@ -1378,6 +1400,14 @@ impl CpuGgufBackend {
             qwen4_model = Some(m);
         }
 
+        let mut gemma4_model = None;
+        if cfg.family == Family::Gemma4 {
+            let m = gemma4::Gemma4Model::load(&gguf, &cfg, &plan)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = (0..cfg.n_layers).map(|_| None).collect();
+            gemma4_model = Some(m);
+        }
+
         let mut nemo_model = None;
         if cfg.family == Family::NemoChonk {
             let (l, m, kvd, init, snap) = nemochonk::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
@@ -1404,6 +1434,7 @@ impl CpuGgufBackend {
             || qwen4_model.is_some()
             || nemo_model.is_some()
             || ling_model.is_some()
+            || gemma4_model.is_some()
         {
             0
         } else {
@@ -1610,7 +1641,8 @@ impl CpuGgufBackend {
                 | Family::Dory2
                 | Family::Qwen4
                 | Family::NemoChonk
-                | Family::Ling => (
+                | Family::Ling
+                | Family::Gemma4 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1705,7 +1737,8 @@ impl CpuGgufBackend {
                 | Family::Dory2
                 | Family::Qwen4
                 | Family::NemoChonk
-                | Family::Ling => (None, None),
+                | Family::Ling
+                | Family::Gemma4 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1766,6 +1799,7 @@ impl CpuGgufBackend {
             layers,
             inkling2: inkling2_model,
             qwen4: qwen4_model,
+            gemma4: gemma4_model,
             nemochonk: nemo_model,
             ling: ling_model,
             dory2: dory2_model,
@@ -2310,7 +2344,6 @@ impl CpuGgufBackend {
         let k_dim = nk * hk;
         let v_dim = nv * hv;
         let qkv_dim = 2 * k_dim + v_dim;
-        let group = (nv / nk.max(1)).max(1);
         let q_scale = 1.0 / (hk as f32).sqrt();
 
         let mixed_qkv = dn.attn_qkv.matmul(&self.gguf, accel, inp, t_n, self.n_threads)?;
@@ -2373,7 +2406,9 @@ impl CpuGgufBackend {
             let y_row = &mut y_all[ti * v_dim..(ti + 1) * v_dim];
 
             for vh in 0..nv {
-                let kh = (vh / group).min(nk - 1);
+                // llama.cpp GGUF layout: value heads are stored *tiled* (the converter reorders them), so value head
+                // `vh` pairs with key head `vh % nk` (`ggml_gated_delta_net`: `ik1 = iv1 % nek1`), not `vh / (nv / nk)`.
+                let kh = vh % nk;
                 let q_h = &q_norm_buf[kh * hk..(kh + 1) * hk];
                 let k_h = &k_norm_buf[kh * hk..(kh + 1) * hk];
                 let v_h = &v_raw[vh * hv..(vh + 1) * hv];
@@ -2717,6 +2752,9 @@ impl CpuGgufBackend {
         }
         if self.ling.is_some() {
             return self.forward_ling(it, accel, all_logits);
+        }
+        if self.gemma4.is_some() {
+            return self.forward_gemma4(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
@@ -4045,6 +4083,14 @@ pub(crate) mod tests {
     /// Synthetic 2-layer `qwen35moe` GGUF: layer 0 Gated DeltaNet (`dn_head`-wide heads) + MoE
     /// with a scalar-gated shared expert, layer 1 packed-gate full attention + dense SwiGLU.
     pub(crate) fn build_synthetic_qwen35_gguf(dn_head: usize, tag: &str) -> std::path::PathBuf {
+        build_synthetic_qwen35_gguf_ex(dn_head, tag, false)
+    }
+
+    /// `expand_k`: store `n_v_heads` key heads, head `j` a copy of the 2 original heads' `j % 2` (the weights of
+    /// `attn_qkv` rows and `ssm_conv1d` channels are duplicated). With `nk == nv` there is no head mapping, so this
+    /// model must produce exactly the logits of the `nk = 2 < nv = 4` model iff key heads are paired with value heads
+    /// in llama.cpp's *tiled* order (`k_head = v_head % nk`).
+    pub(crate) fn build_synthetic_qwen35_gguf_ex(dn_head: usize, tag: &str, expand_k: bool) -> std::path::PathBuf {
         let hidden = 16usize;
         let n_ff = 16usize;
         let n_experts = 4usize;
@@ -4058,16 +4104,35 @@ pub(crate) mod tests {
                                             // Gated DeltaNet hyperparams (layer 0)
         let d_conv = 4usize;
         let d_state = dn_head; // head_k_dim
-        let n_k_heads = 2usize;
+        let n_k_orig = 2usize;
+        let n_k_heads = if expand_k { 4usize } else { n_k_orig };
         let n_v_heads = 4usize;
         let head_v_dim = dn_head;
         let d_inner = n_v_heads * head_v_dim; // 16
         let k_dim = n_k_heads * d_state; // 8
         let qkv_dim = 2 * k_dim + d_inner; // 32
-
+                                           // Source channel (of the `n_k_orig` model) of every `qkv_dim` channel.
+        let orig_k_dim = n_k_orig * d_state;
+        let src_ch: Vec<usize> = (0..qkv_dim)
+            .map(|c| {
+                if c < 2 * k_dim {
+                    let (blk, w) = (c / k_dim, c % k_dim);
+                    blk * orig_k_dim + ((w / d_state) % n_k_orig) * d_state + w % d_state
+                } else {
+                    2 * orig_k_dim + (c - 2 * k_dim)
+                }
+            })
+            .collect();
+        let gather = |full: Vec<f32>, row: usize| -> Vec<f32> {
+            src_ch.iter().flat_map(|&c| full[c * row..(c + 1) * row].to_vec()).collect()
+        };
+        let orig_qkv_dim = 2 * orig_k_dim + d_inner;
         let pat = |len: usize, seed: f32| -> Vec<f32> {
             (0..len).map(|i| (((i as f32 + seed) * 0.17).cos()) * 0.25).collect()
         };
+        let qkv_w = gather(pat(hidden * orig_qkv_dim, 2.0), hidden);
+        let conv_w = gather(pat(d_conv * orig_qkv_dim, 6.0), d_conv);
+
         let ones_h = vec![1.0f32; hidden];
 
         let bytes = Builder::new()
@@ -4098,12 +4163,7 @@ pub(crate) mod tests {
             )
             // Layer 0: Gated DeltaNet + MoE + shared expert (uses `post_attention_norm` as pre-FFN norm!)
             .tensor("blk.0.attn_norm.weight", &[hidden as u64], GgmlType::F32, f32_bytes(&ones_h))
-            .tensor(
-                "blk.0.attn_qkv.weight",
-                &[hidden as u64, qkv_dim as u64],
-                GgmlType::F32,
-                f32_bytes(&pat(hidden * qkv_dim, 2.0)),
-            )
+            .tensor("blk.0.attn_qkv.weight", &[hidden as u64, qkv_dim as u64], GgmlType::F32, f32_bytes(&qkv_w))
             .tensor(
                 "blk.0.attn_gate.weight",
                 &[hidden as u64, d_inner as u64],
@@ -4124,12 +4184,7 @@ pub(crate) mod tests {
             )
             .tensor("blk.0.ssm_a", &[n_v_heads as u64], GgmlType::F32, f32_bytes(&[-0.5, -0.8, -0.3, -1.0]))
             .tensor("blk.0.ssm_dt.bias", &[n_v_heads as u64], GgmlType::F32, f32_bytes(&[0.1, -0.1, 0.2, 0.0]))
-            .tensor(
-                "blk.0.ssm_conv1d.weight",
-                &[d_conv as u64, qkv_dim as u64],
-                GgmlType::F32,
-                f32_bytes(&pat(d_conv * qkv_dim, 6.0)),
-            )
+            .tensor("blk.0.ssm_conv1d.weight", &[d_conv as u64, qkv_dim as u64], GgmlType::F32, f32_bytes(&conv_w))
             .tensor("blk.0.ssm_norm.weight", &[head_v_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0; head_v_dim]))
             .tensor(
                 "blk.0.ssm_out.weight",
@@ -4336,6 +4391,37 @@ pub(crate) mod tests {
         assert!(backend.kv_caches.is_empty());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Regression: Qwen3.5/3.6 GGUFs store value heads *tiled* (llama.cpp: `ik1 = iv1 % nek1`), so with
+    /// `nk < nv` value head `v` reads key head `v % nk`. Real `qwen35moe` files (nk 16, nv 32) produced garbage
+    /// with the grouped `v / (nv / nk)` mapping. A model whose key heads are explicitly repeated tiled to `nk == nv`
+    /// has no mapping to get wrong and must give identical logits.
+    #[test]
+    fn qwen35_value_heads_pair_with_key_heads_tiled() {
+        let item = |tokens: Vec<u32>, start_pos| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let logits = |expand: bool| {
+            let path = build_synthetic_qwen35_gguf_ex(4, if expand { "tiled-ref" } else { "tiled" }, expand);
+            let mut b = CpuGgufBackend::load(&path, TieredBudget::default()).unwrap();
+            let mut out = b.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap().remove(0);
+            for (pos, tok) in (4usize..).zip([2u32, 9]) {
+                out.extend(b.forward(&[item(vec![tok], pos)]).unwrap().remove(0));
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+            out
+        };
+        let (a, b) = (logits(false), logits(true));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-4, "grouped/tiled key-head mismatch: {x} vs {y}");
+        }
     }
 
     /// Synthetic Muse-Glimmer GGUF (sandwich norms, gated attention, SWA/NoPE pattern) for tests.
