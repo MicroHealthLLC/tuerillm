@@ -239,6 +239,8 @@ pub(crate) struct DsGpuDecoder {
     /// Plain / YaRN RoPE tables `[pos][half]`.
     ropes: [(wgpu::Buffer, wgpu::Buffer); 2],
     rope_cap: usize,
+    /// `TLLM_DS_TRACE`: per-layer residual snapshots `[layer][rows * 4n]` (debug only) and their readback buffer.
+    trace: Option<(wgpu::Buffer, wgpu::Buffer)>,
     moe_hot: Vec<usize>,
     moe_cache: std::sync::Mutex<MoeCache>,
 }
@@ -579,6 +581,7 @@ impl DsGpuDecoder {
             wave_cap,
             ropes: [(fb("ds_cos0", &c0), fb("ds_sin0", &s0)), (fb("ds_cos1", &c1), fb("ds_sin1", &s1))],
             rope_cap: 64,
+            trace: None,
             moe_hot,
             moe_cache,
             desc,
@@ -783,6 +786,21 @@ impl DsGpuDecoder {
         } else {
             1
         };
+        let trace_on = std::env::var_os("TLLM_DS_TRACE").is_some();
+        if trace_on {
+            let floats = self.desc.layers.len() * m * 4 * self.dims.n;
+            if self.trace.as_ref().is_none_or(|t| (t.0.size() as usize) < floats * 4) {
+                self.trace = Some((
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ds_trace"),
+                        size: (floats * 4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    }),
+                    staging_buf(device, "ds_trace_staging", floats),
+                ));
+            }
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ds_forward") });
         let gs = self.seqs.remove(&seq).unwrap();
         let res = {
@@ -820,7 +838,18 @@ impl DsGpuDecoder {
         if n_rows > 0 {
             enc.copy_buffer_to_buffer(&s.logits, 0, &s.staging_logits, 0, (n_rows * vocab * 4) as u64);
         }
+        if let Some((tb, ts)) = self.trace.as_ref().filter(|_| trace_on) {
+            let floats = self.desc.layers.len() * m * 4 * self.dims.n;
+            enc.copy_buffer_to_buffer(tb, 0, ts, 0, (floats * 4) as u64);
+        }
         crate::profile::submit(queue, enc.finish());
+        if let Some((_, ts)) = self.trace.as_ref().filter(|_| trace_on) {
+            let per = m * 4 * self.dims.n;
+            let all = read_staging(device, ts, self.desc.layers.len() * per)?;
+            for (il, c) in all.chunks_exact(per).enumerate() {
+                eprintln!("[dsgpu] l_out-{il} sum={:.4}", c.iter().map(|&x| f64::from(x)).sum::<f64>());
+            }
+        }
         let mut gs = gs;
         gs.len = start_pos + m;
         self.seqs.insert(seq, gs);
@@ -1083,6 +1112,9 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.pre_norm(Some(&s.mix_attn), &lb.ffn_norm, &s.xn, 0, m)?;
             self.moe(il)?;
             self.hc_post(&s.fo, &s.mix_ffn[fi])?;
+            if let Some((tb, _)) = &d.trace {
+                self.copy(&s.res, tb, m * hcn, 0, il * m * hcn)?;
+            }
             pre_prev = Some(fi);
         }
         if n_rows > 0 {

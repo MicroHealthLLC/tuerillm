@@ -9,6 +9,10 @@ use std::time::Instant;
 use tllm_core::engine::{Backend, ForwardItem, StepLogits};
 use tllm_wgpu::{TieredBudget, WgpuBackend};
 
+fn argmax(v: &[f32]) -> u32 {
+    v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
+}
+
 fn main() -> anyhow::Result<()> {
     // noopengrep: mh.opengrep.rust.lang.security.args.args — CLI argument parsing in standalone benchmark tool
     let a: Vec<String> = std::env::args().collect();
@@ -69,21 +73,32 @@ fn main() -> anyhow::Result<()> {
         let mut last = 0u32;
         let prompt = toks(pp, 3 + rep);
         for chunk in prompt.chunks(512) {
-            if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, chunk.to_vec(), pos)], &[true])?[0] {
-                last = tk;
+            match &be.forward_step(&[item(seq, chunk.to_vec(), pos)], &[true])?[0] {
+                StepLogits::GreedyToken(tk) => last = *tk,
+                StepLogits::Full(v) => last = argmax(v),
             }
             pos += chunk.len();
         }
         let pp_rate = pp as f64 / t.elapsed().as_secs_f64();
         eprintln!("residency_pre: {}", be.residency_snapshot());
         let t = Instant::now();
-        for _ in 0..tg {
-            if let StepLogits::GreedyToken(tk) = be.forward_step(&[item(seq, vec![last], pos)], &[true])?[0] {
-                last = tk;
+        let mut generated = vec![last];
+        // `TLLM_BENCH_FORCE=1` (with `TLLM_BENCH_TEXT`): teacher-force real text during tg so greedy repetition loops
+        // do not inflate the expert-cache hit rate.
+        let forced = std::env::var_os("TLLM_BENCH_FORCE").is_some().then(|| toks(tg + 1, 40 + rep));
+        for i in 0..tg {
+            if let Some(f) = &forced {
+                last = f[i];
             }
+            match &be.forward_step(&[item(seq, vec![last], pos)], &[true])?[0] {
+                StepLogits::GreedyToken(tk) => last = *tk,
+                StepLogits::Full(v) => last = argmax(v),
+            }
+            generated.push(last);
             pos += 1;
         }
         let tg_rate = tg as f64 / t.elapsed().as_secs_f64();
+        eprintln!("generated ids: {generated:?}");
         be.free_seq(seq);
         if rep > 0 {
             // rep 0 is a warm-up (pipeline / expert-cache warm).
