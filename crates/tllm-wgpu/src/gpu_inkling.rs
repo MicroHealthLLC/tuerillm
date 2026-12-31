@@ -2250,7 +2250,7 @@ struct LayerPack {
 }
 
 /// Bytes of `w` as `n_out` rows of `target`: the raw tensor when it already is `target`, else (small BF16 / F16
-/// projections next to Q8_0 / F32 ones) a dequantize + requantize (`Q8_0`) or exact widening (`F32`).
+/// projections next to F32 ones) an exact widening to `F32`; anything lossy returns `None` (group left unpacked).
 fn pack_seg_bytes(inner: &CpuGgufBackend, w: &InkWRef, target: GgmlType) -> Option<Vec<u8>> {
     let t = inner.gguf.tensor(&w.name).ok()?;
     let bytes = inner.gguf.tensor_bytes(t).ok()?;
@@ -2266,7 +2266,9 @@ fn convert_rows(src: GgmlType, bytes: &[u8], n_in: usize, n_out: usize, target: 
     if src == target {
         return Some(bytes.to_vec());
     }
-    if !matches!(target, GgmlType::Q8_0 | GgmlType::F32) || !n_in.is_multiple_of(32) {
+    // Only exact conversions: widening to F32. Requantizing a BF16 / F16 projection to Q8_0 would change the
+    // model's numerics for no measured gain, so such a group is left unpacked.
+    if target != GgmlType::F32 {
         return None;
     }
     let mut f = vec![0.0f32; n_in];
@@ -4821,7 +4823,7 @@ mod tests {
 
     /// The packed-projection row converter: identity, BF16 -> F32 (exact) and BF16 -> Q8_0 (requantized).
     #[test]
-    fn pack_rows_convert_bf16_to_f32_and_q8_0() {
+    fn pack_rows_convert_only_exactly() {
         let (n_in, n_out) = (64usize, 3usize);
         let vals: Vec<f32> = (0..n_in * n_out).map(|i| ((i as f32) * 0.173).sin() * 2.5).collect();
         let bf: Vec<u8> = vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
@@ -4830,16 +4832,8 @@ mod tests {
         let f32b = convert_rows(GgmlType::BF16, &bf, n_in, n_out, GgmlType::F32).unwrap();
         let got: Vec<f32> = f32b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         assert_eq!(got, want);
-        let q8 = convert_rows(GgmlType::BF16, &bf, n_in, n_out, GgmlType::Q8_0).unwrap();
-        assert_eq!(q8.len(), GgmlType::Q8_0.bytes_for(n_in as u64) * n_out);
-        let mut row = vec![0.0f32; n_in];
-        let rb = GgmlType::Q8_0.bytes_for(n_in as u64);
-        for r in 0..n_out {
-            tllm_core::ops::dequant_gguf_row(GgmlType::Q8_0, &q8[r * rb..(r + 1) * rb], &mut row).unwrap();
-            for (a, b) in row.iter().zip(&want[r * n_in..(r + 1) * n_in]) {
-                assert!((a - b).abs() <= 2.5 / 127.0 * 0.51, "{a} vs {b}");
-            }
-        }
+        // Lossy requantization is refused: the segment stays out of the pack.
+        assert!(convert_rows(GgmlType::BF16, &bf, n_in, n_out, GgmlType::Q8_0).is_none());
         assert!(convert_rows(GgmlType::BF16, &bf, n_in, n_out, GgmlType::Q4_0).is_none());
     }
 
