@@ -603,3 +603,208 @@ impl CpuGgufBackend {
         Ok((flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect(), None))
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// GPU graph description (consumed by `gpu_ling.rs`).
+// ---------------------------------------------------------------------------------------------------------------
+
+fn wref(w: &HostWeight) -> InkWRef {
+    InkWRef { name: w.name.clone(), n_in: w.n_in, n_out: w.n_out }
+}
+
+pub(crate) enum LingQDesc {
+    Plain(InkWRef),
+    Lora { a: InkWRef, norm: Vec<f32>, b: InkWRef },
+}
+
+pub(crate) enum LingMixDesc {
+    Kda {
+        q: InkWRef,
+        k: InkWRef,
+        v: InkWRef,
+        f_a: InkWRef,
+        beta: InkWRef,
+        g_a: InkWRef,
+        out: InkWRef,
+        /// `[conv_q | conv_k | conv_v]`, each `[d_inner][d_conv]`.
+        conv: Vec<f32>,
+        /// `[a (n_head) | dt_b (d_inner)]`.
+        adt: Vec<f32>,
+        o_norm: Vec<f32>,
+    },
+    Mla {
+        q: LingQDesc,
+        kv_a: InkWRef,
+        kv_norm: Vec<f32>,
+        k_b: Vec<f32>,
+        v_b: Vec<f32>,
+        gate: InkWRef,
+        out: InkWRef,
+    },
+}
+
+pub(crate) enum LingFfnDesc {
+    Dense {
+        gate: InkWRef,
+        up: InkWRef,
+        down: InkWRef,
+    },
+    Moe {
+        router: InkWRef,
+        bias: Vec<f32>,
+        gate: String,
+        up: String,
+        down: String,
+        n_ff: usize,
+        shared: Option<(InkWRef, InkWRef, InkWRef)>,
+    },
+}
+
+pub(crate) struct LingLayerDesc {
+    pub attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub mix: LingMixDesc,
+    pub ffn: LingFfnDesc,
+}
+
+pub(crate) struct LingDesc {
+    pub layers: Vec<LingLayerDesc>,
+    pub output_norm: Vec<f32>,
+    pub lm_head: InkWRef,
+    pub hidden: usize,
+    pub eps: f32,
+    pub n_head: usize,
+    pub kda_dim: usize,
+    pub d_conv: usize,
+    pub lower_bound: f32,
+    pub qk_nope: usize,
+    pub qk_rope: usize,
+    pub v_head: usize,
+    pub kv_lora: usize,
+    pub rope_base: f64,
+    pub rope_neox: bool,
+    pub n_experts: usize,
+    pub n_used: usize,
+    pub groups: usize,
+    pub groups_used: usize,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub vocab: usize,
+    pub vocab_unpadded: usize,
+    pub max_context: usize,
+    pub logit_scale: f32,
+    pub final_softcap: f32,
+}
+
+impl CpuGgufBackend {
+    pub(crate) fn ling_desc(&self) -> Option<LingDesc> {
+        let m = self.ling.as_ref()?;
+        let cfg = &self.cfg;
+        let output_norm = self.output_norm_w.clone()?;
+        let mut layers = Vec::with_capacity(m.layers.len());
+        for l in &m.layers {
+            let mix = match &l.mix {
+                Mix::Kda(w) => LingMixDesc::Kda {
+                    q: wref(&w.q),
+                    k: wref(&w.k),
+                    v: wref(&w.v),
+                    f_a: wref(&w.f_a),
+                    beta: wref(&w.beta),
+                    g_a: wref(&w.g_a),
+                    out: wref(&w.out),
+                    conv: w.conv_q.iter().chain(&w.conv_k).chain(&w.conv_v).copied().collect(),
+                    adt: w.a.iter().chain(&w.dt_b).copied().collect(),
+                    o_norm: w.o_norm.clone(),
+                },
+                Mix::Mla(w) => LingMixDesc::Mla {
+                    q: match &w.q {
+                        QProj::Plain(q) => LingQDesc::Plain(wref(q)),
+                        QProj::Lora { a, norm, b } => LingQDesc::Lora { a: wref(a), norm: norm.clone(), b: wref(b) },
+                    },
+                    kv_a: wref(&w.kv_a),
+                    kv_norm: w.kv_norm.clone(),
+                    k_b: w.k_b.clone(),
+                    v_b: w.v_b.clone(),
+                    gate: wref(&w.gate),
+                    out: wref(&w.out),
+                },
+            };
+            let ffn = match &l.ffn.ffn {
+                FfnProj::Dense { gate: Some(g), up, down, b_up: None, b_down: None, fused_gate_up: false } => {
+                    LingFfnDesc::Dense { gate: wref(g), up: wref(up), down: wref(down) }
+                }
+                FfnProj::Moe { router, router_bias, gate_exps, up_exps, down_exps, shared, .. } => {
+                    let shared = match shared {
+                        Some((Some(g), u, d, None)) => Some((wref(g), wref(u), wref(d))),
+                        None => None,
+                        _ => return None,
+                    };
+                    LingFfnDesc::Moe {
+                        router: wref(router),
+                        bias: router_bias.clone().unwrap_or_else(|| vec![0.0; router.n_out]),
+                        gate: gate_exps.as_ref()?.name.clone(),
+                        up: up_exps.name.clone(),
+                        down: down_exps.name.clone(),
+                        n_ff: down_exps.n_in,
+                        shared,
+                    }
+                }
+                _ => return None,
+            };
+            layers.push(LingLayerDesc { attn_norm: l.attn_norm.clone(), ffn_norm: l.ffn_norm.clone(), mix, ffn });
+        }
+        let lm = self.output.as_ref().unwrap_or(&self.token_embd);
+        Some(LingDesc {
+            layers,
+            output_norm,
+            lm_head: wref(lm),
+            hidden: cfg.hidden,
+            eps: cfg.eps,
+            n_head: m.n_head,
+            kda_dim: m.kda_dim,
+            d_conv: m.d_conv,
+            lower_bound: m.lower_bound,
+            qk_nope: m.qk_nope,
+            qk_rope: m.qk_rope,
+            v_head: m.v_head,
+            kv_lora: m.kv_lora,
+            rope_base: m.rope_base,
+            rope_neox: m.rope_neox,
+            n_experts: cfg.n_experts.max(1),
+            n_used: cfg.n_experts_used,
+            groups: cfg.expert_groups,
+            groups_used: cfg.expert_groups_used,
+            norm_weights: cfg.moe_norm_weights,
+            weights_scale: cfg.expert_weights_scale,
+            vocab: cfg.vocab,
+            vocab_unpadded: cfg.vocab_unpadded,
+            max_context: cfg.max_context,
+            logit_scale: cfg.logit_scale,
+            final_softcap: cfg.final_softcap,
+        })
+    }
+
+    /// Raw token embeddings `[tokens.len() * hidden]` of one GPU batch (with `embed_overrides` applied).
+    pub(crate) fn ling_prepare(
+        &mut self,
+        tokens: &[u32],
+        overrides: &[(usize, std::sync::Arc<Vec<f32>>)],
+    ) -> Result<Vec<f32>> {
+        let n = self.cfg.hidden;
+        let mut x = vec![0.0f32; tokens.len() * n];
+        for (ti, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= self.cfg.vocab {
+                bail!("token {tok} >= vocab {}", self.cfg.vocab);
+            }
+            self.token_embd.gather_row(&self.gguf, tok as usize, &mut x[ti * n..(ti + 1) * n])?;
+        }
+        for (off, flat) in overrides {
+            for s in 0..flat.len() / n.max(1) {
+                if off + s < tokens.len() {
+                    x[(off + s) * n..(off + s + 1) * n].copy_from_slice(&flat[s * n..(s + 1) * n]);
+                }
+            }
+        }
+        Ok(x)
+    }
+}
