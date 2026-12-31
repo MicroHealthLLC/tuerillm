@@ -15,6 +15,8 @@
 #![cfg_attr(target_arch = "nvptx64", feature(abi_ptx, stdarch_nvptx, asm_experimental_arch))]
 
 pub mod ink;
+#[path = "../../tllm-core/src/iq_grids.rs"]
+pub mod iq_grids;
 pub mod math;
 pub mod mimo;
 
@@ -27,6 +29,9 @@ pub mod mimo;
 mod kernels {
     use crate::math;
     use core::arch::nvptx::*;
+
+    /// Native `dp4a` decode GEMV (`mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>`) for the non-Q4_K-family GGUF types.
+    mod mmvq;
 
     /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
     mod gemv_v4;

@@ -13,7 +13,8 @@
 //! counts are grouped and run as separate passes.
 //!
 //! Weights come from the llama.cpp-layout GGUF (BF16 or per-matrix NVFP4/BF16) or the Hugging Face BF16
-//! safetensors checkpoint. Dense weights run as `Q8_0` on the GPU (BF16 is re-quantized at load; NVFP4
+//! safetensors checkpoint. Dense weights run as `Q8_0` on the GPU (BF16 is re-quantized at load; quantized GGUF
+//! types keep their native format only with `TLLM_D2_NATIVE=1`, see `keeps_native_quant`; NVFP4
 //! stays native), through the same tuned GEMV / tensor-core GEMM paths as the Nemotron-H backend. The GDP
 //! conv + gated norm reuse the Nemotron-H `nemh_*` kernels, the delta-rule recurrence and the loop
 //! elementwise ops are the `dory_*` kernels (`tllm-kernels/src/kernels/dory_k.rs`).
@@ -525,13 +526,49 @@ fn concat_raw(parts: Vec<Raw2D<'_>>) -> Raw2D<'static> {
     Raw2D { ty, bytes: std::borrow::Cow::Owned(bytes), n_in, n_out }
 }
 
+/// Quantized GGUF types that stay in their file format on the GPU (native `mmvq` / tuned kernels) instead of
+/// being re-quantized to `Q8_0` (which would grow a 4-bit file to 8.5 bits per weight). Opt-in with `TLLM_D2_NATIVE=1`
+/// (default off: greedy output on a Q4_0 file differed from the Q8_0 path in 1 of 4 prompts at token 111). `NVFP4` has its own switch (`nvfp4_native`); float types (BF16/F16/F32) still become `Q8_0`.
+fn keeps_native_quant(ty: GgmlType) -> bool {
+    use GgmlType::*;
+    std::env::var("TLLM_D2_NATIVE").is_ok_and(|v| v == "1")
+        && !std::env::var("TLLM_D2_Q8").is_ok_and(|v| v == "1")
+        && matches!(
+            ty,
+            Q4_0 | Q4_1
+                | Q5_0
+                | Q5_1
+                | Q2K
+                | Q3K
+                | Q4K
+                | Q5K
+                | Q6K
+                | IQ4NL
+                | IQ4XS
+                | IQ3S
+                | IQ3XXS
+                | IQ2S
+                | IQ2XS
+                | IQ2XXS
+                | IQ1S
+                | IQ1M
+                | MXFP4
+                | TQ1_0
+                | TQ2_0
+                | Q1_0
+                | Q2_0
+        )
+}
+
 fn load_proj(s: &Arc<CudaStream>, src: &Src, names: &[String]) -> Result<Proj> {
     // Group consecutive tensors of equal storage type and tensor scale (BF16 / F16 / F32 all become Q8_0).
     let mut groups: Vec<(Vec<Raw2D<'_>>, f32, bool)> = Vec::new();
     for n in names {
         let raw = src.raw2d(n).with_context(|| format!("tensor {n}"))?;
         let sc = tensor_scale(src, n)?;
-        let native = (matches!(raw.ty, GgmlType::NVFP4) && nvfp4_native()) || !raw.n_in.is_multiple_of(32);
+        let native = (matches!(raw.ty, GgmlType::NVFP4) && nvfp4_native())
+            || !raw.n_in.is_multiple_of(32)
+            || keeps_native_quant(raw.ty);
         let same = groups.last().is_some_and(|(g, gs, gn)| {
             *gs == sc && *gn == native && g[0].n_in == raw.n_in && (!native || g[0].ty == raw.ty)
         });
