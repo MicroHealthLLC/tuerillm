@@ -2408,7 +2408,7 @@ pub const GEMM_MIN_ROWS: usize = 8;
 /// Prompt/activation rows per tiled GEMM workgroup.
 pub const GEMM_BM: u32 = 64;
 /// Output rows per tiled GEMM workgroup.
-pub const GEMM_BN: u32 = 32;
+pub const GEMM_BN: u32 = 64;
 
 /// Tiled shared-memory prefill GEMM for `Q4_K` (`BM=64, BN=32, BK=32`, 128 threads, 4x4 register tile).
 /// Reads each packed weight word once per 64 prompt tokens (16x less weight traffic than 4-row matvec).
@@ -3156,24 +3156,6 @@ fn main(
 }
 "#;
 
-/// Tiled shared-memory prefill GEMM for `BF16` (`BM=64, BN=32, BK=32`), derived from [`GEMM_F16_WGSL`].
-pub(crate) fn gemm_bf16_wgsl() -> String {
-    GEMM_F16_WGSL.replace(
-        r#"            let p0 = unpack2x16float(w_u32[wb]);
-            let p1 = unpack2x16float(w_u32[wb + 1u]);
-            let p2 = unpack2x16float(w_u32[wb + 2u]);
-            let p3 = unpack2x16float(w_u32[wb + 3u]);"#,
-        r#"            let u0 = w_u32[wb];
-            let u1 = w_u32[wb + 1u];
-            let u2 = w_u32[wb + 2u];
-            let u3 = w_u32[wb + 3u];
-            let p0 = vec2<f32>(bitcast<f32>((u0 & 0xffffu) << 16u), bitcast<f32>(u0 & 0xffff0000u));
-            let p1 = vec2<f32>(bitcast<f32>((u1 & 0xffffu) << 16u), bitcast<f32>(u1 & 0xffff0000u));
-            let p2 = vec2<f32>(bitcast<f32>((u2 & 0xffffu) << 16u), bitcast<f32>(u2 & 0xffff0000u));
-            let p3 = vec2<f32>(bitcast<f32>((u3 & 0xffffu) << 16u), bitcast<f32>(u3 & 0xffff0000u));"#,
-    )
-}
-
 /// Tiled shared-memory prefill GEMM for `F32` (`BM=64, BN=32, BK=32`).
 pub const GEMM_F32_WGSL: &str = r#"
 struct Params {
@@ -3604,20 +3586,9 @@ pub struct WgpuComputePipelines {
     /// Decode matvec for the extra generated types in [`XQ_TYPES`] (subgroup flavour when the
     /// device has `SUBGROUP`, tree otherwise; only the active flavour is compiled).
     pub(crate) xq: Vec<(tllm_gguf::GgmlType, wgpu::ComputePipeline)>,
-    /// Device handle for the lazily compiled generated GEMMs ([`crate::gemm_shaders`]).
-    device: wgpu::Device,
-    /// Lazily compiled tiled GEMMs for [`crate::gemm_shaders::GEMM_TYPES`] (compiled on first prefill).
+    /// Lazily compiled `BN=32` tiled GEMMs for the [`crate::gemm_shaders::GEMM_TYPES`] the 64x64 tile kernel
+    /// (`crate::tile_gemm`) does not cover (Q2_0, Q1_0, Q8_K, TQ1_0, TQ2_0, FP8, IQ1_S, IQ1_M).
     gemm_x: Vec<(tllm_gguf::GgmlType, std::sync::OnceLock<wgpu::ComputePipeline>)>,
-    pub(crate) gemm_nvfp4: wgpu::ComputePipeline,
-    pub(crate) gemm_q4_k: wgpu::ComputePipeline,
-    pub(crate) gemm_q5_k: wgpu::ComputePipeline,
-    pub(crate) gemm_q6_k: wgpu::ComputePipeline,
-    pub(crate) gemm_q2_k: wgpu::ComputePipeline,
-    pub(crate) gemm_q3_k: wgpu::ComputePipeline,
-    pub(crate) gemm_q8_0: wgpu::ComputePipeline,
-    pub(crate) gemm_f16: wgpu::ComputePipeline,
-    pub(crate) gemm_bf16: wgpu::ComputePipeline,
-    pub(crate) gemm_f32: wgpu::ComputePipeline,
     pub(crate) attn_prefill: wgpu::ComputePipeline,
     /// Tiled flash-style prefill attention for head sizes up to 128 / 256 (see `attn_tiled`).
     pub(crate) attn_prefill_t128: wgpu::ComputePipeline,
@@ -3639,6 +3610,9 @@ pub struct WgpuComputePipelines {
     pub(crate) layout_ro3_rw: wgpu::BindGroupLayout,
     /// Maximum workgroups per dispatch dimension (clamped to `<= 65535`).
     pub(crate) max_workgroups_per_dim: u32,
+    /// Dense tiled prefill GEMMs, compiled on first use (one slot per `moe_shaders::TILED_TYPES` entry).
+    dense_tiled: Vec<std::sync::OnceLock<wgpu::ComputePipeline>>,
+    device: wgpu::Device,
 }
 
 impl WgpuComputePipelines {
@@ -3649,7 +3623,7 @@ impl WgpuComputePipelines {
     /// Like [`Self::compile`] but with an explicit choice of the subgroup decode kernels
     /// (`use_subgroups` requires a device opened with `Features::SUBGROUP`).
     pub fn compile_with(device: &wgpu::Device, use_subgroups: bool) -> Self {
-        use crate::kquant_shaders::{gemm_wgsl, matvec_wgsl, Layout, QKind, Reduce};
+        use crate::kquant_shaders::{matvec_wgsl, Layout, QKind, Reduce};
         let max_workgroups_per_dim = device.limits().max_compute_workgroups_per_dimension.clamp(1, 65_535);
         let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -3765,16 +3739,6 @@ impl WgpuComputePipelines {
                     (t, make("matvec_xq", &matvec_wgsl(k, Layout::Dense, red), &layout_ro_ro_rw))
                 })
                 .collect(),
-            gemm_nvfp4: make("gemm_nvfp4", &gemm_wgsl(QKind::NVFP4, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
-            gemm_q4_k: make("gemm_q4_k", GEMM_Q4_K_WGSL, &layout_ro_ro_rw),
-            gemm_q5_k: make("gemm_q5_k", GEMM_Q5_K_WGSL, &layout_ro_ro_rw),
-            gemm_q6_k: make("gemm_q6_k", GEMM_Q6_K_WGSL, &layout_ro_ro_rw),
-            gemm_q2_k: make("gemm_q2_k", &gemm_wgsl(QKind::Q2K, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
-            gemm_q3_k: make("gemm_q3_k", &gemm_wgsl(QKind::Q3K, GEMM_Q6_K_WGSL), &layout_ro_ro_rw),
-            gemm_q8_0: make("gemm_q8_0", GEMM_Q8_0_WGSL, &layout_ro_ro_rw),
-            gemm_f16: make("gemm_f16", GEMM_F16_WGSL, &layout_ro_ro_rw),
-            gemm_bf16: make("gemm_bf16", &gemm_bf16_wgsl(), &layout_ro_ro_rw),
-            gemm_f32: make("gemm_f32", GEMM_F32_WGSL, &layout_ro_ro_rw),
             attn_prefill: make("attn_prefill", ATTN_PREFILL_WGSL, &layout_ro3_rw),
             attn_prefill_t128: make(
                 "attn_prefill_t128",
@@ -3826,8 +3790,13 @@ impl WgpuComputePipelines {
             layout_rw_ro_ro,
             layout_ro3_rw,
             max_workgroups_per_dim,
+            dense_tiled: crate::moe_shaders::TILED_TYPES.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            gemm_x: crate::gemm_shaders::GEMM_TYPES
+                .iter()
+                .filter(|t| !crate::moe_shaders::TILED_TYPES.contains(t))
+                .map(|&t| (t, std::sync::OnceLock::new()))
+                .collect(),
             device: device.clone(),
-            gemm_x: crate::gemm_shaders::GEMM_TYPES.iter().map(|&t| (t, std::sync::OnceLock::new())).collect(),
         }
     }
 
@@ -4230,27 +4199,39 @@ impl WgpuComputePipelines {
 
     /// Tiled shared-memory GEMM pipeline (`BM=64, BN=32, BK=32`) when `ty` and `n_in` support it.
     pub(crate) fn gemm_pipeline(&self, ty: tllm_gguf::GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
-        use tllm_gguf::GgmlType as T;
-        match ty {
-            T::Q4K if n_in.is_multiple_of(256) => Some(&self.gemm_q4_k),
-            T::Q5K if n_in.is_multiple_of(256) => Some(&self.gemm_q5_k),
-            T::Q6K if n_in.is_multiple_of(256) => Some(&self.gemm_q6_k),
-            T::Q2K if n_in.is_multiple_of(256) => Some(&self.gemm_q2_k),
-            T::Q3K if n_in.is_multiple_of(256) => Some(&self.gemm_q3_k),
-            T::Q8_0 if n_in.is_multiple_of(32) => Some(&self.gemm_q8_0),
-            T::NVFP4 if n_in.is_multiple_of(64) => Some(&self.gemm_nvfp4),
-            T::F16 if n_in.is_multiple_of(32) => Some(&self.gemm_f16),
-            T::BF16 if n_in.is_multiple_of(32) => Some(&self.gemm_bf16),
-            T::F32 if n_in.is_multiple_of(32) => Some(&self.gemm_f32),
-            _ => {
-                let be = crate::gemm_shaders::gemm_block_elems(ty)?;
-                if n_in.is_multiple_of(be) && n_in.is_multiple_of(32) {
-                    self.gemm_x_pipeline(ty)
-                } else {
-                    None
-                }
-            }
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_GEMM").is_some()) {
+            return None;
         }
+        if !crate::moe_shaders::TILED_TYPES.contains(&ty) {
+            let be = crate::gemm_shaders::gemm_block_elems(ty)?;
+            return if n_in.is_multiple_of(be) && n_in.is_multiple_of(32) { self.gemm_x_pipeline(ty) } else { None };
+        }
+        if !crate::tile_gemm::has_tiled_moe(ty, n_in) {
+            return None;
+        }
+        let idx = crate::moe_shaders::TILED_TYPES.iter().position(|t| *t == ty)?;
+        Some(self.dense_tiled[idx].get_or_init(|| {
+            let label = format!("gemm_tile_{ty:?}");
+            let wgsl = crate::tile_gemm::dense_tile_gemm_wgsl(ty, crate::tile_gemm::dense_cfg()).expect("dense kernel");
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&label),
+                bind_group_layouts: &[&self.layout_ro_ro_rw],
+                push_constant_ranges: &[],
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(&label),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]

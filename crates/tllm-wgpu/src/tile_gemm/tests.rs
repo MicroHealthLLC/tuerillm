@@ -203,3 +203,50 @@ fn tiled_moe_gemm_matches_cpu_dequant_dot() {
         eprintln!("tiled mul_mat_id {ty:?}: max rel err gate/up-style={a:e} down-style={b:e}");
     }
 }
+
+#[test]
+fn dense_tiled_gemm_kernels_validate_with_naga() {
+    for ty in TILED_TYPES {
+        if let Some(src) = dense_tile_gemm_wgsl(ty, dense_cfg()) {
+            validate(&format!("dense tile {ty:?}"), &src);
+        }
+    }
+}
+
+/// Dense prefill GEMM (`matmul_packed` with >= GEMM_MIN_ROWS rows -> generated tiled kernel) for every type, at a
+/// partial row tile (70 rows) and a partial output tile (37 outputs), vs CPU dequant + dot.
+#[test]
+fn dense_tiled_gemm_matches_cpu_dequant_dot() {
+    let Some((device, queue)) = test_device() else {
+        return;
+    };
+    let pipes = WgpuComputePipelines::compile(&device);
+    let mut seed = 0xd3a5_0001u64;
+    let (n_in, n_out, n_rows) = (512usize, 37usize, 70usize);
+    for ty in TILED_TYPES {
+        assert!(has_tiled_moe(ty, n_in), "{ty:?}");
+        assert!(pipes.gemm_pipeline(ty, n_in).is_some(), "{ty:?}");
+        let row_bytes = ty.bytes_for(n_in as u64);
+        let mut w = Vec::new();
+        for _ in 0..n_out {
+            w.extend_from_slice(&random_blocks(ty, n_in, &mut seed));
+        }
+        let buf = upload_at_offset(&device, "dense_tile", &w, 352);
+        let x: Vec<f32> = (0..n_rows * n_in).map(|_| rnd(&mut seed) * 2.0).collect();
+        let gpu = pipes.matmul_packed(&device, &queue, ty, &buf, &x, n_in, n_out, n_rows).unwrap();
+        let mut deq = vec![0.0f32; n_in];
+        let mut max_rel = 0.0f32;
+        for o in 0..n_out {
+            tllm_core::ops::dequant_gguf_row(ty, &w[o * row_bytes..(o + 1) * row_bytes], &mut deq).unwrap();
+            for r in 0..n_rows {
+                let xr = &x[r * n_in..(r + 1) * n_in];
+                let cpu: f32 = deq.iter().zip(xr).map(|(a, b)| a * b).sum();
+                let scale: f32 = deq.iter().zip(xr).map(|(a, b)| (a * b).abs()).sum();
+                let e = rel_err(gpu[r * n_out + o], cpu, scale);
+                max_rel = max_rel.max(e);
+                assert!(e <= 1e-3, "{ty:?} r={r} o={o}: gpu={} cpu={cpu} rel={e}", gpu[r * n_out + o]);
+            }
+        }
+        eprintln!("dense tiled gemm {ty:?}: max rel err {max_rel:e}");
+    }
+}

@@ -1891,27 +1891,6 @@ pub(crate) fn gemm_dequant(kind: QKind) -> (u32, &'static str) {
     }
 }
 
-/// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K` / `NVFP4`, spliced from the `Q6_K` GEMM so
-/// the tiling, shared-memory layout and epilogue stay identical; only the weight-dequantisation
-/// stage (writing one 32-value slice of 8 values per lane into `sb`) differs.
-pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
-    let (row_stride, dequant) = gemm_dequant(kind); // Splice 1: the `Q6_K` row stride.
-    let mut src = q6_gemm.replace("let row_b = og * n_sb * 210u;", &format!("let row_b = og * n_sb * {row_stride}u;"));
-    if kind == QKind::NVFP4 {
-        // 64-weight blocks (the K-quant GEMMs count 256-weight super-blocks) + the decode helpers.
-        src = src.replace("let n_sb = params.n_in >> 8u;", "let n_sb = params.n_in >> 6u;").replace(
-            "@compute @workgroup_size(16, 8, 1)",
-            &format!("{NVFP4_HELPERS}\n@compute @workgroup_size(16, 8, 1)"),
-        );
-    }
-    // Splice 2: the dequantisation stage between its first statement and the zero-fill `else`.
-    let start_marker = "            let sb_i = k0 >> 8u;";
-    let end_marker = "        } else {\n            sb[bdst] = 0.0;";
-    let a = src.find(start_marker).expect("Q6_K GEMM dequant start marker");
-    let b = src[a..].find(end_marker).expect("Q6_K GEMM dequant end marker") + a;
-    format!("{}{}{}", &src[..a], dequant, &src[b..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1969,10 +1948,6 @@ mod tests {
                 assert!(sg.matches("workgroupBarrier").count() <= 2 + init_barriers);
             }
         }
-        for kind in [QKind::Q2K, QKind::Q3K, QKind::NVFP4] {
-            validate(&format!("GEMM {kind:?}"), &gemm_wgsl(kind, crate::shaders::GEMM_Q6_K_WGSL), false);
-        }
-        validate("GEMM BF16", &crate::shaders::gemm_bf16_wgsl(), false);
         for ty in crate::gemm_shaders::GEMM_TYPES {
             validate(&format!("GEMM {ty:?}"), &crate::gemm_shaders::gemm_wgsl_for(ty), false);
         }

@@ -67,6 +67,13 @@ impl TileCfg {
     }
 }
 
+/// Tile of the dense prefill GEMM (`GEMM_BM` x `GEMM_BN` in `shaders.rs` must match).
+pub(crate) fn dense_cfg() -> TileCfg {
+    let c = TileCfg { bm: 64, bn: 64, tm: 8, tn: 4 };
+    debug_assert!(c.bm == crate::shaders::GEMM_BM && c.bn == crate::shaders::GEMM_BN);
+    c
+}
+
 /// Per-type dequant routine: WGSL helpers, the WGSL expression of one weight row's byte size, whether the expert
 /// carries a trailing F32 scale, and the weights' block width in elements.
 pub(crate) struct DqSpec {
@@ -428,7 +435,7 @@ pub(crate) fn has_tiled_moe(ty: GgmlType, n_in: usize) -> bool {
     dq_spec(ty).is_some_and(|s| n_in.is_multiple_of(s.k_align.max(TileCfg::BK as usize)))
 }
 
-const TILE_TEMPLATE: &str = r#"
+const MOE_HEADER: &str = r#"
 struct Params {
     n_in: u32,
     n_out: u32,
@@ -445,7 +452,37 @@ struct Params {
 @group(0) @binding(2) var<storage, read> w_u32: array<u32>;
 @group(0) @binding(3) var<storage, read> jobs: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
+"#;
 
+const MOE_SETUP: &str = r#"    let tile = wg.z * 4u;
+    let exp_id = jobs[tile];
+    let start = jobs[tile + 1u];
+    let cnt = jobs[tile + 2u];
+    let exp_base = exp_id * params.exp_stride_bytes;"#;
+
+const DENSE_HEADER: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+"#;
+
+const DENSE_SETUP: &str = r#"    let start = wg.z * @BM@u;
+    if (start >= params.n_rows) {
+        return;
+    }
+    let cnt = min(@BM@u, params.n_rows - start);
+    let exp_base = 0u;"#;
+
+const TILE_TEMPLATE: &str = r#"
+@HEADER@
 var<workgroup> sa: array<vec4<f32>, @SA_LEN@>;
 var<workgroup> sb: array<vec4<f32>, @SB_LEN@>;
 @HELPERS@
@@ -465,13 +502,9 @@ fn main(
     if (o0 >= params.n_out) {
         return;
     }
-    let tile = wg.z * 4u;
-    let exp_id = jobs[tile];
-    let start = jobs[tile + 1u];
-    let cnt = jobs[tile + 2u];
+@SETUP@
     let tid = lid.x;
     let xs4 = params.n_in >> 2u;
-    let exp_base = exp_id * params.exp_stride_bytes;
     let row_bytes = @ROW_BYTES@;
 
     // A (activation) loader: one thread owns 4 slot rows (`m4`) x one k-quad.
@@ -537,6 +570,17 @@ fn main(
 
 /// WGSL of the tiled expert GEMM for `ty` (see the module docs), or `None` when `ty` has no dequant routine.
 pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
+    gen_tile_gemm(ty, cfg, false)
+}
+
+/// WGSL of the dense (`out[row][o] = x[row] . w[o]`, no expert routing) tiled prefill GEMM for `ty`: the same
+/// kernel as [`moe_tile_gemm_wgsl`] with identity row routing and one weight matrix. Bindings
+/// `(params, x, w, out)`, params `{n_in, n_out, n_rows, out_tile_x}` (+ `w_off`), grid `(out tiles, 1, row tiles)`.
+pub(crate) fn dense_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
+    gen_tile_gemm(ty, cfg, true)
+}
+
+fn gen_tile_gemm(ty: GgmlType, cfg: TileCfg, dense: bool) -> Option<String> {
     cfg.check();
     let spec = dq_spec(ty)?;
     let (bm, bn, tm, tn, bk) = (cfg.bm, cfg.bn, cfg.tm, cfg.tn, TileCfg::BK);
@@ -564,7 +608,7 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
         }
     }
     let mut epi = String::new();
-    if spec.expert_scale {
+    if spec.expert_scale && !dense {
         epi.push_str("    let esc = bitcast<f32>(w_u32[(exp_base + params.exp_stride_bytes - 4u) >> 2u]);\n");
     } else {
         epi.push_str("    let esc = 1.0;\n");
@@ -572,7 +616,12 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
     epi.push_str(&format!("    let on = o0 + tx * {tn}u;\n"));
     for r in 0..tm {
         epi.push_str(&format!(
-            "    if (ty * {tm}u + {r}u < cnt) {{\n        let ob = jobs[params.sorted_off + start + ty * {tm}u + {r}u] * params.n_out + on;\n"
+            "    if (ty * {tm}u + {r}u < cnt) {{\n        let ob = ({}) * params.n_out + on;\n",
+            if dense {
+                format!("start + ty * {tm}u + {r}u")
+            } else {
+                format!("jobs[params.sorted_off + start + ty * {tm}u + {r}u]")
+            }
         ));
         for j in 0..tn4 {
             for (c, comp) in ["x", "y", "z", "w"].iter().enumerate() {
@@ -606,7 +655,12 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
     let mut a_offs = String::new();
     for c in 0..4 {
         a_offs.push_str(&format!(
-            "    var a_off{c} = 0xffffffffu;\n    if (a_m4 * 4u + {c}u < cnt) {{\n        a_off{c} = (jobs[params.sorted_off + start + a_m4 * 4u + {c}u] / params.x_div) * xs4;\n    }}\n"
+            "    var a_off{c} = 0xffffffffu;\n    if (a_m4 * 4u + {c}u < cnt) {{\n        a_off{c} = ({}) * xs4;\n    }}\n",
+            if dense {
+                format!("start + a_m4 * 4u + {c}u")
+            } else {
+                format!("jobs[params.sorted_off + start + a_m4 * 4u + {c}u] / params.x_div")
+            }
         ));
     }
     let (mut a_decl, mut a_load0, mut a_loadn, mut a_store) =
@@ -628,7 +682,14 @@ pub(crate) fn moe_tile_gemm_wgsl(ty: GgmlType, cfg: TileCfg) -> Option<String> {
             ));
         }
     }
+    let (header, setup) = if dense {
+        (DENSE_HEADER.to_string(), DENSE_SETUP.replace("@BM@", &bm.to_string()))
+    } else {
+        (MOE_HEADER.to_string(), MOE_SETUP.to_string())
+    };
     let src = TILE_TEMPLATE
+        .replace("@HEADER@", &header)
+        .replace("@SETUP@", &setup)
         .replace("@A_OFFS@", &a_offs)
         .replace("@A_DECL@", &a_decl)
         .replace("@A_LOAD_0@", &a_load0)
