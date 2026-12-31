@@ -409,7 +409,7 @@ pub struct Kernels {
     paged_attn_prefill: CudaFunction,
     paged_flash_prefill: CudaFunction,
     /// Tensor-core FA2 prefill (`flash_prefill_mma_hd{128,256,512}_f32`, sm_80 module only).
-    flash_prefill_mma: [Option<CudaFunction>; 3],
+    flash_prefill_mma: [Option<CudaFunction>; 4],
     /// Tensor-core DSA sparse attention (`flash_sparse_mma_hd{128,256}_f32`, sm_80 module only;
     /// `TLLM_DSA_MMA=0` disables).
     flash_sparse_mma: [Option<CudaFunction>; 2],
@@ -506,9 +506,13 @@ impl Kernels {
         } else {
             None
         };
-        let flash_prefill_mma =
-            ["flash_prefill_mma_hd128_f32", "flash_prefill_mma_hd256_f32", "flash_prefill_mma_hd512_f32"]
-                .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
+        let flash_prefill_mma = [
+            "flash_prefill_mma_hd128_f32",
+            "flash_prefill_mma_hd256_f32",
+            "flash_prefill_mma_hd512_f32",
+            "flash_prefill_mma_hd64_f32",
+        ]
+        .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()));
         let gemm_pipe = if cc_major >= 8 && !std::env::var("TLLM_GEMM_PIPE").is_ok_and(|v| v == "0" || v == "off") {
             m80.as_ref().and_then(|m| {
                 let gemm = m.load_function("gemm_bf16_pipe_f32").ok()?;
@@ -565,7 +569,7 @@ impl Kernels {
                 .map(|n| m80.as_ref().and_then(|m| m.load_function(n).ok()))
         };
         let flash_prefill_mma = if std::env::var("TLLM_FLASH_MMA").is_ok_and(|v| v == "0" || v == "off") {
-            [None, None, None]
+            [None, None, None, None]
         } else {
             flash_prefill_mma
         };
@@ -3552,6 +3556,7 @@ impl Kernels {
             128 => Some(0),
             256 => Some(1),
             512 => Some(2),
+            64 => Some(3),
             _ => None,
         }
     }
@@ -3579,7 +3584,7 @@ impl Kernels {
         if chunk_len < 4 || n_kv_heads == 0 || !n_q_heads.is_multiple_of(n_kv_heads) {
             return Ok(false);
         }
-        let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256)][slot];
+        let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256), (128, 256)][slot];
         let gqa = n_q_heads / n_kv_heads;
         let cfg = LaunchConfig {
             grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),
@@ -3625,7 +3630,7 @@ impl Kernels {
             if let Some(func) = &self.flash_prefill_mma[slot] {
                 // (rows per CTA, threads per CTA) — must match the `fa_entry!` configs in
                 // tllm-kernels/src/kernels/flash_mma.rs.
-                let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256)][slot];
+                let (rows, threads) = [(128u32, 256u32), (64, 256), (32, 256), (128, 256)][slot];
                 let gqa = n_q_heads / n_kv_heads;
                 let cfg = LaunchConfig {
                     grid_dim: ((chunk_len * gqa).div_ceil(rows), n_kv_heads, 1),

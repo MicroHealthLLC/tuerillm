@@ -1819,6 +1819,69 @@ mod tests {
         assert_eq!(o, [1.0, -2.0]);
     }
 
+    /// GPU: the tensor-core hd64 flash prefill matches the CUDA-core reference kernel.
+    #[test]
+    #[ignore]
+    fn flash_hd64_matches_reference() {
+        if !crate::driver_present() {
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.default_stream();
+        let mut k = Kernels::load(&ctx).unwrap();
+        k.set_stream(s.clone());
+        if !k.has_flash_prefill_mma(64) {
+            eprintln!("skip: no hd64 tensor-core kernel");
+            return;
+        }
+        let (nq, nkv, hd, bs) = (32usize, 8usize, 64usize, 16u32);
+        let (start, chunk) = (37usize, 211usize);
+        let total = start + chunk;
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) as f32 / (1u64 << 31) as f32 - 0.5
+        };
+        let pool: Vec<u8> = (0..total.next_multiple_of(16) * nkv * hd)
+            .flat_map(|_| half::f16::from_f32(rnd() * 2.0).to_le_bytes())
+            .collect();
+        let vpool: Vec<u8> = (0..total.next_multiple_of(16) * nkv * hd)
+            .flat_map(|_| half::f16::from_f32(rnd() * 2.0).to_le_bytes())
+            .collect();
+        let (kp, vp) = (s.clone_htod(&pool).unwrap(), s.clone_htod(&vpool).unwrap());
+        let tbl: Vec<u32> = (0..(total / 16 + 2) as u32).collect();
+        let tbl = s.clone_htod(&tbl).unwrap();
+        let q: Vec<f32> = (0..chunk * nq * hd).map(|_| rnd() * 3.0).collect();
+        let q = s.clone_htod(&q).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let run = |mma: bool| -> Vec<f32> {
+            let mut out = s.alloc_zeros::<f32>(chunk * nq * hd).unwrap();
+            k.paged_attn_prefill_impl(
+                &mut out,
+                &q,
+                &kp,
+                &vp,
+                &tbl,
+                start as u32,
+                chunk as u32,
+                bs,
+                nq as u32,
+                nkv as u32,
+                hd as u32,
+                scale,
+                0,
+                0.0,
+                0,
+                mma,
+            )
+            .unwrap();
+            s.clone_dtoh(&out).unwrap()
+        };
+        let (a, b) = (run(true), run(false));
+        let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(md < 2e-2, "max |mma - ref| = {md}");
+    }
+
     /// `TLLM_Q35_MODEL=<gguf>`: decode (`tg`) and prefill throughput, llama-bench style.
     #[test]
     #[ignore]
