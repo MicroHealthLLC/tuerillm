@@ -48,12 +48,12 @@ All numbers below are live, uncached measurements on our multi-GPU RKE2 cluster 
 
 | Model & Quant (Config) | Hardware | Single Decode | Prefill 8k / 32k | 5 Users / 32 Users | Live Tag | Status vs. vLLM |
 |---|---|---:|---:|---:|---|---|
-| **Gemma-4-E4B-IT**<br>(`Q8_0` + BF16 ViT, 128K ctx, DP1, FP8 KV) | 1× RTX 4090 (24 GB) | **125.4** *(vs 112.6, +11.4%)* | **20,340** *(vs 20,122, +1.1%)* / **18,367** *(vs 16,614, +10.6%)* | **551.9** *(vs 519.6, +6.2%)* / **2,705.8** *(vs 2,401.2, +12.7%)* | `sha-4d2887bd` | **5 / 5 ahead** |
-| **Mistral NemoChonk Flash 422B-A24B**<br>(`MXFP4` + Q8_0 trunk, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX 4090D (48 GB, dual-NUMA Gen4) | **159.1** *(vs 125.1, +27.2%)* | **5,242** *(vs 4,202, +24.8%)* / **4,619** *(vs 4,027, +14.7%)* | **383.2** *(vs 279.1, +37.3%)* / **832.8** *(vs 494.3, +68.5%)* | `sha-dae484f7` | **5 / 5 ahead** |
+| **Gemma-4-E4B-IT**<br>(`Q8_0` + BF16 ViT, 128K ctx, DP1, FP8 KV) | 1× RTX 4090 (24 GB) | **125.5** *(vs 112.6, +11.5%)* | **20,651** *(vs 20,122, +2.6%)* / **18,649** *(vs 16,614, +12.2%)* | **556.6** *(vs 519.6, +7.1%)* / **2,722.0** *(vs 2,401.2, +13.4%)* | `sha-4d2887bd` | **5 / 5 ahead** |
+| **Mistral NemoChonk Flash 422B-A24B**<br>(`MXFP4` + Q8_0 trunk, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX 4090D (48 GB, dual-NUMA Gen4) | **170.9** *(vs 125.1, +36.6%)* | **5,267** *(vs 4,202, +25.3%)* / **4,620** *(vs 4,027, +14.7%)* | **354.3** *(vs 279.1, +26.9%)* / **829.8** *(vs 494.3, +67.9%)* | `sha-dae484f7` | **5 / 5 ahead** |
 | **Mistral NemoChonk Nano 95B-A7B**<br>(`UD-Q8_K_XL` / Q8_0 ISQ, 1M ctx, TP8, MTP 3, FP8 KV) | 8× RTX A6000 (48 GB, dual-NUMA Gen4) | **155.6** *(vs 151.9, +2.4%)* | **7,610** *(vs 6,330, +20.2%)* / **6,412** *(vs 4,710, +36.1%)* | **485.9** *(vs 389.0, +24.9%)* / **1,283.2** *(vs 884.0, +45.2%)* | `sha-dae484f7` | **5 / 5 ahead** |
-| **Meta Muse Glimmer 1.5 30B**<br>(`Q8_0`, 1M ctx, TP4, DFlash-2 adaptive k≤15, FP8 KV) | 4× RTX A5000 (24 GB, single-NUMA Gen3) | *~130 proj idle* (`B=1 k7` 24.2 ms; `39.1` under live `B=7` load vs 123.8) | **1,281** *(vs 1,012, +26.6%)* / **1,277** *(vs 998, +28.0%)* | **132.6** *(vs 118.3, +12.1%)* / **304.8** *(vs 133.5, +128.3%)*\* | `sha-dae484f7` | **4 / 5 ahead**\* |
-| **Nemotron-Cascade-3-30B-A3B**<br>(`Q8_0`, TP2, `kv_replicated=false`, 24.0 GiB/GPU KV, no spec) | 2× RTX A6000 (48 GB) | **160.8** *(vs 171.1 `llama.cpp` Q4_K_M)* | **8,151** *(6,303 tok, 0.77s; vs 4,388.9)* / **8,516** *(25,208 tok, 2.96s TTFT)* | **415.7** *(84.5/u; vs 219.8)* / **1,041.7** *(34.4/u, cold)* | `sha-00bb6044` (`v0.24.0`) | **Live** *(1.86×–1.89× ahead of Q4_K_M ref on prefill & 5u at full `Q8_0`)* |
-| **Dory2.0-4B** *(K=4 loops)*<br>(`BF16`→`Q8_0`, 204,800 ctx, DP1, self-spec `k=6`) | 1× RTX 4090 (24 GB) | **98.1** *(96.1–98.1; vs 90–100 Q4/Q5_K_M target)* | — | **297.1** *(60.6/u)* / — | `sha-84d53922` | **Live** *(at target at full `Q8_0`)* |
+| **Muse Glimmer 1.5 30B (Ora 3.1bpw)**<br>(Ora 3.1bpw GGUF, 1M ctx, **DP2** (one copy per GPU), DFlash-2 k≤15, FP8 KV) | 2× RTX A6000 (48 GB) | **34–52** live per copy *(vLLM Q8 TP4 on 4× A5000: 123.8)* | — | 4 users: **93** total on one A5000 test copy (was 67) | `sha-19ab438b` | **Behind on single stream**: plain decode is limited by IQ2/IQ3 unpack arithmetic (llama.cpp: 37 tok/s on the same file and card); the plan is a cheaper drafter verify step, see `docs/WORK_IN_PROGRESS.md` |
+| **Nemotron-Cascade-3-30B-A3B**<br>(`Q8_0`, TP2, FP8 KV, no spec) | 2× RTX A6000 (48 GB) | **161.9** *(vs 171.1 `llama.cpp` Q4_K_M, -5.4% at full Q8_0)* | **11,896** *(vs 4,388.9, 2.7×)* / **11,602** | **423.0** *(vs 219.8, 1.92×)* / **1,317.7** | `sha-01dc0c46` | **Live**, 0 errors |
+| **Dory2.0-4B** *(K=4 loops)*<br>(`BF16`→`Q8_0`, 204,800 ctx, DP1, self-spec `k=6`) | 1× RTX 4090 (24 GB) | **100.9** *(vs 90–100 Q4/Q5_K_M target)* | **6,362** / **6,351** | **296.2** *(59.9/u)* / **878.2** | `sha-84d53922` | **Live**, at target at full `Q8_0` |
 | **Mistral Multimodal Embed 1B**<br>(`BF16`, 128K ctx, DP1, dim 1024) | 1× RTX 4090 (24 GB) | **34.2 ms** median *(min 33.8 ms)* | — | — | `sha-31197e17` | **Live** |
 
 \* *Glimmer's 5u/32u peak figures (`132.6 / 304.8 tok/s`) were measured on `sha-37b71483`; on `sha-dae484f7` the node carried continuous production load (`B=7`, 74–96% GPU util), so its idle single-stream probe (vs. 123.8 tok/s target) is pending a quiet window (`105.4 / 273.1 tok/s` under live `B=7` load).*
@@ -116,6 +116,23 @@ Measured live with uncached prompts and coherent output verification (all throug
 ## Desktop Mode (Strata + LocalMaxxer + Colibri Approach for TueriDev)
 
 Desktop Mode turns TueriLLM into a fast, TUI-driven local model runtime for laptops and workstations — borrowing the **Strata** (`Niko1221/Strata`), **LocalMaxxer** (`LocalMaxxer/LocalMaxxer`), and **Colibri** (`JustVugg/colibri`) hierarchical **VRAM → Host RAM → NVMe/SSD** execution strategy so large sparse MoE models run smoothly even on 4–24 GB GPUs and 8–64+ GB workstations without OOMs, across **Apple Silicon (Metal)**, **AMD Radeon (Vulkan/DX12)**, **Intel Arc & iGPU (Vulkan/DX12)**, and **NVIDIA (CUDA/WGPU)**.
+
+### Desktop Mode Benchmarks (one RTX A5000 over Vulkan, 2026-12-31)
+
+Desktop Mode is GPU only. Models that do not fit in VRAM get their experts predicted and swapped in ahead of use; nothing is computed on the CPU. These are decode / prompt numbers in tok/s against llama.cpp (Vulkan for models that fit; its best CPU-offload setting for models that do not) on the same card and file.
+
+| Model | TueriLLM decode | llama.cpp decode | TueriLLM prompt | llama.cpp prompt | Notes |
+|---|---:|---:|---:|---:|---|
+| Gemma-4 E4B Q8_0 | 77 | 97 | 1,873 | 7,459 | prompt 2x faster since the wgpu 29 / tensor-core upgrade |
+| Nemotron Cascade-3 | 125 | — | — | — | was 26 |
+| Qwen4-35B-A3B Ora | 77 | 125 | 857 | ~2,700 | was 17 |
+| Inkling-2-Mini Ora | 59 | 92 | 427 | — | |
+| Qwen3-Coder-Next (bigger than VRAM) | 31–43 | 29.6 | 30–116 | 50 | ahead; loads in about 22 s |
+| NemoChonk-95B (bigger than VRAM) | 33.4 | 53–69 | 228 | 269–577 | was 16 |
+| DeepSeek-V4.1 (bigger than VRAM, RTX 4090D) | 11.7 | 2.3–2.8 | — | — | 4x llama.cpp |
+| Dory2.0-4B, 1 / 4 loops | 43.6 / 24.9 | — | — | — | target ~137 / 57 (llama.cpp cannot run Dory2) |
+
+Work toward meeting or beating llama.cpp on every row is tracked in `docs/WORK_IN_PROGRESS.md`. Mac numbers come from owner testing on an M4 16 GB.
 
 ### Cross-Platform GPU, iGPU & CPU Support
 

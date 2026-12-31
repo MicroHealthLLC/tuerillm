@@ -1,66 +1,15 @@
 # TueriLLM work in progress (resume point)
 
-Last updated: 2026-12-31 ~15:30 UTC (Glimmer Ora priority added; the full status rewrite follows once the 3 running agents merge). Previous stopping point: 2026-12-30 ~04:00 UTC. Latest published release: v0.16.0; the push of this file builds the next one.
+Last updated: 2026-12-31 ~16:30 UTC. This is a clean stopping point before the owner's reboot. Every push to `main` builds a release.
 
-All unfinished work is saved on GitHub as `wip/*` branches:
+All unfinished work is on GitHub as `wip/*` branches:
 - `wip/<worktree>`: the agent's committed branch.
-- `wip/<worktree>-uncommitted`: a snapshot of uncommitted edits, a stash-style commit. Restore it with `git stash apply <sha>`, or `git checkout <sha> -- <files>`.
+- `wip/<worktree>-uncommitted`: a snapshot of uncommitted edits. Restore it with `git checkout <sha> -- <files>`, or `git stash apply <sha>`.
 
 Rules that still apply:
-- Merge to `main` only after these checks pass: fmt, `clippy --workspace -D warnings`, unit tests, and the GPU tests.
+- Merge to `main` only after these checks pass: fmt, `clippy --workspace --all-targets -D warnings`, unit tests, and lavapipe GPU tests (`. /tmp/lvp_env.sh && TLLM_REQUIRE_GPU_TESTS=1 cargo test -p tllm-wgpu --lib`).
 - After merging, fast-forward push. Never rebase `main` over merges, and never force-push.
-- PTX is only regenerated on dsc-llmnode3 (`TLLM_PTX_ALL=1 bash crates/tllm-kernels/build-ptx.sh`). After regenerating, verify the entry set is a superset of both sides.
-
-## TOP PRIORITY: Glimmer Ora 3.1bpw single-GPU speed (target 4-5x today)
-
-**Production, as of 2026-12-31 15:27 UTC** (dsc-on-prem `8f4a57ec`, `f790a6dd`):
-- Model: `oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF@ae6a0c8f:3.1bpw`.
-- Two copies (`--parallel dp2`), one per RTX A6000 on ubuntu22-rke2-gpu-w3.
-- Image `sha-19ab438b`. Each copy uses the paged TP1 backend, the default for one GPU since `19ab438`.
-- DFlash-2 drafter, specTokens 15.
-- Each copy has a 1.22M-token FP8 KV pool, which allows the full 1,048,576-token context.
-- Roll back by setting the chart to the unsloth Q8_0 file, `tp2` and image `sha-84d53922`.
-
-**Measured:**
-
-| Setup | Result |
-|---|---|
-| Live A6000 | 33.9 tok/s (52-token answer), 51.9 tok/s (512-token answer) |
-| A5000 test | 32-49 tok/s at one user; about 68 tok/s total at 4 users |
-| Old Q8 split across 2 GPUs (`tp2`) | about 62-100 tok/s live |
-
-**Why 4-5x is the right target:**
-- About 10.5 GB of weights are read per token (the 10.74 GB file minus the embedding table).
-- An A6000 or A5000 reads 768 GB/s, so plain decode is capped near 73 tok/s.
-- At 85-90% of bandwidth (llama.cpp-class kernels), that is 63-67 tok/s.
-- There is no cross-GPU traffic, because each copy runs on one GPU.
-- Checking 16 drafted tokens at once should cost about 1.1x one plain step, if the small-batch kernels stay limited by memory bandwidth.
-- With about 3-4 drafted tokens accepted per round, that gives **180-220 tok/s per copy**, versus about 45 now.
-
-**Plan, in order. Measure first; port llama.cpp and vLLM kernels, don't invent:**
-1. Measure on an A5000 with `TLLM_STEP_PROFILE=1`, `--speculative off`:
-   - plain decode tok/s;
-   - effective GB/s per kernel, by quant type (IQ2_XS, IQ3_XXS/S, IQ4_XS, Q4_K-Q6_K mix);
-   - the gap to 85% of bandwidth.
-2. Measure the drafting round:
-   - verify-step cost against plain-step cost at k=3/7/15;
-   - mean accepted length;
-   - drafter ms;
-   - host gaps between steps.
-3. Get plain decode to at least 85% of bandwidth:
-   - native mmvq for every type in the file (llama.cpp `mmvq` structure);
-   - fuse norm, RoPE and the KV write;
-   - one CUDA graph per step.
-4. Make verification cheap:
-   - multi-column mmvq for up to 8 columns, mmq above that, for each IQ type;
-   - the whole drafting round (draft, verify, accept) in a CUDA graph.
-5. Improve acceptance:
-   - check how well the DFlash-2 drafter matches the Ora quant, compared with Q8;
-   - adapt k to the accepted rate;
-   - try tree verification (the selector already exists).
-6. Batching per copy (each copy takes about half the traffic): 5 and 32 users against vLLM.
-
-**Owner:** agent `adeea605fd2a8a4ca` (Ora server round 3) has this target. Test only on llmnode3 A5000 GPUs 0-3, with the lock directories.
+- PTX is only regenerated on dsc-llmnode3 (`TLLM_PTX_ALL=1 bash crates/tllm-kernels/build-ptx.sh`). After regenerating, check that the `.entry` set is a superset of every parent.
 
 ## Owner decisions (follow these)
 - **Desktop is GPU only.** No CPU compute when a GPU exists. Speed comes from predicting which experts and layers to load into VRAM and evict ahead of time, so the GPU never stalls.
@@ -70,51 +19,76 @@ Rules that still apply:
 - **Port, don't invent.** Use vLLM, sglang, llama.cpp, Strata, LocalMaxxer and colibri.
 - **Neutrino-2 / Fermion:** dropped.
 
-## Merged at this stopping point (2026-12-30 ~04:00 UTC)
-- **Desktop GPU-only round** (CI green on `ce82430`, including lavapipe GPU tests):
-  - GPU-only expert policy with predicted-reuse eviction and waves; `TLLM_EXPERT_CPU_OVERLAP=1` restores the old CPU overlap.
-  - Dense staging ring (`crates/tllm-wgpu/src/stream.rs`).
-  - Stall and CPU counters on /monitor.
-  - Inkling GPU sampling; Nemotron-H chunked SSD scan (`TLLM_WGPU_SSD_CHUNK`).
-  - Unified-memory file views (`file_views.rs`, `wview.rs`, `uma_mem.rs`): Metal no-copy whole-GGUF mapping; AMD/Intel iGPU one-upload; `TLLM_WGPU_FILE_VIEWS`, `TLLM_WGPU_FORCE_UMA`, `TLLM_WGPU_UMA_BUDGET_GIB`.
-  - `TLLM_WGPU_PROFILE=1` per-token profile.
-- **Dory2.0 server** (`5498ca0`):
-  - CUDA backend with `--loops` (default K=4) and loop_draft.
-  - Matches vLLM greedy output at K=1..4.
-  - BF16 K=4: 55.9 / 3299 / 3111 / 189.2 / 594 vs vLLM 37.2 / 4715 / 4399 / 180.4 / 960.
-- **Ripple-65B round 5:**
-  - Bulk multi-sequence prefill (`TLLM_BULK_PREFILL=0` disables it).
-  - Q8 SM-push ring for TP2.
-  - DFlash cap at 2 or fewer live sequences.
-  - Now: 25.1 / 969 / 920 / 98.4 / 459.4 (DFlash single 108.0) vs vLLM 21.8 / 1372 / 1305 / 101.8 / 508.8.
+- **Parity:** every desktop model also gets an optimized server version, and every server speed-up is ported to desktop.
+- **Quants:** everything at Q8/int8 and below, plus FP8 and FP4, must work and be fast. BF16 and above are not a concern.
+- **Server loads every weight into GPU memory**, using multiple GPUs if needed. Desktop never computes on the CPU; it only predicts and swaps.
+- **Production GPUs belong to the owner.** Testing uses only llmnode3 A5000 GPUs 0-3, with `~/gpu-locks/gpuN` and `~/vk-a5000.sh`. llmnode1's 4090Ds need the owner's approval each time.
 
-## Open desktop items
-- **Not yet measured on real hardware:** the Mac/iGPU path.
-  - On the M4, run with `TLLM_WGPU_PROFILE=1`.
-  - Expect `GPU graph (file-mapped, unified memory) · CPU layers 0` and `host_turns=0`.
-- **Vulkan zero-copy import** (`VK_EXT_external_memory_host`) is not available through wgpu.
-- **NVFP4 expert banks** are still copied on Metal (per-expert scale tail).
-- **No prefetch hints on the file-view path** (`expert_predict.rs` is unused there).
-- **Inkling dense layers and the LM head** don't stream through the ring.
-- **GPU-only trace:** about half of the early copies are wasted; tune `TLLM_EXPERT_EARLY_MARGIN` on real PCIe.
-- **Dory2 desktop:** K=4 prefill of 8 or more tokens segfaulted lavapipe with tiled GEMM (`TLLM_WGPU_NO_GEMM=1`).
+## Production (2026-12-31)
 
-## Server agents still in flight (restart on their branches if lost)
+| Model | Where | Image | Notes |
+|---|---|---|---|
+| NemoChonk-Flash-422B | llmnode1, 8x 4090D, TP8 | `sha-dae484f7` | restored 10:46 UTC after the overnight test window |
+| Muse Glimmer 1.5 30B | llmnode2, 2x A6000, **Ora 3.1bpw, DP2**, DFlash-2, 1M ctx | `sha-19ab438b` | dsc-on-prem `8f4a57ec`, `f790a6dd`. Roll back: unsloth Q8_0, `tp2`, `sha-84d53922` |
+| Nemotron Cascade-3 | llmnode2, 2x A6000, Q8_0 TP2 | `sha-01dc0c46` | |
+| NemoChonk-95B | llmnode2, 4x A6000, TP4 | `sha-84d53922` | |
+| Dory2.0-4B K=4 | llmnode3 GPU 4 (4090) | `sha-84d53922` | Gateway id `mh-dory2-4b`. If clients can't see it, add it to the TueriCore profile (`/config/inference-gateway`, Profiles tab). It restarted 4 times (exit 137, cause not confirmed). |
+| Gemma-4 E4B | llmnode3 4090 | `sha-4d2887bd` | |
 
-| Area | Branch / worktree | Next |
+## NEXT 1: Glimmer Ora 3.1bpw speed (owner expects 4-5x today's ~45 tok/s)
+
+**Where it is:**
+- Live: 34-52 tok/s per copy.
+- After `4c916cd` (smem-staged mmq_iq), measured on one A5000:
+  - verify step cost dropped from ~4x to 1.6x a plain step;
+  - 4 users went from 67 to 93 tok/s total;
+  - DFlash single stream went from 52 to 62 tok/s (noisy).
+- **`4c916cd` is not deployed yet.** Build an image from main, then bump the Glimmer chart tag.
+
+**What limits it:**
+- Plain decode is 32 tok/s, and llama.cpp gets 37 on the same file and card.
+- The IQ2/IQ3 kernels are limited by grid-lookup and sign-decode arithmetic: 288-410 GB/s against 768 GB/s.
+- So the 63-67 tok/s "85% of bandwidth" figure does not apply to this file.
+
+**Path to 4-5x, in order:**
+1. A persistent-CTA m=1 IQ kernel with smem grid tables, expected +10-15%. Port llama.cpp's mmvq IQ tricks to reach 37-40 plain.
+2. Get the verify step to about 1.1x a plain step at k=15 (it is 1.6x now): decode the weights once and reuse them across all 16 columns.
+3. Measure acceptance. Add server stats for mean accepted length and drafter ms, then tune k and try tree verification. The DFlash-2 drafter was trained on full precision, so check its acceptance on Ora against Q8.
+4. Target: with 1.1x verify and about 4 accepted tokens per round, 120-150 tok/s per copy.
+5. Option for the owner: a Q4_K-class file of similar size unpacks much more cheaply and would run near the bandwidth limit, at some quality cost compared with Ora.
+
+Tools: `crates/tllm-cuda/examples/ora_type_bench.rs` (GB/s per quant type) and `glimmer_tp_batch_bench`.
+
+## NEXT 2: unfinished branches (resume these)
+
+| Branch | State | Next |
 |---|---|---|
-| Inkling-2 | `worktree-agent-af2ce9dbee959a5e1` (`wip/...-uncommitted` snapshot) | Mini at 47.8 / 115.6 / 317.0 vs vLLM 85.5 / 254.5 / 398.0. Next: attention, fused projections, depth-mix overhead; then Small with tensor parallelism. |
-| Nemotron Cascade-3 | `worktree-agent-a5dd2a847fedd15a5` (`wip/...-uncommitted`) | Fix the prefill regression from the frag MoE kernel (`bbf3d42`), native Q5_0, tensor-core scan. Main: 126.4 / 6548 / 306.2 / 613.2 vs vLLM 143.3 / 9110 / 495.1 / 1112.7. |
-| Ripple-65B round 6 | `worktree-agent-aae91d5cb688da3ab` | int8 tensor-core prefill GEMM for Q4_K, two-micro-batch all-reduce overlap, faster B=32 decode. |
-| Dory2 server round 3 | `worktree-agent-aa78de0cdb8d2079d` | Prefill (chunked tensor-core scan, int8 GEMM, adapter fusion), int8 mma GEMV for m<=32, loop_draft at 5 users, NVFP4 kernels. |
-| Glimmer | Ora 3.1bpw dp2 in production; agent `adeea605fd2a8a4ca` | See TOP PRIORITY: 180-220 tok/s per copy target. |
+| `wip/agent-afb72c8a32a4397d3` (+ `-uncommitted` `fd5378b`) | Qwen3.6 / Ornith / Qwen3-Coder / LFM2.5 server batching: prompt up to 1.85x, 32 users working. A merge of main was in progress. | Finish the merge of main. Fix the ~10% single-decode drop, the 12% LFM2.5 prompt drop, and the multi-user drift (output diverges after 17-39 tokens). The agent was debugging attention: "move the dumps to run_attn". Check: 5 identical prompts at once must give identical output. |
+| Inkling desktop round 4 | held | Needs a quiet A/B run on the A5000. |
 
-## Still to do after that
-- Add Inkling-2 Mini/Small, Ripple-65B, Nemotron Cascade-3 and Dory2.0 to the README performance tables once each beats vLLM.
-- Inkling-2-Small: tensor parallelism plus an 8-GPU vLLM baseline window.
-- Restore NemoChonk-Nano-95B when done: `kubectl uncordon ubuntu22-rke2-gpu-w3`. The spec is in `~/tllm-ops/vllm-nemochonk.deploy.yaml`; see `~/tllm-ops/NOTES.txt`.
-- Desktop: real-GPU numbers come from the owner's Mac (`/monitor` screenshot). Vulkan does not work on dsc-llmnode2 (compute-only driver). Recheck whether it did run briefly during the reverted test install.
-- Dory2.0 desktop K=4 prefill of 8 or more tokens segfaulted lavapipe with tiled GEMM; `TLLM_WGPU_NO_GEMM=1` is the workaround. Verify on real hardware.
+## NEXT 3: performance gaps against targets
+
+| Area | Now | Target |
+|---|---|---|
+| Server Inkling-2-Mini (1x A5000) | 79.8 single | 139-141 (llama.cpp Q4_K_M) |
+| Server Qwen4-35B-A3B | under work | 89.3 (llama.cpp CUDA) |
+| Desktop decode (A5000 Vulkan) | 59-77 on Gemma, Qwen4, Inkling | llama.cpp 92-125. The main decode kernels use only 21-31% of bandwidth. |
+| Desktop prompt | 1,873 on Gemma | 7,459. Next: attention and the non-GEMM kernels. |
+| Desktop Dory2 K=4 | 24.9 | ~57 on A5000; 19-20 on an M4 16 GB |
+| Desktop NemoChonk-95B | 33.4 | 53-69 |
+| Large-model server (Ling 3.2/3.3, MiMo, HY4, GLM-5.x, DeepSeek-V4.1) | Ling-3.2 and DeepSeek-V4.1 are on main | GLM-5.x, HY4, MiMo and Ling-3.3-flash server versions. Ling-3.3 needs multi-GPU. |
+| Other GPUs | A5000 only | Use the A5000 findings to auto-tune for Apple, AMD and Intel. |
+
+## Merged today (2026-12-31)
+- `19ab438`: a single-GPU Glimmer (and each DP copy) uses the paged TP backend. It went from 1.3 to 46-49 tok/s.
+- `9167543`: the Qwen3.6/Ornith desktop "garbage output" was a forced start-of-text token in the test tools. Output now matches llama.cpp on 6/6 prompts.
+- `a009198`: **wgpu 29 + cooperative matrix**, with Vulkan host-memory import ported.
+  - Gemma prompt went from 920 to 1,873 tok/s.
+  - Small allocator blocks, so Qwen3-Coder-Next no longer runs out of VRAM.
+  - Shader loop bounding off (`TLLM_WGPU_LOOP_BOUNDING=1` restores it); `TLLM_WGPU_MEMHINT`.
+  - **The Metal port is compile-checked only.** The owner must test on the M4: output and speed, a model bigger than RAM, the GPU budget, memory over several model switches.
+- `4c916cd`: Ora server round 3 (mmq_iq rewrite, `ora_type_bench`).
+- Earlier on 2026-12-31: Ling rounds 2-3, DeepSeek-V4.1 server and desktop, Gemma-4 desktop graph, streaming parts 1-3, NemoChonk eager submit, the qwen3next head-order fix.
 
 ## Ops notes
 - **GPU hosts:** `ssh dsc-llmnode2` (8x A6000, dev) and `ssh dsc-llmnode3`.
