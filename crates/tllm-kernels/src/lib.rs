@@ -33,6 +33,16 @@ mod kernels {
     /// Native `dp4a` decode GEMV (`mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>`) for the non-Q4_K-family GGUF types.
     mod mmvq;
 
+    /// Multi-column (`m = 2..16`) decode-once `mmvq` for the IQ1/IQ2/IQ3/IQ4_XS types (`mmvqm_<type>_m{2,4,8,16}`).
+    mod mmvq_mc;
+
+    /// Int8 tensor-core GEMM from native IQ/Q5_K weights for `m = 2..64` (`mmq_<type>_nt{1,2,4,8}`).
+    #[cfg(feature = "mma")]
+    mod mmq_iq;
+
+    /// Whole-matrix IQ/K -> bf16 dequant for the large-`m` `gemm_pipe` path (`dequant_iq_bf16_f32`).
+    mod dequant_iq;
+
     /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
     mod gemv_v4;
 
@@ -110,6 +120,11 @@ mod kernels {
     /// Ling (`bailingmoe3`) kernels (`ling_*`: KDA conv / scan, group-limited router, clamped expert GEMVs) and the
     /// reusable absorbed-MLA kernels over a paged latent pool (`mla_*`).
     mod ling_k;
+
+    /// DeepSeek-V4.1-Flash kernels (`dsv4_*`): hyper-connection Sinkhorn mix / pre / post, YaRN RoPE rows, KV compressor,
+    /// lightning-indexer scoring + exact top-k, sink attention over window + selected compressed rows, sqrt-softplus
+    /// router, Engram gate.
+    mod dsv4_k;
     /// Qwen4 expert-grouped prefill MoE on int8 tensor cores (`mma.sync.m16n8k16`).
     #[cfg(feature = "mma")]
     mod q4_mma;
@@ -4368,6 +4383,10 @@ mod kernels {
         if o >= n_out {
             return;
         }
+        // grid.y = activation row (`x [m, n_in]` -> `y [m, n_out]`); 0 for the plain single-row launch
+        let by = _block_idx_y() as usize;
+        let x = x.add(by * n_in as usize);
+        let y = y.add(by * n_out as usize);
         let t = _thread_idx_x() as u32;
         let bd = _block_dim_x() as u32;
         let row_bytes = math::gguf_row_bytes(n_in as usize, ggml_type);
@@ -5031,6 +5050,27 @@ mod kernels {
     }
 
     /// Fully unroll a `0..lim` loop (`lim <= 16`) with constant per-iteration indices.
+    macro_rules! dec_unroll_g {
+        ($v:ident, $gm:expr, $lim:expr, $body:block) => {{
+            { let $v: usize = 0; if 0 < $gm && $v < $lim $body }
+            { let $v: usize = 1; if 1 < $gm && $v < $lim $body }
+            { let $v: usize = 2; if 2 < $gm && $v < $lim $body }
+            { let $v: usize = 3; if 3 < $gm && $v < $lim $body }
+            { let $v: usize = 4; if 4 < $gm && $v < $lim $body }
+            { let $v: usize = 5; if 5 < $gm && $v < $lim $body }
+            { let $v: usize = 6; if 6 < $gm && $v < $lim $body }
+            { let $v: usize = 7; if 7 < $gm && $v < $lim $body }
+            { let $v: usize = 8; if 8 < $gm && $v < $lim $body }
+            { let $v: usize = 9; if 9 < $gm && $v < $lim $body }
+            { let $v: usize = 10; if 10 < $gm && $v < $lim $body }
+            { let $v: usize = 11; if 11 < $gm && $v < $lim $body }
+            { let $v: usize = 12; if 12 < $gm && $v < $lim $body }
+            { let $v: usize = 13; if 13 < $gm && $v < $lim $body }
+            { let $v: usize = 14; if 14 < $gm && $v < $lim $body }
+            { let $v: usize = 15; if 15 < $gm && $v < $lim $body }
+        }};
+    }
+
     macro_rules! dec_unroll16 {
         ($v:ident, $lim:expr, $body:block) => {{
             { let $v: usize = 0; if $v < $lim $body }
@@ -5141,7 +5181,7 @@ mod kernels {
     /// [`paged_attn_decode_reduce_f32`]. Launch: `grid = (batch * n_kv_heads, n_splits)`, `block = 128`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn paged_attn_decode_gqa_core<const ND: usize>(
+    unsafe fn paged_attn_decode_gqa_core<const ND: usize, const GM: usize>(
         out: *mut f32,
         partials: *mut f32,
         q: *const f32,
@@ -5159,9 +5199,11 @@ mod kernels {
         kv_dtype: u32,
         n_splits: u32,
         sm: *mut f32,
+        g_off: usize,
+        g_n: usize,
     ) {
         let hd = ND * 128;
-        let g_n = (n_q_heads / n_kv_heads) as usize;
+        let g_tot = (n_q_heads / n_kv_heads) as usize;
         let t = _thread_idx_x() as usize;
         let lane = t & 31;
         let wid = t >> 5;
@@ -5179,13 +5221,24 @@ mod kernels {
         let seq_len = *seq_lens.add(b as usize);
         let start = if window > 0 && seq_len > window { seq_len - window } else { 0 };
         let total = seq_len.saturating_sub(start);
-        let per = (total + n_splits - 1) / n_splits;
+        // >= 128 keys per split so short contexts leave most splits empty (they exit early).
+        let per0 = (total + n_splits - 1) / n_splits;
+        let per = if per0 < 128 { 128 } else { per0 };
         let p_start = start + split * per;
         let p_end = if p_start + per < seq_len { p_start + per } else { seq_len };
+        if n_splits > 1 && p_start >= p_end {
+            if t < g_n {
+                let bh = b as usize * n_q_heads as usize + kvh as usize * g_tot + g_off + t;
+                let dst = partials.add((bh * n_splits as usize + split as usize) * (2 + hd));
+                *dst = f32::NEG_INFINITY;
+                *dst.add(1) = 0.0;
+            }
+            return;
+        }
 
         // Stage the group's queries, pre-scaled by `scale * 256` (undoes the FP8 2⁻⁸ decode).
         let kscale = if kv_dtype == 2 { scale * 256.0 } else { scale };
-        let q_base = q.add(((b * n_q_heads + kvh * g_n as u32) as usize) * hd);
+        let q_base = q.add(((b * n_q_heads + kvh * g_tot as u32) as usize + g_off) * hd);
         let mut i = t;
         while i < g_n * hd {
             *sq.add(i) = *q_base.add(i) * kscale;
@@ -5234,7 +5287,7 @@ mod kernels {
                             dec_unroll4!(u, 4, {
                                 let kv = kv_word4_to_f32(ws[u], 0, 2);
                                 let d = off + wi * 16 + u * 4;
-                                dec_unroll16!(g, g_n, {
+                                dec_unroll_g!(g, GM, g_n, {
                                     let qv = ld_shared_v4_f32(sq.add(g * hd + d));
                                     sc[g] += qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3];
                                 });
@@ -5244,7 +5297,7 @@ mod kernels {
                             dec_unroll4!(u, 2, {
                                 let kv = kv_word4_to_f32(ws[u * 2], ws[u * 2 + 1], kv_dtype);
                                 let d = (off + wi * 16) / 2 + u * 4;
-                                dec_unroll16!(g, g_n, {
+                                dec_unroll_g!(g, GM, g_n, {
                                     let qv = ld_shared_v4_f32(sq.add(g * hd + d));
                                     sc[g] += qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3];
                                 });
@@ -5255,7 +5308,7 @@ mod kernels {
                 }
             }
             // ---- softcap + chunk max per head ----
-            dec_unroll16!(g, g_n, {
+            dec_unroll_g!(g, GM, g_n, {
                 let mut sv = if valid { sc[g] } else { f32::NEG_INFINITY };
                 if valid && softcap > 0.0 {
                     sv = math::softcap_one(sv, softcap);
@@ -5268,7 +5321,7 @@ mod kernels {
             });
             _syncthreads();
             let mut corr = [0.0f32; 16];
-            dec_unroll16!(g, g_n, {
+            dec_unroll_g!(g, GM, g_n, {
                 let mut cm = *red_m.add(g * 4);
                 let mut w = 1usize;
                 while w < 4 {
@@ -5289,7 +5342,7 @@ mod kernels {
                 }
             });
             _syncthreads();
-            dec_unroll16!(g, g_n, {
+            dec_unroll_g!(g, GM, g_n, {
                 let lsum = *red_l.add(g * 4) + *red_l.add(g * 4 + 1) + *red_l.add(g * 4 + 2) + *red_l.add(g * 4 + 3);
                 l_run[g] = l_run[g] * corr[g] + lsum;
                 acc[g][0] *= corr[g];
@@ -5322,7 +5375,7 @@ mod kernels {
                     if jv[u] != usize::MAX {
                         let v = vw[u];
                         let jx = jv[u];
-                        dec_unroll16!(g, g_n, {
+                        dec_unroll_g!(g, GM, g_n, {
                             let pv = *ss.add(g * 128 + jx);
                             acc[g][0] += pv * v[0];
                             acc[g][1] += pv * v[1];
@@ -5339,7 +5392,7 @@ mod kernels {
 
         // ---- combine key groups through smem (reuses `ss`), then write ----
         let vscale = if kv_dtype == 2 { 256.0f32 } else { 1.0 };
-        dec_unroll16!(g, g_n, {
+        dec_unroll_g!(g, GM, g_n, {
             if kg > 0 {
                 let dst = ss.add((kg - 1) * hd + dq * 4);
                 *dst = acc[g][0];
@@ -5359,7 +5412,7 @@ mod kernels {
                     a[3] += *src.add(3);
                     k2 += 1;
                 }
-                let h = kvh as usize * g_n + g;
+                let h = kvh as usize * g_tot + g_off + g;
                 let bh = b as usize * n_q_heads as usize + h;
                 if n_splits > 1 {
                     let dst = partials.add((bh * n_splits as usize + split as usize) * (2 + hd));
@@ -5415,25 +5468,31 @@ mod kernels {
                     "cvta.shared.u64 {0}, tllm_dec_gqa_smem;",
                     out(reg64) sm_ptr,
                 );
-                paged_attn_decode_gqa_core::<{ $nd }>(
-                    out,
-                    partials,
-                    q,
-                    k_pool,
-                    v_pool,
-                    block_tables,
-                    seq_lens,
-                    max_blocks_per_seq,
-                    block_size,
-                    n_q_heads,
-                    n_kv_heads,
-                    scale,
-                    window,
-                    softcap,
-                    kv_dtype,
-                    n_splits,
-                    sm_ptr as *mut f32,
-                );
+                let g_tot = (n_q_heads / n_kv_heads) as usize;
+                let hgroups = _grid_dim_z() as usize;
+                let b = (_block_idx_x() as u32 / n_kv_heads) as usize;
+                let zi = _block_idx_z() as usize;
+                // Short contexts: split the query heads over `gridDim.z` CTAs (<= 4 heads each, a 4x smaller
+                // unrolled body). Long contexts are bandwidth-bound: group 0 takes every head.
+                if hgroups > 1 && g_tot.div_ceil(hgroups) <= 4 && *seq_lens.add(b) <= 1024 {
+                    let ghs = g_tot.div_ceil(hgroups);
+                    let g_off = zi * ghs;
+                    if g_off >= g_tot {
+                        return;
+                    }
+                    let g_n = if g_tot - g_off < ghs { g_tot - g_off } else { ghs };
+                    paged_attn_decode_gqa_core::<{ $nd }, 4>(
+                        out, partials, q, k_pool, v_pool, block_tables, seq_lens, max_blocks_per_seq, block_size,
+                        n_q_heads, n_kv_heads, scale, window, softcap, kv_dtype, n_splits, sm_ptr as *mut f32,
+                        g_off, g_n,
+                    );
+                } else if zi == 0 {
+                    paged_attn_decode_gqa_core::<{ $nd }, 16>(
+                        out, partials, q, k_pool, v_pool, block_tables, seq_lens, max_blocks_per_seq, block_size,
+                        n_q_heads, n_kv_heads, scale, window, softcap, kv_dtype, n_splits, sm_ptr as *mut f32,
+                        0, g_tot,
+                    );
+                }
             }
         };
     }

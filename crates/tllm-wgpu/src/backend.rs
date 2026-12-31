@@ -21,6 +21,7 @@ use crate::file_views::FileViews;
 use crate::gpu_decode::GpuDecoder;
 use crate::gpu_decode::NemoGpuDecoder;
 use crate::gpu_dsv4::DsGpuDecoder;
+use crate::gpu_gemma4::Gemma4GpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_ling::LingGpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
@@ -937,6 +938,8 @@ pub struct WgpuBackend {
     pub(crate) nemo_decoder: Option<NemoGpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Ling-3.2-Air (`bailingmoe3`).
     pub(crate) ling_decoder: Option<LingGpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for Gemma 4 (`gemma4`).
+    pub(crate) g4_decoder: Option<Gemma4GpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
     /// Dory2.0 self-speculation (`loop_draft`): per sequence, how many tokens the 1-loop draft sequence has consumed.
@@ -951,6 +954,50 @@ pub struct WgpuBackend {
     uma_streamed: bool,
     /// Forward calls since the report was last refreshed.
     report_age: u32,
+}
+
+/// The file ranges the weight upload loop of [`WgpuBackend::load`] will read (tensor index, start, length), started
+/// on worker threads ([`tllm_gguf::Gguf::populate_ahead`]), and the counter the loop advances. The second tuple
+/// element is the cumulative range bytes before each tensor. `None` when it would not help (file views map the file
+/// directly, or the platform is not Linux).
+type PopulatePlan = Option<(tllm_gguf::PopulateHandle, Vec<usize>)>;
+
+fn populate_plan(
+    gguf: &Arc<tllm_gguf::Gguf>,
+    plan: &TieredPlan,
+    cfg: &DesktopModelConfig,
+    vram_budget: u64,
+    owned_copies: bool,
+) -> (PopulatePlan, Arc<std::sync::atomic::AtomicUsize>) {
+    let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if !cfg!(target_os = "linux") || !owned_copies || std::env::var_os("TLLM_NO_POPULATE").is_some() {
+        return (None, consumed);
+    }
+    let mut ranges = Vec::new();
+    let mut prefix = Vec::with_capacity(gguf.tensors.len());
+    let mut cum = 0usize;
+    for (ti, t) in gguf.tensors.iter().enumerate() {
+        prefix.push(cum);
+        let len = if t.name.contains("_exps") && t.dims.len() >= 3 {
+            let n_exp = t.dims[2] as usize;
+            let mut vram_exps = plan.vram_experts_for(&t.name, layer_of_tensor(&t.name));
+            if !crate::expert_arena::cpu_overlap() && vram_budget > 0 && vram_exps < n_exp {
+                vram_exps = vram_exps.max(cfg.n_experts_used.clamp(1, n_exp));
+            }
+            t.n_bytes() / n_exp.max(1) * vram_exps.min(n_exp)
+        } else if plan.tier_of(&t.name) == Tier::GpuVram && t.dims.len() >= 2 {
+            t.n_bytes()
+        } else {
+            0
+        };
+        if len > 0 {
+            ranges.push((ti, 0, len));
+            cum += len;
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 12);
+    let handle = gguf.populate_ahead(&ranges, threads, 6 << 30, consumed.clone());
+    (Some((handle, prefix)), consumed)
 }
 
 /// Layer index of a `blk.N.*` tensor name (0 when it has none).
@@ -982,7 +1029,7 @@ impl WgpuBackend {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
         } else if let Some(d) = &self.ds_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
-        } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() {
+        } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() || self.g4_decoder.is_some() {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
@@ -1229,7 +1276,9 @@ impl WgpuBackend {
 
     /// Load a GGUF model onto the selected `wgpu` GPU/iGPU adapter with tiered VRAM/RAM/mmap placement.
     pub fn load(path: &Path, budget: TieredBudget, prefer_gpu_idx: Option<usize>) -> Result<Self> {
+        crate::host_tier::mark("load start");
         let (adapter, device, queue) = open_device(prefer_gpu_idx)?;
+        crate::host_tier::mark("device open");
         let gguf = Arc::new(crate::arch_fix::open_gguf(path)?);
         let cfg = DesktopModelConfig::from_gguf(&gguf)?;
         cfg.ensure_supported()?;
@@ -1356,7 +1405,15 @@ impl WgpuBackend {
         let mut total_gpu_experts = 0usize;
         let mut gpu_bytes = 0u64;
 
-        for t in &gguf.tensors {
+        // Fault the bytes this loop reads into the page cache on worker threads, a few GiB ahead of the uploads.
+        let staging = crate::host_import::staged::Guard::new(&device, &queue);
+        let (populate, consumed) =
+            populate_plan(&gguf, &plan, &cfg, effective_budget.vram_bytes, !views_on && !streaming);
+        crate::host_tier::mark("populate started");
+        for (ti, t) in gguf.tensors.iter().enumerate() {
+            if let Some((_, prefix)) = &populate {
+                consumed.store(prefix[ti], std::sync::atomic::Ordering::Relaxed);
+            }
             if t.name.contains("_exps") && t.dims.len() >= 3 {
                 let lid = t
                     .name
@@ -1485,6 +1542,15 @@ impl WgpuBackend {
             "loaded WgpuBackend"
         );
 
+        consumed.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        crate::host_tier::mark(&format!(
+            "upload loop done (in upload_packed_weight: {:.1}s for {:.1} GiB)",
+            crate::shaders::UPLOAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            crate::shaders::UPLOAD_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64
+        ));
+        drop(staging);
+        drop(populate);
+        crate::host_tier::mark("weights uploaded");
         let model_bytes = gguf.total_tensor_bytes();
         // madvise(WILLNEED) the dense trunk (not the routed experts) so the first token does not page it in
         // 16 KiB at a time; the experts page in on demand, exactly like llama.cpp's mmap path.
@@ -1498,7 +1564,7 @@ impl WgpuBackend {
                 gguf.prefetch(t, 0, t.n_bytes());
             }
         }
-        let mut inner = CpuGgufBackend::from_parts(gguf, cfg, plan)?;
+        let mut inner = CpuGgufBackend::from_parts_gpu(gguf, cfg, plan)?;
         let mut accel = WgpuAccel {
             device,
             queue,
@@ -1513,7 +1579,9 @@ impl WgpuBackend {
             file_views,
         };
         crate::stream::build(&mut accel, &inner);
+        crate::host_tier::mark("stream built");
         let mut decoder = GpuDecoder::new(&inner, &accel);
+        crate::host_tier::mark("decoder built");
         if let Some(d) = &decoder {
             let (split_layers, min_resident_experts) = d.moe_split_stats();
             tracing::info!(
@@ -1548,6 +1616,10 @@ impl WgpuBackend {
         if ling_decoder.is_some() {
             tracing::info!("Ling GPU-resident graph enabled (decode, prefill, verify)");
         }
+        let g4_decoder = Gemma4GpuDecoder::new(&inner, &accel);
+        if g4_decoder.is_some() {
+            tracing::info!("Gemma4 GPU-resident graph enabled (decode, prefill, verify)");
+        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1557,8 +1629,21 @@ impl WgpuBackend {
             && ds_decoder.is_none()
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
+            && g4_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
+        }
+        // No GPU graph (or the self-check switched a failing one off): the CPU path keeps its RAM-tier experts.
+        if decoder.is_none()
+            && ink_decoder.is_none()
+            && q4_decoder.is_none()
+            && ds_decoder.is_none()
+            && nemo_decoder.is_none()
+            && ling_decoder.is_none()
+            && g4_decoder.is_none()
+        {
+            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
+            inner.fill_ram_experts()?;
         }
         if decoder.is_none()
             && ink_decoder.is_none()
@@ -1566,6 +1651,7 @@ impl WgpuBackend {
             && ds_decoder.is_none()
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
+            && g4_decoder.is_none()
             && gpu_note.is_empty()
         {
             let why = crate::gpu_decode::reject_reason();
@@ -1587,6 +1673,7 @@ impl WgpuBackend {
             ds_decoder,
             nemo_decoder,
             ling_decoder,
+            g4_decoder,
             drafter: None,
             loop_draft: None,
             report_key,
@@ -1697,6 +1784,7 @@ impl WgpuBackend {
             || self.nemo_decoder.is_some()
             || self.ling_decoder.is_some()
             || self.ds_decoder.is_some()
+            || self.g4_decoder.is_some()
     }
 
     /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
@@ -1708,12 +1796,15 @@ impl WgpuBackend {
                 || self.ink_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample())
-                || self.ling_decoder.as_ref().is_some_and(|d| d.can_sample()))
+                || self.ling_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.g4_decoder.as_ref().is_some_and(|d| d.can_sample()))
     }
 
     /// Arm the active resident graph to reduce its next single-row logits row on the GPU.
     fn set_gpu_sample_request(&mut self, req: SampleReq) {
-        if let Some(d) = self.nemo_decoder.as_mut() {
+        if let Some(d) = self.g4_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.nemo_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.ling_decoder.as_mut() {
             d.set_sample_request(Some(req));
@@ -1727,7 +1818,9 @@ impl WgpuBackend {
     }
 
     fn take_gpu_sample_result(&mut self) -> Option<tllm_core::device_sample::SampleCandidates> {
-        if let Some(d) = self.nemo_decoder.as_mut() {
+        if let Some(d) = self.g4_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.nemo_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.ling_decoder.as_mut() {
             d.take_sample_result()
@@ -1742,7 +1835,9 @@ impl WgpuBackend {
 
     /// The last GPU-sampled step's full logits row (fallback when the candidates are not enough).
     fn read_gpu_logits_row(&self) -> Result<Vec<f32>> {
-        if let Some(d) = self.nemo_decoder.as_ref() {
+        if let Some(d) = self.g4_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.nemo_decoder.as_ref() {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.ling_decoder.as_ref() {
             d.read_logits_row(&self.accel)
@@ -1763,6 +1858,11 @@ impl WgpuBackend {
     /// Whether the DeepSeek-V4.1 GPU graph is active.
     pub fn deepseek41_decode_active(&self) -> bool {
         self.ds_decoder.is_some()
+    }
+
+    /// Whether the Gemma 4 GPU-resident graph is active.
+    pub fn gemma4_decode_active(&self) -> bool {
+        self.g4_decoder.is_some()
     }
 
     /// Whether the Qwen4 GPU-resident graph is active.
@@ -1877,6 +1977,9 @@ impl WgpuBackend {
         if let Some(d) = self.ling_decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.g4_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.release(seq);
         }
@@ -1908,6 +2011,21 @@ impl WgpuBackend {
         if let Some(dec) = self.nemo_decoder.as_mut() {
             if !it.tokens.is_empty() {
                 // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.g4_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU K/V cache is authoritative: there is no per-op fallback.
                 return dec.forward_tokens(
                     &mut self.inner,
                     &self.accel,
@@ -2073,6 +2191,7 @@ impl Backend for WgpuBackend {
                     || self.q4_decoder.is_some()
                     || self.nemo_decoder.is_some()
                     || self.ling_decoder.is_some()
+                    || self.g4_decoder.is_some()
                     || self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos)));
             if !eligible {
                 if let Some(row) = self.run_item(it, false)?.pop() {
@@ -2174,6 +2293,9 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.ling_decoder.as_mut() {
             d.truncate_seq(&self.accel, seq, new_computed_len);
         }
+        if let Some(d) = self.g4_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.truncate(seq, new_computed_len);
         }
@@ -2202,6 +2324,9 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.ling_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.g4_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(dr) = self.drafter.as_mut() {
@@ -2314,10 +2439,23 @@ fn self_check(
     } else if let Some(dec) = decoder.as_mut() {
         // Check resident multi-token prefill AND single-token decode against CPU.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
-        let g_pre =
-            dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[]).ok().and_then(|(mut v, _)| v.pop());
+        let dbg = std::env::var_os("TLLM_WGPU_DEBUG").is_some();
+        let g_pre = dec
+            .forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check prefill failed: {e:#}");
+                }
+            })
+            .ok()
+            .and_then(|(mut v, _)| v.pop());
         let g_dec = dec
             .forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check decode failed: {e:#}");
+                }
+            })
             .ok()
             .and_then(|(mut v, _)| v.pop());
         let ok = match (g_pre, r_dec, g_dec) {

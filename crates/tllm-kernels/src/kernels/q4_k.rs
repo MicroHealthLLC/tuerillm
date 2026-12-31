@@ -1905,7 +1905,7 @@ unsafe fn dp_blk(ty: u32, blk: *const u8, xb: *const u8, h: u32, part: u32) -> f
 /// generic `row_dot` on the f32 activation `x`) against the activation; the loads of all rows of an iteration are
 /// issued together. Every lane returns the totals.
 #[inline(always)]
-unsafe fn dot_rows_q<const NR: usize>(
+unsafe fn dot_rows_q<const NR: usize, const NAT: bool>(
     rows: [*const u8; NR],
     tys: [u32; NR],
     xa: *const u8,
@@ -1932,7 +1932,7 @@ unsafe fn dot_rows_q<const NR: usize>(
     un!(r < NR => {
         out[r] = if dp_ty(tys[r]) {
             warp_sum(acc[r])
-        } else if super::mmvq::dot_row_native(tys[r], n_in) {
+        } else if NAT && super::mmvq::dot_row_native(tys[r], n_in) {
             super::mmvq::dot_row_warp(tys[r], rows[r], xa, n_in, lane)
         } else {
             row_dot(rows[r], x, n_in, tys[r], lane)
@@ -1946,6 +1946,45 @@ unsafe fn dot_rows_q<const NR: usize>(
 /// `ma [pair, n_ff / 32]`. Launch: grid `(n_ff / 32, rows * top_k)`, block 512.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_moe_upq_f32(
+    mid: *mut f32,
+    ma: *mut u8,
+    xa: *const u8,
+    x: *const f32,
+    ids: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    q4_moe_upq_impl::<false>(mid, ma, xa, x, ids, gptrs, uptrs, n_in, n_ff, top_k, tyg, tyu);
+}
+
+/// [`q4_moe_upq_f32`] with the native `mmvq` warp dots for the non-K-quant expert types (IQ*, Q1_0, TQ*, ...). A
+/// separate entry: inlining the whole `mmvq` type switch into the K-quant kernel cost it 25-70% decode throughput.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_upq_nat_f32(
+    mid: *mut f32,
+    ma: *mut u8,
+    xa: *const u8,
+    x: *const f32,
+    ids: *const u32,
+    gptrs: *const u64,
+    uptrs: *const u64,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    tyg: u32,
+    tyu: u32,
+) {
+    q4_moe_upq_impl::<true>(mid, ma, xa, x, ids, gptrs, uptrs, n_in, n_ff, top_k, tyg, tyu);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q4_moe_upq_impl<const NAT: bool>(
     mid: *mut f32,
     ma: *mut u8,
     xa: *const u8,
@@ -1973,7 +2012,7 @@ pub unsafe extern "ptx-kernel" fn q4_moe_upq_f32(
     let rbg = math::gguf_row_bytes(n_in as usize, tyg);
     let rbu = math::gguf_row_bytes(n_in as usize, tyu);
     let i0 = _block_idx_x() as usize * 32 + warp * 2;
-    let r = dot_rows_q::<4>(
+    let r = dot_rows_q::<4, NAT>(
         [gb.add(i0 * rbg), ub.add(i0 * rbu), gb.add((i0 + 1) * rbg), ub.add((i0 + 1) * rbu)],
         [tyg, tyu, tyg, tyu],
         xq,
@@ -1999,6 +2038,40 @@ pub unsafe extern "ptx-kernel" fn q4_moe_upq_f32(
 /// memory. Launch: grid `(h / 4, rows)`, block 256, `top_k` even and at most 16.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
+    out: *mut f32,
+    ma: *const u8,
+    mid: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+    ty: u32,
+) {
+    q4_moe_down_q_impl::<false>(out, ma, mid, ids, wts, dptrs, n_in, h, top_k, ty);
+}
+
+/// [`q4_moe_down_q_f32`] with the native `mmvq` warp dot for the non-K-quant expert types (see `q4_moe_upq_nat_f32`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn q4_moe_down_q_nat_f32(
+    out: *mut f32,
+    ma: *const u8,
+    mid: *const f32,
+    ids: *const u32,
+    wts: *const f32,
+    dptrs: *const u64,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+    ty: u32,
+) {
+    q4_moe_down_q_impl::<true>(out, ma, mid, ids, wts, dptrs, n_in, h, top_k, ty);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q4_moe_down_q_impl<const NAT: bool>(
     out: *mut f32,
     ma: *const u8,
     mid: *const f32,
@@ -2054,7 +2127,7 @@ pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
         } else {
             un!(j < 4 => {
                 if coef[j] != 0.0 {
-                    total += if super::mmvq::dot_row_native(ty, n_in) {
+                    total += if NAT && super::mmvq::dot_row_native(ty, n_in) {
                         super::mmvq::dot_row_warp(ty, rows[j], ma.add(pairs[j] * (n_in as usize / 32) * 40), n_in, lane)
                     } else {
                         row_dot(rows[j], mid.add(pairs[j] * n_in as usize), n_in, ty, lane)
