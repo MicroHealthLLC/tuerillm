@@ -1236,6 +1236,7 @@ impl SeqState {
             } else if let Some(pos_idx) = self.snapshots.iter().rposition(|(pos, _)| *pos == new_len) {
                 self.recurrent = self.snapshots[pos_idx].1.clone();
                 self.snapshots.truncate(pos_idx + 1);
+                self.recurrent_gpu_ahead = false;
             } else if self.recurrent_gpu_ahead {
                 // The GPU restores this position from its own snapshot ring; the host copy is not used.
                 self.recurrent = initial_recurrent.to_vec();
