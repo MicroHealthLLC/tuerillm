@@ -1455,6 +1455,288 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_g_f32(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Shared-memory staged grouped NVFP4 kernels (decode). A block `cp.async`-copies its whole weight tile (contiguous
+// GGUF rows, every byte in flight at once) into shared memory, then runs the same dp4a math from there. This keeps
+// the DRAM queue full independent of the per-lane load/compute interleave of [`nv_dot_g`].
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u32_i(a: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("ld.shared.u32 {r}, [{a}];", r = out(reg32) r, a = in(reg32) a, options(nostack));
+    r
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn lds_u8_i(a: u32) -> u32 {
+    let r: u32;
+    core::arch::asm!("{{ .reg .u16 h; ld.shared.u8 h, [{a}]; cvt.u32.u16 {r}, h; }}", r = out(reg32) r, a = in(reg32) a, options(nostack));
+    r
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async8_i(dst: u32, src: usize) {
+    core::arch::asm!("cp.async.ca.shared.global [{d}], [{s}], 8;", d = in(reg32) dst, s = in(reg64) src, options(nostack));
+}
+
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn cp_async_wait_all_i() {
+    core::arch::asm!("cp.async.commit_group;", "cp.async.wait_all;", options(nostack));
+}
+
+/// [`nv_dot_g`] with the four weight rows read from shared memory (`rows[r]` = shared byte address).
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn nv_dot_gs(
+    rows: [u32; 4],
+    xq: [*const u8; 4],
+    xd: [*const f32; 4],
+    nt: u32,
+    n_in: u32,
+    lane: u32,
+) -> [f32; 16] {
+    let nsb = n_in / 16;
+    let mut acc = [0.0f32; 16];
+    let mut base = lane;
+    while base < nsb {
+        let mut sc = [[0u32; U]; 4];
+        let mut w0 = [[0u32; U]; 4];
+        let mut w1 = [[0u32; U]; 4];
+        let mut valid = [false; U];
+        let mut idxs = [0u32; U];
+        un!(u < U => {
+            let idx = base + 32 * u as u32;
+            valid[u] = idx < nsb;
+            idxs[u] = if idx < nsb { idx } else { base };
+        });
+        un!(r < 4 => {
+            un!(u < U => {
+                let idx = idxs[u];
+                let b = rows[r] + (idx >> 2) * 36;
+                let s = idx & 3;
+                sc[r][u] = lds_u8_i(b + s);
+                let q = b + 4 + s * 8;
+                w0[r][u] = lds_u32_i(q);
+                w1[r][u] = lds_u32_i(q + 4);
+            });
+        });
+        un!(u < U => {
+            if valid[u] {
+                let idx = idxs[u] as usize;
+                let mut l0 = [0u32; 4];
+                let mut l1 = [0u32; 4];
+                let mut h0 = [0u32; 4];
+                let mut h1 = [0u32; 4];
+                let mut sf = [0.0f32; 4];
+                un!(r < 4 => {
+                    let (a, b) = fp4_expand(w0[r][u]);
+                    let (c, d) = fp4_expand(w1[r][u]);
+                    l0[r] = a;
+                    h0[r] = b;
+                    l1[r] = c;
+                    h1[r] = d;
+                    sf[r] = math::ue4m3_half(sc[r][u] as u8);
+                });
+                un!(j < 4 => {
+                    if (j as u32) < nt {
+                        let x = ldg_u32x4(xq[j].add(idx * 16));
+                        let dx = *xd[j].add(idx);
+                        un!(r < 4 => {
+                            let mut t = dp4a(x[0], l0[r], 0);
+                            t = dp4a(x[1], l1[r], t);
+                            t = dp4a(x[2], h0[r], t);
+                            t = dp4a(x[3], h1[r], t);
+                            acc[j * 4 + r] += t as f32 * (sf[r] * dx);
+                        });
+                    }
+                });
+            }
+        });
+        base += 32 * U as u32;
+    }
+    acc
+}
+
+/// Copy `n_rows` rows of `rb` bytes (`rb % 8 == 0`) into shared memory at `dst + r * rb`: with `extra_off == 0` the
+/// rows are `first..` (clamped to `last`); otherwise the first half are `first..` and the second half
+/// `extra_off + first..` (gate / up halves). All `nthr` threads of the block participate.
+#[cfg(feature = "mma")]
+#[inline(always)]
+unsafe fn stage_rows(
+    dst: u32,
+    base: *const u8,
+    rb: u32,
+    first: u32,
+    last: u32,
+    n_rows: u32,
+    extra_off: u32,
+    t: u32,
+    nthr: u32,
+) {
+    let cpr = rb / 8;
+    let total = n_rows * cpr;
+    let half = if extra_off == 0 { n_rows } else { n_rows / 2 };
+    let mut c = t;
+    while c < total {
+        let r = c / cpr;
+        let k = c - r * cpr;
+        let (grp, lr) = if r < half { (0, r) } else { (extra_off, r - half) };
+        let mut row = first + lr;
+        if row > last {
+            row = last;
+        }
+        let row = row + grp;
+        cp_async8_i(dst + r * rb + k * 8, base.add(row as usize * rb as usize + k as usize * 8) as usize);
+        c += nthr;
+    }
+}
+
+/// Shared-memory staged [`ink_moe_up_g_f32`] for NVFP4 (row bytes * 16 <= 20.7 KB): grid `(ceil(n_ff / 8), n_slots)`,
+/// block 128 (4 warps x 2 intermediate rows).
+#[cfg(feature = "mma")]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_up_s_f32(
+    mid: *mut f32,
+    xq: *const u8,
+    xd: *const f32,
+    sorted: *const u32,
+    offs: *const u32,
+    counts: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let slot = _block_idx_y() as u32;
+    if slot >= *n_active {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let ff0 = _block_idx_x() as u32 * 8;
+    let e = *active.add(slot as usize) as usize;
+    let cnt = *counts.add(e);
+    let off = *offs.add(e);
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = math::gguf_row_bytes(n_in as usize, 44) as u32;
+    let smem: u32;
+    core::arch::asm!(".shared .align 16 .b8 ink_up_s_smem[20736];", "mov.u32 {0}, ink_up_s_smem;", out(reg32) smem);
+    // tile: 8 gate rows then 8 up rows
+    stage_rows(smem, base, rb, ff0, n_ff - 1, 16, n_ff, t, 128);
+    cp_async_wait_all_i();
+    _syncthreads();
+    let lw = (t >> 5) * 2;
+    let i0 = ff0 + lw;
+    if i0 >= n_ff {
+        return;
+    }
+    let i1 = if i0 + 1 < n_ff { i0 + 1 } else { i0 };
+    let rows = [smem + lw * rb, smem + (8 + lw) * rb, smem + (lw + 1) * rb, smem + (8 + lw + 1) * rb];
+    let v = (lane >> 1) & 15;
+    let (jj, ifl, upf) = (v >> 2, (v >> 1) & 1, v & 1);
+    let mut g = 0u32;
+    while g < cnt {
+        let nt = if cnt - g < 4 { cnt - g } else { 4 };
+        let mut pr = [0u32; 4];
+        let mut xs = [core::ptr::null::<u8>(); 4];
+        let mut ds = [core::ptr::null::<f32>(); 4];
+        un!(j < 4 => {
+            let p = if (j as u32) < nt { *sorted.add((off + g) as usize + j) } else { *sorted.add(off as usize + g as usize) };
+            pr[j] = p;
+            let tok = (p / top_k) as usize;
+            xs[j] = xq.add(tok * n_in as usize);
+            ds[j] = xd.add(tok * (n_in as usize / 16));
+        });
+        let acc = nv_dot_gs(rows, xs, ds, nt, n_in, lane);
+        let val = reduce16(acc, lane);
+        let partner = shfl_xor_f(val, 2);
+        if upf == 0 && lane & 1 == 0 && jj < nt && (ifl == 0 || i1 != i0) {
+            let (gv, uv0) = (val * s, partner * s);
+            let act = beta * fast_tanhf(gv / beta) * math::sigmoid_one(gv);
+            let uv = if lin_beta > 0.0 { lin_beta * fast_tanhf(uv0 / lin_beta) } else { uv0 };
+            *mid.add(sel4(pr, jj) as usize * n_ff as usize + (i0 + ifl) as usize) = act * uv;
+        }
+        g += 4;
+    }
+}
+
+/// Shared-memory staged [`ink_moe_down_g_f32`] for NVFP4: grid `(ceil(h / 16), n_slots)`, block 128 (warp = 4 rows).
+#[cfg(feature = "mma")]
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_s_f32(
+    y: *mut f32,
+    mq: *const u8,
+    md: *const f32,
+    sorted: *const u32,
+    offs: *const u32,
+    counts: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+) {
+    let slot = _block_idx_y() as u32;
+    if slot >= *n_active {
+        return;
+    }
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let rb0 = _block_idx_x() as u32 * 16;
+    let e = *active.add(slot as usize) as usize;
+    let cnt = *counts.add(e);
+    let off = *offs.add(e);
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = math::gguf_row_bytes(n_in as usize, 44) as u32;
+    let smem: u32;
+    core::arch::asm!(".shared .align 16 .b8 ink_dn_s_smem[10368];", "mov.u32 {0}, ink_dn_s_smem;", out(reg32) smem);
+    stage_rows(smem, base, rb, rb0, h - 1, 16, 0, t, 128);
+    cp_async_wait_all_i();
+    _syncthreads();
+    let lw = (t >> 5) * 4;
+    let r0 = rb0 + lw;
+    if r0 >= h {
+        return;
+    }
+    let rows = [smem + lw * rb, smem + (lw + 1) * rb, smem + (lw + 2) * rb, smem + (lw + 3) * rb];
+    let v = (lane >> 1) & 15;
+    let (jj, rr) = (v >> 2, v & 3);
+    let mut g = 0u32;
+    while g < cnt {
+        let nt = if cnt - g < 4 { cnt - g } else { 4 };
+        let mut pr = [0u32; 4];
+        let mut xs = [core::ptr::null::<u8>(); 4];
+        let mut ds = [core::ptr::null::<f32>(); 4];
+        un!(j < 4 => {
+            let p = if (j as u32) < nt { *sorted.add((off + g) as usize + j) } else { *sorted.add(off as usize + g as usize) };
+            pr[j] = p;
+            xs[j] = mq.add(p as usize * n_in as usize);
+            ds[j] = md.add(p as usize * (n_in as usize / 16));
+        });
+        let acc = nv_dot_gs(rows, xs, ds, nt, n_in, lane);
+        let val = reduce16(acc, lane);
+        if lane & 1 == 0 && jj < nt && r0 + rr < h {
+            let p = sel4(pr, jj) as usize;
+            *y.add(p * h as usize + (r0 + rr) as usize) = val * s * *wts.add(p);
+        }
+        g += 4;
+    }
+}
+
 /// `out[tok, j] = sum_k y[tok * top_k + k, j]`. Grid `(ceil(h / 256), m)`, block 256.
 #[no_mangle]
 pub unsafe extern "ptx-kernel" fn ink_moe_sum_f32(out: *mut f32, y: *const f32, top_k: u32, h: u32) {
@@ -1537,6 +1819,7 @@ pub unsafe extern "ptx-kernel" fn ink_attn_dec_f32(
         out(reg64) sm,
     );
     let sl = sm.add(4 * 32) as *mut u32; // [32] slots
+    let pb = sm.add(4 * 32 + 32); // [4][32] softmax weights
     let item = *tok_item.add(tok as usize) as usize;
     let pos = *tok_pos.add(tok as usize) as usize;
     let win = window as usize;
@@ -1596,6 +1879,7 @@ pub unsafe extern "ptx-kernel" fn ink_attn_dec_f32(
             i += 4;
         }
         _syncthreads();
+        // Softmax weights for the tile: thread `i < nk` owns key `i` per head (one expf per key and head).
         un!(h < 4 => {
             if (h as u32) < g {
                 let mut tmax = -3.0e38f32;
@@ -1609,21 +1893,38 @@ pub unsafe extern "ptx-kernel" fn ink_attn_dec_f32(
                 }
                 let m_new = if tmax > m_run[h] { tmax } else { m_run[h] };
                 let corr = math::expf(m_run[h] - m_new);
-                let mut a = acc[h] * corr;
-                let mut l = l_run[h] * corr;
-                i = 0;
-                while i < nk {
-                    let p = math::expf(*sm.add(h * 32 + i as usize) - m_new);
-                    l += p;
-                    let v = math::read_kv_elem(v_pool, *sl.add(i as usize) as usize * kv_dim + kvh as usize * 128 + t as usize, kv_dtype);
-                    a += p * v;
-                    i += 1;
-                }
-                acc[h] = a;
-                l_run[h] = l;
+                acc[h] *= corr;
+                l_run[h] *= corr;
                 m_run[h] = m_new;
+                if t < nk {
+                    *pb.add(h * 32 + t as usize) = math::expf(*sm.add(h * 32 + t as usize) - m_new);
+                }
             }
         });
+        _syncthreads();
+        // V is read once per key and shared by all GQA heads.
+        let mut i = 0u32;
+        while i < nk {
+            let n4 = if nk - i < 4 { nk - i } else { 4 };
+            let mut vv = [0.0f32; 4];
+            un!(u < 4 => {
+                if (u as u32) < n4 {
+                    vv[u] = math::read_kv_elem(v_pool, *sl.add((i + u as u32) as usize) as usize * kv_dim + kvh as usize * 128 + t as usize, kv_dtype);
+                }
+            });
+            un!(h < 4 => {
+                if (h as u32) < g {
+                    un!(u < 4 => {
+                        if (u as u32) < n4 {
+                            let p = *pb.add(h * 32 + (i + u as u32) as usize);
+                            acc[h] += p * vv[u];
+                            l_run[h] += p;
+                        }
+                    });
+                }
+            });
+            i += 4;
+        }
         _syncthreads();
         base += AD_TILE as usize;
     }

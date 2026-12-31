@@ -370,6 +370,7 @@ pub struct InkKernels {
     /// Expert-grouped decode kernels (NVFP4): up+SiTU, down (per-pair rows), per-token sum.
     moe_up_g: CudaFunction,
     moe_down_g: CudaFunction,
+    moe_s: Option<(CudaFunction, CudaFunction)>,
     moe_sum: CudaFunction,
     gs: RefCell<GroupScratch>,
     attn_dec: CudaFunction,
@@ -464,6 +465,9 @@ impl InkKernels {
             qm: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
             moe_up_g: f("ink_moe_up_g_f32")?,
             moe_down_g: f("ink_moe_down_g_f32")?,
+            moe_s: m80.as_ref().and_then(|m| {
+                Some((m.load_function("ink_moe_up_s_f32").ok()?, m.load_function("ink_moe_down_s_f32").ok()?))
+            }),
             moe_sum: f("ink_moe_sum_f32")?,
             attn_dec: f("ink_attn_dec_f32")?,
             attn_merge: f(if std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1") {
@@ -777,6 +781,15 @@ impl InkKernels {
             && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
     }
 
+    /// Whether the shared-memory staged NVFP4 grouped kernels apply (whole 16-row tile in 20.7 KB of shared memory).
+    fn smem_ok(&self, ty: GgmlType, n_in: u32) -> bool {
+        self.moe_s.is_some()
+            && ty == GgmlType::NVFP4
+            && n_in % 128 == 0
+            && (n_in / 64 * 36) * 16 <= 20736
+            && !std::env::var("TLLM_INK_NO_SMEM").is_ok_and(|v| v == "1")
+    }
+
     /// Sort the `(token, expert)` pairs by expert (`moe_mmvq_align`) into the grouped scratch.
     fn group(&self, ids: &CudaSlice<u32>, pairs: u32, n_exp: u32) -> Result<()> {
         let mut g = self.gs.borrow_mut();
@@ -829,19 +842,32 @@ impl InkKernels {
             if self.grouped_ok(ex, n_in, pairs, top_k) {
                 self.group(ids, pairs, ex.w.len() as u32)?;
                 let g = self.gs.borrow();
-                let mut lb = self.s.launch_builder(&self.moe_up_g);
+                let smem = self.smem_ok(ex.ty(), n_in);
+                let mut lb = self.s.launch_builder(match &self.moe_s {
+                    Some(f) if smem => &f.0,
+                    _ => &self.moe_up_g,
+                });
                 lb.arg(mid).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
                 lb.arg(&g.n_active).arg(&ex.ptrs);
                 match &ex.scale_dev {
                     Some(sc) => lb.arg(sc),
                     None => lb.arg(&null),
                 };
-                lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
+                lb.arg(&n_in).arg(&n_ff);
+                lb.arg(&top_k);
+                if !smem {
+                    lb.arg(&ty);
+                }
+                lb.arg(&beta).arg(&lin_beta);
                 let slots = pairs.min(ex.w.len() as u32);
-                let cfg = LaunchConfig {
-                    grid_dim: (n_ff.div_ceil(16), slots, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
+                let cfg = if smem {
+                    LaunchConfig { grid_dim: (n_ff.div_ceil(8), slots, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+                } else {
+                    LaunchConfig {
+                        grid_dim: (n_ff.div_ceil(16), slots, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    }
                 };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
@@ -900,17 +926,27 @@ impl InkKernels {
                 self.group(ids, m * top_k, ex.w.len() as u32)?;
                 let mut g = self.gs.borrow_mut();
                 let g = &mut *g;
-                let mut lb = self.s.launch_builder(&self.moe_down_g);
+                let smem = self.smem_ok(ex.ty(), n_in) && (n_in / 64 * 36) * 16 <= 10368;
+                let mut lb = self.s.launch_builder(match &self.moe_s {
+                    Some(f) if smem => &f.1,
+                    _ => &self.moe_down_g,
+                });
                 lb.arg(&mut g.y).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
                 lb.arg(&g.n_active).arg(wts).arg(&ex.ptrs);
                 match &ex.scale_dev {
                     Some(sc) => lb.arg(sc),
                     None => lb.arg(&null),
                 };
-                lb.arg(&n_in).arg(&h).arg(&ty);
+                lb.arg(&n_in).arg(&h);
+                if !smem {
+                    lb.arg(&ty);
+                }
                 let slots = (m * top_k).min(ex.w.len() as u32);
-                let cfg =
-                    LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let cfg = if smem {
+                    LaunchConfig { grid_dim: (h.div_ceil(16), slots, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+                } else {
+                    LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
+                };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 let mut lb = self.s.launch_builder(&self.moe_sum);
@@ -4384,8 +4420,8 @@ mod tests {
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
             ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w }
         };
-        ik.reserve_q(16 * h, 16 * top_k * n_ff).unwrap();
-        ik.reserve_g(16 * top_k, h).unwrap();
+        ik.reserve_q(32 * h, 32 * top_k * n_ff).unwrap();
+        ik.reserve_g(32 * top_k, h).unwrap();
         let gu = mkset(2 * n_ff, h, &mut rnd);
         let dn = mkset(h, n_ff, &mut rnd);
         let timeit = |name: &str, bytes: f64, f: &mut dyn FnMut(usize)| {
@@ -4405,9 +4441,19 @@ mod tests {
             let us = e0.elapsed_ms(&e1).unwrap() as f64 * 1000.0 / n as f64;
             eprintln!("BENCH {name:<34} {us:8.1} us  {:6.0} GB/s", bytes / us / 1e3);
         };
-        for m in [1usize, 16] {
+        for m in [1usize, 4, 16, 32] {
             let pairs = m * top_k;
-            let ids_h: Vec<u32> = (0..pairs).map(|_| rnd() % n_exp as u32).collect();
+            let mut ids_h: Vec<u32> = Vec::with_capacity(pairs);
+            for _ in 0..m {
+                let mut row: Vec<u32> = Vec::new();
+                while row.len() < top_k {
+                    let e = rnd() % n_exp as u32;
+                    if !row.contains(&e) {
+                        row.push(e);
+                    }
+                }
+                ids_h.extend(row);
+            }
             let ids = s.clone_htod(&ids_h).unwrap();
             let wts = s.clone_htod(&vec![0.125f32; pairs]).unwrap();
             let x = s.clone_htod(&(0..m * h).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<f32>>()).unwrap();
