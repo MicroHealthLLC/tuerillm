@@ -59,6 +59,9 @@ fn is_quant_token(t: &str) -> bool {
 /// Extract the quant tag (e.g. `UD-Q4_K_XL`, `Q8_0`, `BF16`) from a repo path, if any.
 pub fn quant_tag(path: &str) -> Option<String> {
     let (stem, _) = split_shard(strip_gguf(basename(path)));
+    if let Some(bpw) = bpw_tag(stem) {
+        return Some(bpw);
+    }
     let toks: Vec<&str> = stem.split(['-', '.']).collect();
     for i in (0..toks.len()).rev() {
         if is_quant_token(toks[i]) {
@@ -69,6 +72,26 @@ pub fn quant_tag(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Ora-style mixed-type builds are named by their average bits per weight (`...-Ora-3.1bpw`): the tag is
+/// `3.1bpw`.
+fn bpw_tag(stem: &str) -> Option<String> {
+    let b = stem.as_bytes();
+    let n = b.len();
+    if n < 6 || !stem.to_ascii_lowercase().ends_with("bpw") {
+        return None;
+    }
+    // Walk back over `<digits>.<digits>` before the trailing `bpw`.
+    let mut i = n - 3;
+    while i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.') {
+        i -= 1;
+    }
+    let num = &stem[i..n - 3];
+    let ok = num.split_once('.').is_some_and(|(a, f)| {
+        !a.is_empty() && !f.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && f.bytes().all(|c| c.is_ascii_digit())
+    });
+    (ok && (i == 0 || matches!(b[i - 1], b'-' | b'_'))).then(|| format!("{num}bpw"))
 }
 
 fn strip_ud(tag: &str) -> String {
@@ -134,7 +157,7 @@ fn classify(path: &str) -> Kind {
         Kind::Mmproj
     } else if has("mtp") {
         Kind::Mtp
-    } else if has("dflash") {
+    } else if has("dflash") || has("dspark") {
         Kind::Dflash
     } else {
         Kind::Main
@@ -566,7 +589,46 @@ mod tests {
     }
 
     #[test]
+    fn ora_bpw_layout() {
+        let l = listing(&[
+            "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+            "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        ]);
+        let mut r = ModelRef::parse("oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF:3.1bpw").unwrap();
+        r.quant = Some("3.1bpw".into());
+        let res = resolve_listing_ex(&r, &l, true, false).unwrap();
+        assert_eq!(res.quant, "3.1bpw");
+        assert_eq!(res.files.len(), 1);
+        assert!(res.files[0].path.ends_with("Ora-3.1bpw.gguf"));
+        assert!(res.draft.as_ref().unwrap().path.starts_with("dflash-"));
+
+        let l = listing(&[
+            "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf",
+            "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf",
+            "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        ]);
+        let mut r = ModelRef::parse("oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw").unwrap();
+        r.quant = Some("3.5bpw".into());
+        let res = resolve_listing_ex(&r, &l, true, false).unwrap();
+        assert_eq!(res.files.len(), 2);
+        assert!(res.files[1].path.ends_with("3.5bpw-00002-of-00002.gguf"));
+
+        let l = listing(&["Inkling-2-Mini-Ora-2.4bpw.gguf", "dspark-Inkling-2-Mini-Q8_0.gguf"]);
+        let mut r = ModelRef::parse("oracomputing/Inkling-2-Mini-Ora-GGUF:2.4bpw").unwrap();
+        r.quant = Some("2.4bpw".into());
+        let res = resolve_listing_ex(&r, &l, true, false).unwrap();
+        assert_eq!(res.files.len(), 1);
+        assert!(res.draft.as_ref().unwrap().path.starts_with("dspark-"));
+        assert_eq!(quant_tag("dspark-Inkling-2-Mini-Q8_0.gguf").unwrap(), "Q8_0");
+    }
+
+    #[test]
     fn quant_tags() {
+        assert_eq!(quant_tag("Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf").unwrap(), "2.5bpw");
+        assert_eq!(quant_tag("Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf").unwrap(), "3.5bpw");
         assert_eq!(quant_tag(&format!("{N}-UD-Q8_K_XL.gguf")).unwrap(), "UD-Q8_K_XL");
         assert_eq!(quant_tag(&format!("UD-Q4_K_XL/{N}-UD-Q4_K_XL-00001-of-00002.gguf")).unwrap(), "UD-Q4_K_XL");
         assert_eq!(quant_tag(&format!("{N}-Q8_0.gguf")).unwrap(), "Q8_0");

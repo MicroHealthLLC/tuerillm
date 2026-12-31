@@ -78,12 +78,70 @@ pub struct ModelPack {
     pub min_ram_gb: u32,
     /// Relative quality ranking (`1..=100`) used when picking among packs in the same tier.
     pub quality: u8,
+    /// Exact files this pack downloads (empty for legacy packs that rely on the hub's own resolution). Names and
+    /// byte sizes are verified against the Hugging Face API; `pull` prints them before downloading.
+    pub files: &'static [PackFile],
+    /// VRAM taken by the speculative drafter (GiB), counted in the fit when the pack ships one.
+    pub drafter_gb: f32,
+    /// Host RAM taken by a memory-mapped side table (GiB), e.g. the Qwen4 n-gram table; excluded from VRAM.
+    pub ram_extra_gb: f32,
+}
+
+/// One file of a [`ModelPack`] download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PackFile {
+    /// File name inside the repo.
+    pub name: &'static str,
+    /// Exact size in bytes (Hugging Face LFS size).
+    pub bytes: u64,
+    pub role: PackFileRole,
+}
+
+/// What a [`PackFile`] is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackFileRole {
+    /// The model weights (a split model's first shard, which the loader opens).
+    Weights,
+    /// A split shard that holds the n-gram table (stays in system RAM, one lookup per token).
+    NgramTable,
+    /// Speculative-decoding drafter (DFlash-2 / dspark).
+    Drafter,
+}
+
+impl PackFileRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Weights => "weights",
+            Self::NgramTable => "n-gram table (system RAM)",
+            Self::Drafter => "drafter",
+        }
+    }
 }
 
 impl ModelPack {
     /// Full Hugging Face source ref (`owner/repo:quant`).
     pub fn source_ref(&self) -> String {
         format!("{}:{}", self.repo, self.quant)
+    }
+
+    /// Total bytes this pack downloads (exact when `files` is set, otherwise the approximate `size_gb`).
+    pub fn download_bytes(&self) -> u64 {
+        if self.files.is_empty() {
+            (self.size_gb as f64 * GIB) as u64
+        } else {
+            self.files.iter().map(|f| f.bytes).sum()
+        }
+    }
+
+    /// Total download in GiB.
+    pub fn download_gb(&self) -> f64 {
+        self.download_bytes() as f64 / GIB
+    }
+
+    /// GiB that must fit in VRAM: weights plus the drafter.
+    pub fn vram_weights_gb(&self) -> f64 {
+        self.size_gb as f64 + self.drafter_gb as f64
     }
 }
 
@@ -138,6 +196,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 4,
                 min_ram_gb: 8,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -147,6 +208,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 4,
                 min_ram_gb: 8,
                 quality: 82,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -156,6 +220,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 12,
                 quality: 96,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "LocalMaxxer 8 GB RAM / 4 GB VRAM entry tier — ultra-fast ~150 tok/s coding and chat",
@@ -178,8 +245,39 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         allowlisted_repos: &[
             "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
             "unsloth/Inkling-2-Mini-GGUF",
+            "oracomputing/Inkling-2-Mini-Ora-GGUF",
         ],
         packs: &[
+            ModelPack {
+                name: "2.4bpw",
+                repo: "oracomputing/Inkling-2-Mini-Ora-GGUF",
+                quant: "2.4bpw",
+                size_gb: 7.23,
+                min_vram_gb: 6,
+                min_ram_gb: 12,
+                quality: 77,
+                files: &[
+                    PackFile { name: "Inkling-2-Mini-Ora-2.4bpw.gguf", bytes: 7764270688, role: PackFileRole::Weights },
+                    PackFile { name: "dspark-Inkling-2-Mini-Q8_0.gguf", bytes: 404128384, role: PackFileRole::Drafter },
+                ],
+                drafter_gb: 0.38,
+                ram_extra_gb: 0.0,
+            },
+            ModelPack {
+                name: "2.6bpw",
+                repo: "oracomputing/Inkling-2-Mini-Ora-GGUF",
+                quant: "2.6bpw",
+                size_gb: 7.87,
+                min_vram_gb: 6,
+                min_ram_gb: 12,
+                quality: 80,
+                files: &[
+                    PackFile { name: "Inkling-2-Mini-Ora-2.6bpw.gguf", bytes: 8449059776, role: PackFileRole::Weights },
+                    PackFile { name: "dspark-Inkling-2-Mini-Q8_0.gguf", bytes: 404128384, role: PackFileRole::Drafter },
+                ],
+                drafter_gb: 0.38,
+                ram_extra_gb: 0.0,
+            },
             ModelPack {
                 name: "Q2_K_XL",
                 repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
@@ -188,6 +286,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 4,
                 min_ram_gb: 12,
                 quality: 74,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_S",
@@ -197,6 +298,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 4,
                 min_ram_gb: 12,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ4_XS",
@@ -206,6 +310,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -215,6 +322,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 20,
                 quality: 92,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q8_K_XL",
@@ -224,6 +334,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 28,
                 quality: 98,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "4–24 GiB GPU sweet-spot assistant with GSQ-RCO Q2_K_XL/IQ3_S and Unsloth UD-IQ4_XS/UD-Q4_K_XL/UD-Q8_K_XL GGUF packs",
@@ -243,8 +356,38 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         has_vision: false,
         has_speculative: false,
         macos_supported: true,
-        allowlisted_repos: &["ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"],
+        allowlisted_repos: &["ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "oracomputing/Qwen4-35B-A3B-Ora-GGUF"],
         packs: &[
+            ModelPack {
+                name: "2.6bpw",
+                repo: "oracomputing/Qwen4-35B-A3B-Ora-GGUF",
+                quant: "2.6bpw",
+                size_gb: 11.05,
+                min_vram_gb: 8,
+                min_ram_gb: 16,
+                quality: 80,
+                files: &[
+                    PackFile { name: "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf", bytes: 11868602656, role: PackFileRole::Weights },
+                    PackFile { name: "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf", bytes: 11520258240, role: PackFileRole::NgramTable },
+                ],
+                drafter_gb: 0.0,
+                ram_extra_gb: 10.73,
+            },
+            ModelPack {
+                name: "3.5bpw",
+                repo: "oracomputing/Qwen4-35B-A3B-Ora-GGUF",
+                quant: "3.5bpw",
+                size_gb: 14.42,
+                min_vram_gb: 10,
+                min_ram_gb: 20,
+                quality: 90,
+                files: &[
+                    PackFile { name: "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf", bytes: 15487172896, role: PackFileRole::Weights },
+                    PackFile { name: "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf", bytes: 11520258240, role: PackFileRole::NgramTable },
+                ],
+                drafter_gb: 0.0,
+                ram_extra_gb: 10.73,
+            },
             ModelPack {
                 name: "IQ2_S",
                 repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
@@ -253,6 +396,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 72,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q2_K_XL",
@@ -262,6 +408,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 76,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_XXS",
@@ -271,6 +420,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q3_K_XXS",
@@ -280,6 +432,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_S",
@@ -289,6 +444,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 84,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q3_K",
@@ -298,6 +456,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q3_K_XL",
@@ -307,6 +468,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 20,
                 quality: 90,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_S",
@@ -316,6 +480,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Strata & LocalMaxxer flagship — coding, tool calling & reasoning via the eight ISTA-DASLab GSQ-RCO GGUF builds (IQ2_S..Q4_K_S; Q3_K recommended) plus the shared n-gram table (BF16, or Q8_0 when disk is short)",
@@ -340,8 +507,39 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
             "unsloth/Muse-Glimmer-1.5-30B-GGUF",
             "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+            "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
         ],
         packs: &[
+            ModelPack {
+                name: "2.5bpw",
+                repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
+                quant: "2.5bpw",
+                size_gb: 8.27,
+                min_vram_gb: 8,
+                min_ram_gb: 16,
+                quality: 80,
+                files: &[
+                    PackFile { name: "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf", bytes: 8878616000, role: PackFileRole::Weights },
+                    PackFile { name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", bytes: 1883980192, role: PackFileRole::Drafter },
+                ],
+                drafter_gb: 1.76,
+                ram_extra_gb: 0.0,
+            },
+            ModelPack {
+                name: "3.1bpw",
+                repo: "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
+                quant: "3.1bpw",
+                size_gb: 10.0,
+                min_vram_gb: 8,
+                min_ram_gb: 16,
+                quality: 86,
+                files: &[
+                    PackFile { name: "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf", bytes: 10740545472, role: PackFileRole::Weights },
+                    PackFile { name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", bytes: 1883980192, role: PackFileRole::Drafter },
+                ],
+                drafter_gb: 1.76,
+                ram_extra_gb: 0.0,
+            },
             ModelPack {
                 name: "IQ2_XS",
                 repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
@@ -350,6 +548,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 74,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ2_S",
@@ -359,6 +560,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 77,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_XXS",
@@ -368,6 +572,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_S",
@@ -377,6 +584,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 16,
                 quality: 83,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -386,6 +596,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 90,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "INT4-Q4_K",
@@ -395,6 +608,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 91,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -404,6 +620,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 32,
                 quality: 99,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "1M-context multimodal reasoning flagship with lossless DFlash-2 speculative & Vision sidecars",
@@ -433,6 +652,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q6_K_XL",
@@ -442,6 +664,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 95,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -451,6 +676,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 99,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Strata 35B-A3B sparse MoE in Unsloth Dynamic Q4/Q6/Q8 precision",
@@ -480,6 +708,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 87,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q5_K_M",
@@ -489,6 +720,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 92,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q6_K",
@@ -498,6 +732,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 96,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -507,6 +744,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 99,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Strata Ornith 1.5 35B-A3B MoE tuned for coding and structured problem solving",
@@ -538,6 +778,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_M",
@@ -547,6 +790,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 24,
                 quality: 91,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q5_K_M",
@@ -556,6 +802,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -565,6 +814,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 99,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "NVIDIA Nemotron-3-Nano hybrid (23 Mamba-2 + 23 MoE + 6 attention layers), OpenMDW-1.1 licensed, strong agentic coding; bartowski GGUF quants",
@@ -595,6 +847,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 6,
                 min_ram_gb: 8,
                 quality: 95,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "BF16",
@@ -604,6 +859,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 10,
                 min_ram_gb: 16,
                 quality: 100,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "NVIDIA Dory2.0 4B looped reasoning model (14 input + 24 recurrent x4 loops + 14 output layers: Gated DeltaProduct, attention, relu^2 MLP), OpenMDW-1.1 licensed; loop count 1-4 per request (`loops`, `TLLM_LOOPS`, default 4), optional loop self-speculation",
@@ -637,6 +895,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 74,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q2_0",
@@ -646,6 +907,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 79,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ2_XS",
@@ -655,6 +919,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 81,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_XXS",
@@ -664,6 +931,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -673,6 +943,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 85,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_S",
@@ -682,6 +955,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -691,6 +967,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 96,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Strata Qwen3.8-Flash-Next & Coder specialist with verified GSQ-RCO and Unsloth GGUF packs",
@@ -720,6 +999,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 16,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -729,6 +1011,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 84,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ3_XXS",
@@ -738,6 +1023,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -747,6 +1035,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q8_K_XL",
@@ -756,6 +1047,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 64,
                 quality: 99,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Hybrid Gated-DeltaNet + DSA sparse attention + 512-expert MoE with MTP & Vision sidecars",
@@ -785,6 +1079,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ2_S",
@@ -794,6 +1091,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 84,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q2_K_XL",
@@ -803,6 +1103,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q3_K_S",
@@ -812,6 +1115,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 92,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_M",
@@ -821,6 +1127,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 64,
                 quality: 97,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Tencent Hy4-Flash high-capacity workstation MoE via verified GSQ-RCO and AngelSlim GGUF packs",
@@ -850,6 +1159,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ3_XXS",
@@ -859,6 +1171,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_M",
@@ -868,6 +1183,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 48,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q5_K_M",
@@ -877,6 +1195,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 64,
                 quality: 98,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Ling 3.2 Air long-horizon coding and reasoning MoE via verified bartowski GGUF packs",
@@ -909,6 +1230,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 32,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ1_M",
@@ -918,6 +1242,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "IQ2_XXS",
@@ -927,6 +1254,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 95,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_S",
@@ -936,6 +1266,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 64,
                 quality: 84,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_M",
@@ -945,6 +1278,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 90,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary:
@@ -975,6 +1311,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_M",
@@ -984,6 +1323,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 90,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q8_0",
@@ -993,6 +1335,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 40,
                 quality: 98,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri 30B-A3B agentic coding MoE (256K native context) via Unsloth GGUF",
@@ -1022,6 +1367,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 24,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ4_XS",
@@ -1031,6 +1379,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 32,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "Q4_K_M",
@@ -1040,6 +1391,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 92,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -1049,6 +1403,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 95,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri 80B-A3B 512-expert coding MoE (256K native context) via Unsloth Dynamic GGUF",
@@ -1078,6 +1435,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 8,
                 min_ram_gb: 32,
                 quality: 76,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_XXS",
@@ -1087,6 +1447,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 82,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -1096,6 +1459,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q4_K_XL",
@@ -1105,6 +1471,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri hybrid sparse/linear-attention multimodal MoE (mmproj vision sidecar) with NVMe streaming",
@@ -1134,6 +1503,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 32,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "MXFP4",
@@ -1143,6 +1515,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 92,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri Xiaomi MiMo-V2.6-Flash omnimodal MoE (RL & MOPD GGUF) with NVMe expert streaming",
@@ -1172,6 +1547,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_M",
@@ -1181,6 +1559,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 82,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_XXS",
@@ -1190,6 +1571,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 86,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_M",
@@ -1199,6 +1583,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 89,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri 744B-A40B DSA sparse-attention MoE (1M context) via Unsloth Dynamic GGUF",
@@ -1228,6 +1615,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_M",
@@ -1237,6 +1627,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 12,
                 min_ram_gb: 48,
                 quality: 84,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -1246,6 +1639,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 91,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_M",
@@ -1255,6 +1651,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri 744B-A40B agentic & terminal-coding MoE (1M context) via Unsloth Dynamic GGUF",
@@ -1284,6 +1683,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_M",
@@ -1293,6 +1695,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 64,
                 quality: 82,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_XXS",
@@ -1302,6 +1707,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 16,
                 min_ram_gb: 96,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -1311,6 +1719,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 128,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri 1T-A52B frontier MoE via Unsloth Dynamic GGUF with hierarchical NVMe expert streaming",
@@ -1339,6 +1750,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
             min_vram_gb: 16,
             min_ram_gb: 96,
             quality: 88,
+            files: &[],
+            drafter_gb: 0.0,
+            ram_extra_gb: 0.0,
         }],
         summary: "Colibri Xiaomi MiMo-V2.6-Pro 1.02T-A42B frontier MoE (RL & MOPD GGUF) with NVMe streaming",
     },
@@ -1367,6 +1781,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 128,
                 quality: 78,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ1_M",
@@ -1376,6 +1793,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 128,
                 quality: 83,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-IQ2_XXS",
@@ -1385,6 +1805,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 192,
                 quality: 88,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "UD-Q2_K_XL",
@@ -1394,6 +1817,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 32,
                 min_ram_gb: 256,
                 quality: 94,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri Moonshot Kimi-K3 2.8T-A104B sparse-attention multimodal MoE via Unsloth Dynamic GGUF",
@@ -1423,6 +1849,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 128,
                 quality: 80,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "KLX-IQ1_M",
@@ -1432,6 +1861,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 128,
                 quality: 85,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
             ModelPack {
                 name: "KLX-IQ2_XXS",
@@ -1441,6 +1873,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 min_vram_gb: 24,
                 min_ram_gb: 192,
                 quality: 90,
+                files: &[],
+                drafter_gb: 0.0,
+                ram_extra_gb: 0.0,
             },
         ],
         summary: "Colibri Moonshot Kimi-K3.1-Pro 2.8T-A104B multimodal MoE (KLX ultra-low-bit GGUF) for NVMe streaming",
@@ -1459,6 +1894,56 @@ pub fn find_desktop_model(id_or_alias: &str) -> Option<&'static DesktopModel> {
         return None;
     }
     DESKTOP_MODELS.iter().find(|m| m.id.eq_ignore_ascii_case(q) || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(q)))
+}
+
+/// Find the curated model and pack a resolved `owner/repo:quant` source ref points at.
+pub fn find_pack_by_ref(source_ref: &str) -> Option<(&'static DesktopModel, &'static ModelPack)> {
+    let (repo, quant) = source_ref.trim().split_once(':')?;
+    DESKTOP_MODELS.iter().find_map(|m| {
+        m.packs
+            .iter()
+            .find(|p| p.repo.eq_ignore_ascii_case(repo) && p.quant.eq_ignore_ascii_case(quant))
+            .map(|p| (m, p))
+    })
+}
+
+/// Decimal gigabytes, matching the sizes Hugging Face and the model cards print.
+pub fn fmt_gb(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / 1e9)
+}
+
+impl ModelPack {
+    /// One line per downloaded file plus a total, e.g.
+    /// `  Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf   10.74 GB  weights`. Empty for legacy packs without a file list.
+    pub fn download_lines(&self) -> Vec<String> {
+        let w = self.files.iter().map(|f| f.name.len()).max().unwrap_or(0);
+        let mut out: Vec<String> =
+            self.files.iter().map(|f| format!("{:<w$}  {:>9}  {}", f.name, fmt_gb(f.bytes), f.role.label())).collect();
+        if !self.files.is_empty() {
+            out.push(format!("{:<w$}  {:>9}  total download", "", fmt_gb(self.download_bytes())));
+        }
+        out
+    }
+
+    /// Compact one-line summary: `3.1bpw  2 files  11.6 GB (weights 10.74 GB + drafter 1.88 GB)`.
+    pub fn download_summary(&self) -> String {
+        if self.files.is_empty() {
+            return format!("{}  ~{:.1} GiB", self.name, self.size_gb);
+        }
+        let parts: Vec<String> = self
+            .files
+            .iter()
+            .map(|f| format!("{} {}", f.role.label().split(' ').next().unwrap_or(""), fmt_gb(f.bytes)))
+            .collect();
+        format!(
+            "{}  {} file{}  {}  ({})",
+            self.name,
+            self.files.len(),
+            if self.files.len() == 1 { "" } else { "s" },
+            fmt_gb(self.download_bytes()),
+            parts.join(" + ")
+        )
+    }
 }
 
 /// Extract the `<owner>/<repo>` pair from a Hugging Face reference such as
@@ -1575,11 +2060,12 @@ pub fn resolve_desktop_source(id_or_repo: &str, hw: &DesktopHardware) -> Result<
     if let Some((_base, req_pack)) = trimmed.split_once(':') {
         let req_pack = req_pack.trim();
         if !req_pack.is_empty() {
-            if let Some(pack) = model
-                .packs
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(req_pack) || p.quant.eq_ignore_ascii_case(req_pack))
-            {
+            let as_bpw = req_pack.parse::<f32>().is_ok().then(|| format!("{req_pack}bpw"));
+            if let Some(pack) = model.packs.iter().find(|p| {
+                p.name.eq_ignore_ascii_case(req_pack)
+                    || p.quant.eq_ignore_ascii_case(req_pack)
+                    || as_bpw.as_deref().is_some_and(|b| p.name.eq_ignore_ascii_case(b))
+            }) {
                 return Ok(pack.source_ref());
             }
             let avail: Vec<&str> = model.packs.iter().map(|p| p.name).collect();
@@ -2349,7 +2835,8 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
     let total_ram_gb = hw.total_ram_gb();
     let avail_ram_gb = hw.avail_ram_gb();
     let free_storage_gb = hw.free_storage_gb();
-    let size_gb = pack.size_gb as f64;
+    let size_gb = pack.vram_weights_gb();
+    let download_gb = pack.download_gb();
 
     if hw.os == "macos" && !model.macos_supported {
         return (
@@ -2379,14 +2866,14 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
         );
     }
 
-    if free_storage_gb < size_gb + STORAGE_MARGIN_GB {
+    if free_storage_gb < download_gb + STORAGE_MARGIN_GB {
         return (
             FitTier::InsufficientStorage,
             (size_gb + DISCRETE_VRAM_HEADROOM_GB) as f32,
             format!(
                 "needs {:.1} GiB free disk space ({:.1} GiB pack + {:.0} GiB margin), only {:.1} GiB free at {}",
-                size_gb + STORAGE_MARGIN_GB,
-                size_gb,
+                download_gb + STORAGE_MARGIN_GB,
+                download_gb,
                 STORAGE_MARGIN_GB,
                 free_storage_gb,
                 hw.cache_dir.display()
@@ -2396,7 +2883,7 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
 
     // 1. OptimalVram: fits wholly inside GPU VRAM or Apple Silicon unified memory.
     let optimal_fit = if unified {
-        total_ram_gb >= size_gb + UNIFIED_OS_HEADROOM_GB
+        total_ram_gb >= size_gb + pack.ram_extra_gb as f64 + UNIFIED_OS_HEADROOM_GB
     } else {
         vram_gb >= size_gb + DISCRETE_VRAM_HEADROOM_GB
     };
@@ -2417,7 +2904,8 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
     }
 
     // 2. TieredRamVram: hot layers/experts in VRAM + overflow experts in System RAM.
-    let tiered_pool_gb = if unified { avail_ram_gb } else { vram_gb + avail_ram_gb };
+    let ram_side_gb = pack.ram_extra_gb as f64;
+    let tiered_pool_gb = if unified { avail_ram_gb } else { vram_gb + avail_ram_gb } - ram_side_gb;
     if tiered_pool_gb >= size_gb + TIERED_OS_MARGIN_GB {
         let needed = size_gb + TIERED_OS_MARGIN_GB;
         return (
@@ -2441,6 +2929,11 @@ fn classify_pack(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -
             vram_gb, pack.name, size_gb, free_storage_gb, ram_budget_gb, overflow_gb
         ),
     )
+}
+
+/// Fit tier of one specific pack on `hw` (public wrapper for listings).
+pub fn classify_pack_for(hw: &DesktopHardware, model: &DesktopModel, pack: &ModelPack) -> (FitTier, f32, String) {
+    classify_pack(hw, model, pack)
 }
 
 fn pick_best_pack(hw: &DesktopHardware, model: &DesktopModel, packs: &[ModelPack]) -> Option<ModelPack> {
@@ -2499,7 +2992,7 @@ pub fn assess_fit(hw: &DesktopHardware, model: &DesktopModel) -> FitAssessment {
         model_label: model.label,
         tier,
         best_pack: Some(chosen),
-        download_gb: chosen.size_gb,
+        download_gb: chosen.download_gb() as f32,
         needed_ram_vram_gb,
         free_storage_gb: hw.free_storage_gb() as f32,
         recommended_offload,
@@ -2716,6 +3209,65 @@ mod tests {
         // DeepSeek-V4.1 is unsupported on macOS unified 16 GB.
         let ds = assess_fit(&hw, find_desktop_model("deepseek-v4.1-flash").unwrap());
         assert_eq!(ds.tier, FitTier::Incompatible);
+    }
+
+    #[test]
+    fn ora_variants_are_named_sized_and_resolvable() {
+        let hw = hw_24gb_gpu_64gb_ram();
+        // Explicit variant selection in `-hf repo:tag` style, with or without the `bpw` suffix.
+        assert_eq!(
+            resolve_desktop_source("glimmer:3.1bpw", &hw).unwrap(),
+            "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF:3.1bpw"
+        );
+        assert_eq!(
+            resolve_desktop_source("muse-glimmer-1.5-30b:2.5", &hw).unwrap(),
+            "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF:2.5bpw"
+        );
+        assert_eq!(resolve_desktop_source("qwen4:2.6bpw", &hw).unwrap(), "oracomputing/Qwen4-35B-A3B-Ora-GGUF:2.6bpw");
+        assert_eq!(
+            resolve_desktop_source("oracomputing/Inkling-2-Mini-Ora-GGUF:2.4bpw", &hw).unwrap(),
+            "oracomputing/Inkling-2-Mini-Ora-GGUF:2.4bpw"
+        );
+        assert_eq!(validate_desktop_source("oracomputing/Qwen4-35B-A3B-Ora-GGUF").unwrap().id, "qwen4-35b-a3b");
+        assert_eq!(validate_desktop_source("oracomputing/Inkling-2-Mini-Ora-GGUF").unwrap().id, "inkling-2-mini");
+
+        // Exact file names/sizes (verified against the Hugging Face API) and totals.
+        let (m, p) = find_pack_by_ref("oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw").unwrap();
+        assert_eq!(m.id, "qwen4-35b-a3b");
+        assert_eq!(p.files.len(), 2);
+        assert_eq!(p.files[0].name, "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf");
+        assert_eq!(p.files[1].role, PackFileRole::NgramTable);
+        assert_eq!(p.download_bytes(), 15_487_172_896 + 11_520_258_240);
+        assert!(p.ram_extra_gb > 10.0);
+        let (_, g) = find_pack_by_ref("oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF:2.5bpw").unwrap();
+        assert_eq!(g.download_bytes(), 8_878_616_000 + 1_883_980_192);
+        assert_eq!(g.files[1].role, PackFileRole::Drafter);
+        assert!(g.download_lines().last().unwrap().contains("10.76 GB"));
+        let (_, i) = find_pack_by_ref("oracomputing/Inkling-2-Mini-Ora-GGUF:2.6bpw").unwrap();
+        assert_eq!(i.download_bytes(), 8_449_059_776 + 404_128_384);
+        assert!(i.download_summary().starts_with("2.6bpw  2 files  8.85 GB"));
+    }
+
+    #[test]
+    fn ora_auto_pick_counts_drafter_vram_and_ram_table() {
+        let glim = find_desktop_model("glimmer").unwrap();
+        let ora: Vec<ModelPack> = glim.packs.iter().copied().filter(|p| p.repo.starts_with("oracomputing/")).collect();
+        // 12 GiB GPU: 3.1bpw (10.0) + drafter (1.76) + headroom does not fit, 2.5bpw (8.27 + 1.76) does.
+        let mut hw = hw_8gb_gpu_16gb_ram();
+        hw.gpus[0].vram_bytes = gib(12);
+        assert_eq!(classify_pack(&hw, glim, &ora[0]).0, FitTier::OptimalVram);
+        assert_eq!(pick_best_pack(&hw, glim, &ora).unwrap().name, "2.5bpw");
+        // 24 GiB GPU: the larger variant fits.
+        assert_eq!(pick_best_pack(&hw_24gb_gpu_64gb_ram(), glim, &ora).unwrap().name, "3.1bpw");
+
+        // Qwen4: the n-gram table is in RAM, not VRAM, but still counts against the tiered pool and the disk.
+        let q = find_desktop_model("qwen4").unwrap();
+        let qora: Vec<ModelPack> = q.packs.iter().copied().filter(|p| p.repo.starts_with("oracomputing/")).collect();
+        assert_eq!(pick_best_pack(&hw_24gb_gpu_64gb_ram(), q, &qora).unwrap().name, "3.5bpw");
+        let a = assess_fit(&hw_24gb_gpu_64gb_ram(), q);
+        assert!(a.download_gb > 0.0);
+        let p35 = qora.iter().find(|p| p.name == "3.5bpw").unwrap();
+        assert!((p35.download_gb() - 25.1).abs() < 0.2, "{}", p35.download_gb());
     }
 
     #[test]

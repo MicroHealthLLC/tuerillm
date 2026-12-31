@@ -1261,10 +1261,21 @@ pub(crate) async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &
         .iter()
         .map(|p| {
             let star = if p.name == rec_pack_name { " ★ recommended" } else { "" };
-            format!(
-                "{:<14}  {:>5.1} GiB  (min {} GiB VRAM / {} GiB RAM)  {}{}",
-                p.name, p.size_gb, p.min_vram_gb, p.min_ram_gb, p.repo, star
-            )
+            if p.files.is_empty() {
+                format!(
+                    "{:<14}  {:>5.1} GiB  (min {} GiB VRAM / {} GiB RAM)  {}{}",
+                    p.name, p.size_gb, p.min_vram_gb, p.min_ram_gb, p.repo, star
+                )
+            } else {
+                format!(
+                    "{}  (min {} GiB VRAM / {} GiB RAM)  {}{}",
+                    p.download_summary(),
+                    p.min_vram_gb,
+                    p.min_ram_gb,
+                    p.repo,
+                    star
+                )
+            }
         })
         .collect();
     let def_pack = model.packs.iter().position(|p| p.name == rec_pack_name).unwrap_or(0);
@@ -1278,9 +1289,19 @@ pub(crate) async fn browse_desktop_models(c: &mut Config, cfg_path: &Path, hw: &
     };
     let chosen_pack = &model.packs[pi];
     let source_ref = chosen_pack.source_ref();
+    commands::print_pack_plan(&source_ref);
 
     if !Confirm::with_theme(&theme())
-        .with_prompt(format!("Download {} ({:.1} GiB) and register in config?", source_ref, chosen_pack.size_gb))
+        .with_prompt(if chosen_pack.files.is_empty() {
+            format!("Download {} ({:.1} GiB) and register in config?", source_ref, chosen_pack.size_gb)
+        } else {
+            format!(
+                "Download {} ({} files, {}) and register in config?",
+                source_ref,
+                chosen_pack.files.len(),
+                tllm_core::desktop::fmt_gb(chosen_pack.download_bytes())
+            )
+        })
         .default(true)
         .interact()?
     {
@@ -1358,6 +1379,7 @@ pub(crate) async fn desktop_manual_pull(
         return Ok(());
     }
     let resolved = resolve_desktop_source(input, hw)?;
+    commands::print_pack_plan(&resolved);
     println!(
         "\n  Resolved: {} → {}  [{} · ~{:.1} GiB]",
         dm.label,
