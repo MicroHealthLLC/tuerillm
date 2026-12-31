@@ -209,14 +209,16 @@ impl GgmlType {
                 | TQ2_0
                 | MXFP4
                 | NVFP4
+                | IQ1S
+                | IQ1M
+                | IQ2XXS
+                | IQ2XS
+                | IQ2S
+                | IQ3XXS
+                | IQ3S
+                | Q1_0
+                | Q2_0
         )
-    }
-
-    /// True if the dense (non-MoE) GPU path runs this IQ1/IQ2/IQ3 type natively: decode `mmvq` (`dp4a`) GEMV
-    /// for `m <= 8`, `dequant_iq_bf16` + `gemm_pipe` tensor cores for prefill.
-    pub fn has_native_iq_kernel(self) -> bool {
-        use GgmlType::*;
-        matches!(self, IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ1S | IQ1M)
     }
 
     pub fn name(self) -> &'static str {

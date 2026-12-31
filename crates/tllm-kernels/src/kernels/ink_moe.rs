@@ -434,6 +434,99 @@ pub unsafe extern "ptx-kernel" fn ink_moe_down_f32(
     }
 }
 
+/// `ink_moe_up_f32` for the `mmvq` weight types (IQ1/IQ2/IQ3, Q2_K, Q3_K, IQ4_*, Q4_1, Q5_1, ...): the expert rows
+/// are dotted with the `ActQ8` activation `xa [tok, n_in / 32]` through `dp4a` instead of per-element f32 decode.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_up_mm_f32(
+    mid: *mut f32,
+    xa: *const u8,
+    ids: *const u32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    n_ff: u32,
+    top_k: u32,
+    ty: u32,
+    beta: f32,
+    lin_beta: f32,
+) {
+    let pair = _block_idx_y() as u32;
+    let tok = pair / top_k;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let i0 = _block_idx_x() as u32 * 16 + (t >> 5) * 2;
+    if i0 >= n_ff {
+        return;
+    }
+    let e = *ids.add(pair as usize) as usize;
+    let base = *eptrs.add(e) as *const u8;
+    let s = if escale.is_null() { 1.0 } else { *escale.add(e) };
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let xr = xa.add(tok as usize * (n_in as usize / 32) * 40);
+    let i1 = if i0 + 1 < n_ff { i0 + 1 } else { i0 };
+    let g0 = super::mmvq::dot_row_warp(ty, base.add(i0 as usize * rb), xr, n_in, lane);
+    let u0 = super::mmvq::dot_row_warp(ty, base.add((n_ff + i0) as usize * rb), xr, n_in, lane);
+    let g1 = super::mmvq::dot_row_warp(ty, base.add(i1 as usize * rb), xr, n_in, lane);
+    let u1 = super::mmvq::dot_row_warp(ty, base.add((n_ff + i1) as usize * rb), xr, n_in, lane);
+    if lane == 0 {
+        let o = mid.add(pair as usize * n_ff as usize);
+        let (g, u) = (g0 * s, u0 * s);
+        let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
+        let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+        *o.add(i0 as usize) = act * uv;
+        if i1 != i0 {
+            let (g, u) = (g1 * s, u1 * s);
+            let act = beta * math::libm_tanhf(g / beta) * math::sigmoid_one(g);
+            let uv = if lin_beta > 0.0 { lin_beta * math::libm_tanhf(u / lin_beta) } else { u };
+            *o.add(i1 as usize) = act * uv;
+        }
+    }
+}
+
+/// `ink_moe_down_f32` for the `mmvq` weight types over the `ActQ8` intermediate `ma [pair, n_in / 32]`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_moe_down_mm_f32(
+    out: *mut f32,
+    ma: *const u8,
+    ids: *const u32,
+    wts: *const f32,
+    eptrs: *const u64,
+    escale: *const f32,
+    n_in: u32,
+    h: u32,
+    top_k: u32,
+    ty: u32,
+) {
+    let tok = _block_idx_y() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let r = _block_idx_x() as u32 * 8 + (t >> 5);
+    if r >= h {
+        return;
+    }
+    let rb = math::gguf_row_bytes(n_in as usize, ty);
+    let mut total = 0.0f32;
+    let mut k = 0;
+    while k < top_k {
+        let pair = (tok * top_k + k) as usize;
+        let e = *ids.add(pair) as usize;
+        let base = *eptrs.add(e) as *const u8;
+        let d = super::mmvq::dot_row_warp(
+            ty,
+            base.add(r as usize * rb),
+            ma.add(pair * (n_in as usize / 32) * 40),
+            n_in,
+            lane,
+        );
+        let sc = if escale.is_null() { 1.0 } else { *escale.add(e) };
+        total += d * sc * *wts.add(pair);
+        k += 1;
+    }
+    if lane == 0 {
+        *out.add(tok as usize * h as usize + r as usize) = total;
+    }
+}
+
 /// Depth-attention mix with warp-shuffle reductions (same contract as `ink_mix_f32`, see `ink::k_mix`).
 /// Warp `w` scores states `w, w + 8, ...` (no block barriers per state); one barrier publishes the
 /// scores, thread 0 does the softmax over the few states, then every thread mixes its columns.

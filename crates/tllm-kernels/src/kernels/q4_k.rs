@@ -1362,7 +1362,13 @@ unsafe fn dot_rows_q<const NR: usize>(
     }
     let mut out = [0.0f32; NR];
     un!(r < NR => {
-        out[r] = if tys[r] == 10 || tys[r] == 11 { warp_sum(acc[r]) } else { row_dot(rows[r], x, n_in, tys[r], lane) };
+        out[r] = if tys[r] == 10 || tys[r] == 11 {
+            warp_sum(acc[r])
+        } else if super::mmvq::dot_row_native(tys[r], n_in) {
+            super::mmvq::dot_row_warp(tys[r], rows[r], xa, n_in, lane)
+        } else {
+            row_dot(rows[r], x, n_in, tys[r], lane)
+        };
     });
     out
 }
@@ -1484,7 +1490,11 @@ pub unsafe extern "ptx-kernel" fn q4_moe_down_q_f32(
         } else {
             un!(j < 4 => {
                 if coef[j] != 0.0 {
-                    total += row_dot(rows[j], mid.add(pairs[j] * n_in as usize), n_in, ty, lane) * coef[j];
+                    total += if super::mmvq::dot_row_native(ty, n_in) {
+                        super::mmvq::dot_row_warp(ty, rows[j], ma.add(pairs[j] * (n_in as usize / 32) * 40), n_in, lane)
+                    } else {
+                        row_dot(rows[j], mid.add(pairs[j] * n_in as usize), n_in, ty, lane)
+                    } * coef[j];
                 }
             });
         }
