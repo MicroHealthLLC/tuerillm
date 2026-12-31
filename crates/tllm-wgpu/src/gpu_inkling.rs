@@ -3769,7 +3769,12 @@ impl<'a, 'r> Gb<'a, 'r> {
         let off = *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_Q8").is_some());
         !off && match ty {
             GgmlType::Q8_0 => n_in.is_multiple_of(64) && self.d.ip.q8.is_some(),
-            GgmlType::BF16 => n_in.is_multiple_of(16) && self.d.ip.bf16.is_some(),
+            // Measured slower than the generic BF16 matvec on the A5000 (384 vs 548 GB/s): opt-in only.
+            GgmlType::BF16 => {
+                std::env::var_os("TLLM_WGPU_INK_BF16_MV").is_some()
+                    && n_in.is_multiple_of(16)
+                    && self.d.ip.bf16.is_some()
+            }
             _ => false,
         }
     }
