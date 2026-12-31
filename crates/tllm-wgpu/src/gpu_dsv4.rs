@@ -589,6 +589,11 @@ impl DsGpuDecoder {
         self.moe_hot.iter().filter(|&&h| h != usize::MAX).count()
     }
 
+    /// Smallest per-layer hot-slot count among split layers (0 when nothing is split).
+    pub(crate) fn arena_slots(&self) -> usize {
+        self.moe_hot.iter().copied().filter(|&h| h != usize::MAX).min().unwrap_or(0)
+    }
+
     pub(crate) fn expert_arena_stats(&self) -> crate::expert_arena::ExpertArenaStats {
         self.moe_cache.lock().map(|g| g.stats).unwrap_or_default()
     }
