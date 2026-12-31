@@ -30,7 +30,7 @@ use crate::nemochonk::{all_reduce_coop, nc_all_reduce, SyncCell};
 use crate::paged_kv::KvDtype;
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::{load_f32_vec, IsqMode, QuantWeight};
-use crate::tp::{TpEventBarrier, TpGroup};
+use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 
 pub struct MimoLoadOpts {
     /// Device ordinals of the TP/EP group (`1`, `2` or `4` GPUs).
@@ -356,6 +356,7 @@ fn local_heads(cfg: &Mimo2Config, il: usize, w: usize) -> (usize, usize) {
 fn expert_tables(
     g: &Gguf,
     s: &Arc<CudaStream>,
+    arena: &mut PinnedHostArena,
     cfg: &Mimo2Config,
     il: usize,
     e0: usize,
@@ -373,7 +374,12 @@ fn expert_tables(
         let per = t.ty.bytes_for(t.dims[0] * t.dims[1]);
         let raw = g.tensor_bytes(t)?;
         ensure!(raw.len() == per * n_exp, "{name}: unexpected byte size");
-        let slab = s.clone_htod(&raw[e0 * per..e1 * per])?;
+        let src = &raw[e0 * per..e1 * per];
+        // Stage through page-locked memory in 32 MiB pieces (pageable copies of mmap'd pages run at a fraction of PCIe).
+        let mut slab = s.alloc_zeros::<u8>(src.len().max(1))?;
+        for (i, c) in src.chunks(32 << 20).enumerate() {
+            arena.upload_async(s, c, &mut slab.slice_mut(i * (32 << 20)..i * (32 << 20) + c.len()))?;
+        }
         let base = {
             let (p, _g) = slab.device_ptr(s);
             p
@@ -467,6 +473,7 @@ impl MimoBackend {
             } else {
                 None
             };
+            let mut arena = PinnedHostArena::with_capacity(&ctxs[gi], 256 << 20);
             let mut layers = Vec::with_capacity(cfg.n_layers);
             for il in 0..cfg.n_layers {
                 let p = format!("blk.{il}");
@@ -500,7 +507,7 @@ impl MimoBackend {
                 let ffn = if g.has_tensor(&format!("{p}.ffn_gate_inp.weight")) {
                     let router = QuantWeight::load_2d(&g, &s, &format!("{p}.ffn_gate_inp.weight"), IsqMode::None)?;
                     let bias = load_f32_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?.0;
-                    let experts = expert_tables(&g, &s, &cfg, il, gi * per_rank, (gi + 1) * per_rank)?;
+                    let experts = expert_tables(&g, &s, &mut arena, &cfg, il, gi * per_rank, (gi + 1) * per_rank)?;
                     Ffn::Moe { router, bias, experts }
                 } else {
                     Ffn::Dense {
