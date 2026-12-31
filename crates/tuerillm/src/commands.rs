@@ -12,8 +12,9 @@ use tllm_core::autotune::{autotune, AutoTuneRecommendation, HostHardware, TunePr
 use tllm_core::catalog;
 use tllm_core::config::{default_write_path, write_atomic, Config, ModelEntry, RunMode};
 use tllm_core::desktop::{
-    assess_fit, desktop_models, find_desktop_model, recommend_models, resolve_desktop_source, validate_desktop_source,
-    ComputeBackend, DesktopGpu, DesktopHardware, DesktopModel, FitTier, GpuVendor as DesktopGpuVendor,
+    assess_fit, desktop_models, find_desktop_model, find_pack_by_ref, recommend_models, resolve_desktop_source,
+    validate_desktop_source, ComputeBackend, DesktopGpu, DesktopHardware, DesktopModel, FitTier,
+    GpuVendor as DesktopGpuVendor,
 };
 use tllm_core::gpu::{self, ComputeCap, GpuInfo};
 use tllm_core::planner::{self, PlanInput, Strategy};
@@ -269,6 +270,58 @@ pub(crate) fn print_desktop_models_table(hw: &DesktopHardware) {
     }
 }
 
+/// Print every pack that has an exact file list (name, files, total download) so the user sees what each
+/// `tuerillm desktop pull <id>:<variant>` will fetch.
+pub(crate) fn print_desktop_variants(hw: &DesktopHardware) {
+    let mut first = true;
+    for m in desktop_models() {
+        if !m.packs.iter().any(|p| !p.files.is_empty()) {
+            continue;
+        }
+        let best = assess_fit(hw, m).best_pack.map(|p| p.name);
+        if first {
+            println!("\nVariants with exact downloads (pull with `tuerillm desktop pull <model-id>:<variant>`):");
+            first = false;
+        }
+        for p in m.packs.iter().filter(|p| !p.files.is_empty()) {
+            let (tier, _, _) = tllm_core::desktop::classify_pack_for(hw, m, p);
+            let star = if Some(p.name) == best { "  <- auto-pick" } else { "" };
+            println!("  {}:{}  [{}]{}", m.id, p.download_summary(), fit_tier_badge(tier, false), star);
+            for l in p.download_lines() {
+                println!("      {l}");
+            }
+        }
+    }
+}
+
+/// Print the exact download plan of the pack `source_ref` resolves to (variant, files, sizes, total).
+pub(crate) fn print_pack_plan(source_ref: &str) {
+    if let Some((m, p)) = find_pack_by_ref(source_ref) {
+        if p.files.is_empty() {
+            return;
+        }
+        println!(
+            "Variant {} of {}: {} file(s), {} total",
+            p.name,
+            m.id,
+            p.files.len(),
+            tllm_core::desktop::fmt_gb(p.download_bytes())
+        );
+        for l in p.download_lines() {
+            println!("  {l}");
+        }
+        if p.ram_extra_gb > 0.0 {
+            println!(
+                "  (needs ~{:.1} GiB of system RAM for the n-gram table, looked up once per token)",
+                p.ram_extra_gb
+            );
+        }
+        if p.drafter_gb > 0.0 {
+            println!("  (drafter takes ~{:.2} GiB of VRAM when speculative decoding is on)", p.drafter_gb);
+        }
+    }
+}
+
 /// `tuerillm desktop status` / `tuerillm desktop hardware`
 pub fn desktop_status(explicit: Option<&Path>, as_json: bool) -> Result<()> {
     let c = Config::load(explicit)?.config;
@@ -323,8 +376,9 @@ pub fn desktop_models_cmd(explicit: Option<&Path>, as_json: bool) -> Result<()> 
         hw.free_storage_gb()
     );
     print_desktop_models_table(&hw);
+    print_desktop_variants(&hw);
     println!(
-        "\nPull any model:   tuerillm desktop pull <model-id>   (or <model-id>:<pack>, e.g. qwen4-35b-a3b:UD-IQ3_XXS)"
+        "\nPull any model:   tuerillm desktop pull <model-id>   (or <model-id>:<pack>, e.g. qwen4-35b-a3b:3.5bpw, glimmer:3.1bpw)"
     );
     println!("Serve for IDE:    tuerillm desktop serve <model-id>   (native OpenAI /v1/* API on 127.0.0.1:8080)");
     Ok(())
@@ -1524,15 +1578,35 @@ pub async fn pull(explicit: Option<&Path>, a: PullArgs) -> Result<()> {
             (a.model, a.allow_low_bit)
         }
     };
+    print_pack_plan(&source_ref);
     let h = hub(&c, allow_low_bit)?;
     let r = ModelRef::parse(&source_ref)?;
-    let res = h.resolve(&r).await?;
+    let mut res = h.resolve(&r).await?;
+    if let Some((_, pack)) = find_pack_by_ref(&source_ref).filter(|(_, p)| !p.files.is_empty()) {
+        // The catalog lists the exact download: check the live repo agrees (names and sizes), and skip the vision
+        // projector, which the desktop GPU graphs do not use.
+        res.mmproj = None;
+        let want: Vec<(&str, u64)> = pack.files.iter().map(|f| (f.name, f.bytes)).collect();
+        let have: Vec<(String, u64)> =
+            res.files.iter().chain(res.draft.iter()).map(|f| (f.path.clone(), f.size)).collect();
+        let ok = want.len() == have.len()
+            && want.iter().all(|(n, b)| have.iter().any(|(hn, hb)| hn.rsplit('/').next() == Some(*n) && hb == b));
+        if !ok {
+            bail!(
+                "Hugging Face lists different files for {source_ref} than the catalog (catalog: {want:?}, repo: {have:?}); \
+                 update the catalog before pulling"
+            );
+        }
+    }
     println!("{}  quant {}  ({} file(s), {})", res.model_ref, res.quant, res.files.len(), human(res.total_bytes()));
     if let Some(m) = &res.mmproj {
         println!("  vision projector: {}", m.path);
     }
     if let Some(d) = &res.draft {
-        println!("  draft / MTP head: {}", d.path);
+        println!("  draft / MTP head: {} ({})", d.path, human(d.size));
+    }
+    for f in &res.files {
+        println!("  file: {} ({})", f.path, human(f.size));
     }
     println!("  other variants: {}", res.variants.join(", "));
     if a.dry_run {
