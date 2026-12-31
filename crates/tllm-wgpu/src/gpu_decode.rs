@@ -3692,7 +3692,11 @@ impl GpuDecoder {
                             // candidates; the host fuses them with its priors.
                             let mut pred_meta: Vec<(usize, usize, usize, Vec<&String>)> = Vec::new();
                             let pm = m.min(PRED_ROWS);
-                            let pred_targets = self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).lookahead(il);
+                            let pred_targets = if m == 1 && crate::expert_arena::skip_decode_lookahead() {
+                                Vec::new()
+                            } else {
+                                self.moe_cache.lock().unwrap_or_else(|e| e.into_inner()).lookahead(il)
+                            };
                             for (il2, lead) in pred_targets {
                                 let DecodeFfn::Moe {
                                     router: router2,

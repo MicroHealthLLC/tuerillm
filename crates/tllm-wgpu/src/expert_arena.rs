@@ -849,6 +849,15 @@ fn warm_all_banks(gguf: &std::sync::Arc<tllm_gguf::Gguf>) {
     });
 }
 
+/// Decode steps skip the multi-layer prediction (extra router matvec + top-k per target and layer on the GPU, plan and
+/// early copies on the host) once the whole model sits in the page cache: a demand copy then costs one PCIe
+/// transfer and the prediction no longer hides any disk latency (`TLLM_EXPERT_DECODE_LOOKAHEAD=1` keeps it).
+pub(crate) fn skip_decode_lookahead() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*FORCE.get_or_init(|| std::env::var("TLLM_EXPERT_DECODE_LOOKAHEAD").is_ok_and(|v| v == "1"))
+        && ALL_WARM.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn prefetch_expert_inner(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
     if readahead_once(&inner.gguf) {
         warm_all_banks(&inner.gguf);
