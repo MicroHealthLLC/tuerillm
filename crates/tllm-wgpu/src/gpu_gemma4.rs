@@ -447,8 +447,7 @@ impl Gemma4GpuDecoder {
         let (mut rot_s, mut rot_g) = (0usize, 0usize);
         for (il, l) in desc.layers.iter().enumerate() {
             let (hd, nh, nkv) = (l.hd, l.n_head, l.n_kv);
-            let mut ok = hd >= 8
-                && hd <= G4_MAX_HD
+            let mut ok = (8..=G4_MAX_HD).contains(&hd)
                 && hd.is_multiple_of(8)
                 && nkv > 0
                 && nh.is_multiple_of(nkv)
@@ -1322,21 +1321,16 @@ impl Gb<'_, '_> {
             } else {
                 self.qkv(il, gs, &s.k, cos, sin)?;
             }
-            let skip = std::env::var("TLLM_G4_SKIP").unwrap_or_default();
-            if !skip.contains("attn") {
-                self.attention(il, gs)?;
-            }
+            self.attention(il, gs)?;
             self.matmul(&l.wo, &s.attn, &s.o, m)?;
             self.add_rms(&s.x, &s.o, &lb.post_attn, 1.0, Some((&lb.ffn_norm, &s.xn)))?;
-            if !skip.contains("ffn") {
-                self.ffn_act(&l.gate, &l.up)?;
-                self.matmul(&l.down, &s.dmid, &s.f, m)?;
-            }
+            self.ffn_act(&l.gate, &l.up)?;
+            self.matmul(&l.down, &s.dmid, &s.f, m)?;
             let next = Some(match d.layers.get(il + 1) {
                 Some(nb) => (&nb.attn_norm, &s.xn),
                 None => (&d.out_norm, &s.xn),
             });
-            if let (Some(p), Some(post), false) = (&l.ple, &lb.ple_post, skip.contains("ple")) {
+            if let (Some(p), Some(post)) = (&l.ple, &lb.ple_post) {
                 if self.ple_fused(il, p, post, &lb.post_ffn, l.out_scale, next)? {
                     let every = crate::gpu_decode::submit_every();
                     if m == 1 && every > 0 && (il + 1) % every == 0 && il + 1 < n_layers {
@@ -1479,5 +1473,37 @@ mod tests {
         let out = gpu.forward_step(&[item(seq, vec![6], n)], &[true]).unwrap();
         let tllm_core::engine::StepLogits::GreedyToken(t) = &out[0] else { panic!("greedy: {out:?}") };
         assert!(want[*t as usize] >= top - 1e-4, "GPU argmax {t} is not the full-logits argmax");
+    }
+
+    /// Long contexts: multi-block and split-KV decode attention on the global layers, chunked prefill across the
+    /// scratch cap, and the K/V buffer growth (copy) past the initial capacity.
+    #[test]
+    fn gemma4_resident_graph_long_context_matches_cpu() {
+        if crate::device::probe_adapters().is_empty() {
+            eprintln!("gemma4 long-context test SKIPPED: no wgpu adapter");
+            return;
+        }
+        let path = build_synthetic_gemma4_gguf("gpu-graph-long");
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.gemma4_decode_active());
+        let prompt: Vec<u32> = (0..490u32).map(|i| (i * 7 + i / 5) % 12).collect();
+        let c = cpu.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let g = gpu.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        agree(&c[0], &g[0], "long prefill");
+        let mut pos = prompt.len();
+        for tok in [3u32, 8, 1, 10] {
+            let c = cpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+            let g = gpu.forward(&[item(1, vec![tok], pos)]).unwrap();
+            agree(&c[0], &g[0], &format!("long decode pos {pos}"));
+            pos += 1;
+        }
+        let c_ver = cpu.verify_draft(1, pos, &[5, 7, 9, 2], &[0]).unwrap();
+        let g_ver = gpu.verify_draft(1, pos, &[5, 7, 9, 2], &[0]).unwrap();
+        for i in 0..4 {
+            agree(&c_ver[i], &g_ver[i], &format!("long verify row {i}"));
+        }
     }
 }

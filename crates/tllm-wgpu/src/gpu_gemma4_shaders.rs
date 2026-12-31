@@ -115,8 +115,9 @@ fn main(
 "#;
 
 /// Split-KV decode attention for head sizes up to 512 (one workgroup per `(query head, split)`; online softmax over
-/// blocks of 128 positions). With `direct != 0` it writes the final output, otherwise `[acc (hd) | m | l]` partials
-/// for [`G4_ATTN_COMBINE_WGSL`].
+/// blocks of 128 positions). `K` is read as `vec4`s (8 lanes per cached position), thread `t < hd / 4` owns the four
+/// output dims `4t..4t+4` (one `vec4` load of `V` per position). With `direct != 0` it writes the final output,
+/// otherwise `[acc (hd) | m | l]` partials for [`G4_ATTN_COMBINE_WGSL`].
 pub(crate) const G4_ATTN_SPLIT_WGSL: &str = r#"
 struct Params {
     n_qh: u32,
@@ -134,13 +135,13 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> q: array<f32>;
-@group(0) @binding(2) var<storage, read> kc: array<f32>;
-@group(0) @binding(3) var<storage, read> vc: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kc: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vc: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 @group(0) @binding(5) var<storage, read_write> part: array<f32>;
 
-var<workgroup> qs: array<f32, 512>;
+var<workgroup> qs: array<vec4<f32>, 128>;
 var<workgroup> pbuf: array<f32, 1024>;
 var<workgroup> pr: array<f32, 128>;
 
@@ -153,14 +154,15 @@ fn main(
     let sp = wg.y;
     let t = lid.x;
     let hd = params.hd;
+    let hd4 = hd / 4u;
     let group = max(params.n_qh / params.n_kvh, 1u);
     let kvh = min(h / group, params.n_kvh - 1u);
-    let kvd = params.n_kvh * hd;
+    let kvd4 = params.n_kvh * hd4;
     let lo = params.k_start + sp * params.chunk;
     let hi = min(lo + params.chunk, params.len);
 
-    for (var d: u32 = t; d < hd; d = d + 128u) {
-        qs[d] = q[h * hd + d];
+    if (t < hd4) {
+        qs[t] = q[h * hd4 + t];
     }
     workgroupBarrier();
 
@@ -168,10 +170,7 @@ fn main(
     let lane = t & 7u;
     var m: f32 = -3.0e38;
     var l: f32 = 0.0;
-    var acc: array<f32, 4>;
-    for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-        acc[c] = 0.0;
-    }
+    var acc = vec4<f32>(0.0);
     var start: u32 = lo;
     loop {
         if (start >= hi) {
@@ -182,9 +181,16 @@ fn main(
             let pl = pb * 16u + ps;
             var partial: f32 = 0.0;
             if (pl < n) {
-                let base = (start + pl) * kvd + kvh * hd;
-                for (var d: u32 = lane; d < hd; d = d + 8u) {
-                    partial = partial + qs[d] * kc[base + d];
+                let base = (start + pl) * kvd4 + kvh * hd4;
+                var d: u32 = lane;
+                // Two independent loads per step so their latency overlaps.
+                for (; d + 8u < hd4; d = d + 16u) {
+                    let k0 = kc[base + d];
+                    let k1 = kc[base + d + 8u];
+                    partial = partial + dot(qs[d], k0) + dot(qs[d + 8u], k1);
+                }
+                if (d < hd4) {
+                    partial = partial + dot(qs[d], kc[base + d]);
                 }
             }
             pbuf[pb * 128u + t] = partial;
@@ -214,39 +220,24 @@ fn main(
         pr[t] = p;
         workgroupBarrier();
         l = l * corr;
-        for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-            acc[c] = acc[c] * corr;
-        }
-        // Four positions per step: the V loads are independent, so their latency overlaps.
-        var j: u32 = 0u;
-        for (; j + 4u <= n; j = j + 4u) {
-            let p0 = pr[j];
-            let p1 = pr[j + 1u];
-            let p2 = pr[j + 2u];
-            let p3 = pr[j + 3u];
-            l = l + (p0 + p1) + (p2 + p3);
-            let vb = (start + j) * kvd + kvh * hd;
-            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-                let d = t + 128u * c;
-                if (d < hd) {
-                    let v0 = vc[vb + d];
-                    let v1 = vc[vb + kvd + d];
-                    let v2 = vc[vb + 2u * kvd + d];
-                    let v3 = vc[vb + 3u * kvd + d];
-                    acc[c] = acc[c] + (p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3);
-                }
+        acc = acc * corr;
+        if (t < hd4) {
+            // Four positions per step: the V loads are independent, so their latency overlaps.
+            var j: u32 = 0u;
+            for (; j + 4u <= n; j = j + 4u) {
+                let vb = (start + j) * kvd4 + kvh * hd4 + t;
+                let v0 = vc[vb];
+                let v1 = vc[vb + kvd4];
+                let v2 = vc[vb + 2u * kvd4];
+                let v3 = vc[vb + 3u * kvd4];
+                acc = acc + (pr[j] * v0 + pr[j + 1u] * v1) + (pr[j + 2u] * v2 + pr[j + 3u] * v3);
+            }
+            for (; j < n; j = j + 1u) {
+                acc = acc + pr[j] * vc[(start + j) * kvd4 + kvh * hd4 + t];
             }
         }
-        for (; j < n; j = j + 1u) {
-            let pj = pr[j];
-            l = l + pj;
-            let vb = (start + j) * kvd + kvh * hd;
-            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-                let d = t + 128u * c;
-                if (d < hd) {
-                    acc[c] = acc[c] + pj * vc[vb + d];
-                }
-            }
+        for (var j: u32 = 0u; j < n; j = j + 1u) {
+            l = l + pr[j];
         }
         m = bm;
         workgroupBarrier();
@@ -255,19 +246,21 @@ fn main(
 
     if (params.direct != 0u) {
         let inv = 1.0 / max(l, 1.0e-30);
-        for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-            let d = t + 128u * c;
-            if (d < hd) {
-                out[h * hd + d] = acc[c] * inv;
-            }
+        if (t < hd4) {
+            let r = acc * inv;
+            let o = h * hd + 4u * t;
+            out[o] = r.x;
+            out[o + 1u] = r.y;
+            out[o + 2u] = r.z;
+            out[o + 3u] = r.w;
         }
     } else {
         let pb0 = (h * params.n_splits + sp) * (hd + 2u);
-        for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-            let d = t + 128u * c;
-            if (d < hd) {
-                part[pb0 + d] = acc[c];
-            }
+        if (t < hd4) {
+            part[pb0 + 4u * t] = acc.x;
+            part[pb0 + 4u * t + 1u] = acc.y;
+            part[pb0 + 4u * t + 2u] = acc.z;
+            part[pb0 + 4u * t + 3u] = acc.w;
         }
         if (t == 0u) {
             part[pb0 + hd] = m;
