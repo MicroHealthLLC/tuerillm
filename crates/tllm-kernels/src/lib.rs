@@ -103,9 +103,15 @@ mod kernels {
     #[macro_use]
     mod q4_k;
 
+<<<<<<< HEAD
     /// Qwen4 expert-grouped prefill MoE on int8 tensor cores (`mma.sync.m16n8k16`).
     #[cfg(feature = "mma")]
     mod q4_mma;
+=======
+    /// Ling (`bailingmoe3`) kernels (`ling_*`: KDA conv / scan, group-limited router, clamped expert GEMVs) and the
+    /// reusable absorbed-MLA kernels over a paged latent pool (`mla_*`).
+    mod ling_k;
+>>>>>>> 84bfe35 (feat(cuda): Ling (bailingmoe3) backend - KDA + absorbed MLA over a paged latent KV pool (reusable mla module), group-limited sigmoid MoE with pinned-host UVA experts, continuous-batched steps with CUDA-graph decode; greedy-matches llama.cpp (24/24 tokens, top-20 logprobs within ~0.1))
 
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.

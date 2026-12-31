@@ -368,6 +368,29 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Ling => {
+            let cfg = crate::ling::LingConfig::from_gguf(req.gguf)?;
+            if req.gpus.len() > 1 {
+                tracing::warn!(
+                    "Ling: tensor parallelism is not implemented; using GPU {ordinal} only ({} GPUs visible)",
+                    req.gpus.len()
+                );
+            }
+            let be = crate::ling::LingBackend::load(
+                req.path,
+                cfg,
+                crate::ling::LingLoadOpts {
+                    ordinal,
+                    cc,
+                    kv_bytes_budget: req.plan.kv_bytes,
+                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                    kv_block_size: req.kv_block_size,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         Arch::Inkling2 => {
             let cfg = crate::inkling::InkConfig::from_gguf(req.gguf)?;
             if req.cuda_graphs {
