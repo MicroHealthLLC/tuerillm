@@ -698,16 +698,62 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 
 /// Q8_0: one 32-value block per item, 34-byte blocks (2-byte aligned loads).
 const Q8_0_ITEM: &str = r#"
+// 34-byte blocks are only 2-byte aligned: read the 9 covering words once (contiguous, independent loads) and
+// funnel-shift instead of one straddling `load_u32_2b` (two loads + a branch) per quant word.
 fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
-    let d = load_f16_2b(b);
+    let wb = b >> 2u;
+    let odd = (b & 2u) != 0u;
+    let w0 = w_u32[wb + 0u];
+    let w1 = w_u32[wb + 1u];
+    let w2 = w_u32[wb + 2u];
+    let w3 = w_u32[wb + 3u];
+    let w4 = w_u32[wb + 4u];
+    let w5 = w_u32[wb + 5u];
+    let w6 = w_u32[wb + 6u];
+    let w7 = w_u32[wb + 7u];
+    let w8 = w_u32[wb + 8u];
+    let d = unpack2x16float(select(w0 & 0xffffu, w0 >> 16u, odd)).x;
     var s = vec4<f32>(0.0);
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let q = sext4(load_u32_2b(b + 2u + i * 4u));
-        s.x = s.x + dot(q, x4[xi.x + i]);
-        if (nr > 1u) { s.y = s.y + dot(q, x4[xi.y + i]); }
-        if (nr > 2u) { s.z = s.z + dot(q, x4[xi.z + i]); }
-        if (nr > 3u) { s.w = s.w + dot(q, x4[xi.w + i]); }
-    }
+    let q0 = sext4(select((w0 >> 16u) | (w1 << 16u), w1, odd));
+    let q1 = sext4(select((w1 >> 16u) | (w2 << 16u), w2, odd));
+    let q2 = sext4(select((w2 >> 16u) | (w3 << 16u), w3, odd));
+    let q3 = sext4(select((w3 >> 16u) | (w4 << 16u), w4, odd));
+    let q4 = sext4(select((w4 >> 16u) | (w5 << 16u), w5, odd));
+    let q5 = sext4(select((w5 >> 16u) | (w6 << 16u), w6, odd));
+    let q6 = sext4(select((w6 >> 16u) | (w7 << 16u), w7, odd));
+    let q7 = sext4(select((w7 >> 16u) | (w8 << 16u), w8, odd));
+    s.x = s.x + dot(q0, x4[xi.x + 0u]);
+    if (nr > 1u) { s.y = s.y + dot(q0, x4[xi.y + 0u]); }
+    if (nr > 2u) { s.z = s.z + dot(q0, x4[xi.z + 0u]); }
+    if (nr > 3u) { s.w = s.w + dot(q0, x4[xi.w + 0u]); }
+    s.x = s.x + dot(q1, x4[xi.x + 1u]);
+    if (nr > 1u) { s.y = s.y + dot(q1, x4[xi.y + 1u]); }
+    if (nr > 2u) { s.z = s.z + dot(q1, x4[xi.z + 1u]); }
+    if (nr > 3u) { s.w = s.w + dot(q1, x4[xi.w + 1u]); }
+    s.x = s.x + dot(q2, x4[xi.x + 2u]);
+    if (nr > 1u) { s.y = s.y + dot(q2, x4[xi.y + 2u]); }
+    if (nr > 2u) { s.z = s.z + dot(q2, x4[xi.z + 2u]); }
+    if (nr > 3u) { s.w = s.w + dot(q2, x4[xi.w + 2u]); }
+    s.x = s.x + dot(q3, x4[xi.x + 3u]);
+    if (nr > 1u) { s.y = s.y + dot(q3, x4[xi.y + 3u]); }
+    if (nr > 2u) { s.z = s.z + dot(q3, x4[xi.z + 3u]); }
+    if (nr > 3u) { s.w = s.w + dot(q3, x4[xi.w + 3u]); }
+    s.x = s.x + dot(q4, x4[xi.x + 4u]);
+    if (nr > 1u) { s.y = s.y + dot(q4, x4[xi.y + 4u]); }
+    if (nr > 2u) { s.z = s.z + dot(q4, x4[xi.z + 4u]); }
+    if (nr > 3u) { s.w = s.w + dot(q4, x4[xi.w + 4u]); }
+    s.x = s.x + dot(q5, x4[xi.x + 5u]);
+    if (nr > 1u) { s.y = s.y + dot(q5, x4[xi.y + 5u]); }
+    if (nr > 2u) { s.z = s.z + dot(q5, x4[xi.z + 5u]); }
+    if (nr > 3u) { s.w = s.w + dot(q5, x4[xi.w + 5u]); }
+    s.x = s.x + dot(q6, x4[xi.x + 6u]);
+    if (nr > 1u) { s.y = s.y + dot(q6, x4[xi.y + 6u]); }
+    if (nr > 2u) { s.z = s.z + dot(q6, x4[xi.z + 6u]); }
+    if (nr > 3u) { s.w = s.w + dot(q6, x4[xi.w + 6u]); }
+    s.x = s.x + dot(q7, x4[xi.x + 7u]);
+    if (nr > 1u) { s.y = s.y + dot(q7, x4[xi.y + 7u]); }
+    if (nr > 2u) { s.z = s.z + dot(q7, x4[xi.z + 7u]); }
+    if (nr > 3u) { s.w = s.w + dot(q7, x4[xi.w + 7u]); }
     return d * s;
 }
 "#;
