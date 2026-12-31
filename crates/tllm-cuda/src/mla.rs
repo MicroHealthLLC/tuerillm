@@ -93,11 +93,18 @@ impl BlockAllocator {
 }
 
 /// The four absorbed-MLA kernels.
+/// Rows from which the batched prefill MLA kernels are used.
+const PREFILL_ROWS: u32 = 16;
+
 pub struct MlaKernels {
     store: CudaFunction,
     qabs: CudaFunction,
     attn: CudaFunction,
     vb: CudaFunction,
+    /// prefill variants (row / head batched)
+    qabs8: CudaFunction,
+    attn2: CudaFunction,
+    vb8: CudaFunction,
 }
 
 /// Per-step inputs of the kernels (device arrays, filled by the host once per step).
@@ -129,6 +136,9 @@ impl MlaKernels {
             qabs: f("mla_qabs_f32")?,
             attn: f("mla_attn_f32")?,
             vb: f("mla_vb_f32")?,
+            qabs8: f("mla_qabs8_f32")?,
+            attn2: f("mla_attn2_f32")?,
+            vb8: f("mla_vb8_f32")?,
         })
     }
 
@@ -176,7 +186,20 @@ impl MlaKernels {
         ensure!(d.kernel_supported(), "MLA kernels are specialised to kv_lora 512 / rope 64 / nope 128 / v 128");
         let (nh, lat, nope, rot) = (d.n_heads as u32, d.kv_lora as u32, d.qk_nope as u32, d.qk_rope as u32);
         let rows = step.rows as u32;
-        {
+        // prefill (many rows): row / head batched kernels that read each weight / latent row once per 8 rows / 16 heads
+        let batched = rows >= PREFILL_ROWS && nh.is_multiple_of(16);
+        if batched {
+            let mut lb = s.launch_builder(&self.qabs8);
+            lb.arg(&mut *qv).arg(q).arg(&proj.k_b).arg(step.rope).arg(&rows).arg(&nh).arg(&lat).arg(&nope).arg(&rot);
+            // SAFETY: as above.
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (rows.div_ceil(8), nh, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+        } else {
             let mut lb = s.launch_builder(&self.qabs);
             lb.arg(&mut *qv).arg(q).arg(&proj.k_b).arg(step.rope).arg(&nh).arg(&lat).arg(&nope).arg(&rot);
             // SAFETY: as above.
@@ -186,13 +209,12 @@ impl MlaKernels {
         }
         {
             let (tstride, bs) = (step.table_stride as u32, pool.block_size as u32);
-            let mut lb = s.launch_builder(&self.attn);
+            let mut lb = s.launch_builder(if batched { &self.attn2 } else { &self.attn });
             lb.arg(&mut *ctx).arg(&*qv).arg(&mut pool.data).arg(step.tables).arg(step.row_seg).arg(step.row_pos);
             lb.arg(&nh).arg(&tstride).arg(&bs).arg(&scale);
-            // SAFETY: as above; 16 + 8 * 512 floats of shared memory.
-            unsafe {
-                lb.launch(LaunchConfig { grid_dim: (rows, nh, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
-            }?;
+            // SAFETY: as above; static shared memory only.
+            let grid = if batched { (rows, nh / 16, 1) } else { (rows, nh, 1) };
+            unsafe { lb.launch(LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         }
         Ok(())
     }
@@ -210,6 +232,20 @@ impl MlaKernels {
         out: &mut CudaSlice<f32>,
     ) -> Result<()> {
         let (nh, lat, vd) = (d.n_heads as u32, d.kv_lora as u32, d.v_dim as u32);
+        if rows as u32 >= PREFILL_ROWS {
+            let r = rows as u32;
+            let mut lb = s.launch_builder(&self.vb8);
+            lb.arg(out).arg(ctx).arg(&proj.v_b).arg(gate).arg(&r).arg(&nh).arg(&lat).arg(&vd);
+            // SAFETY: as above.
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (r.div_ceil(8), nh, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+            return Ok(());
+        }
         let mut lb = s.launch_builder(&self.vb);
         lb.arg(out).arg(ctx).arg(&proj.v_b).arg(gate).arg(&nh).arg(&lat).arg(&vd);
         // SAFETY: as above.

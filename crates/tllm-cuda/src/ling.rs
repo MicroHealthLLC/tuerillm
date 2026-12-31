@@ -15,7 +15,6 @@
 //!   token), all of them run through every layer together; decode batches of any size replay one CUDA graph.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -164,6 +163,7 @@ struct LingKernels {
     moe_up: CudaFunction,
     moe_down: CudaFunction,
     dequant: CudaFunction,
+    gemv_f32: CudaFunction,
     moe_sched: CudaFunction,
     moe_combine: CudaFunction,
     /// grouped tensor-core expert GEMM (`sm_80+` PTX only)
@@ -198,6 +198,7 @@ impl LingKernels {
             moe_up: f("ling_moe_up_f32")?,
             moe_down: f("ling_moe_down_f32")?,
             dequant: f("ling_dequant_bf16_f32")?,
+            gemv_f32: f("ling_gemv_f32_rows")?,
             moe_sched: f("ling_moe_sched_f32")?,
             moe_combine: f("ling_moe_combine_f32")?,
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
@@ -219,50 +220,11 @@ fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
 // Weights
 // ---------------------------------------------------------------------------------------------
 
-/// Page-locked, device-mapped host memory (read by the expert kernels over PCIe through UVA).
-struct PinnedBuf {
-    ptr: *mut u8,
-}
-
-// SAFETY: read-only after construction.
-unsafe impl Send for PinnedBuf {}
-unsafe impl Sync for PinnedBuf {}
-
-impl PinnedBuf {
-    fn from_bytes(ctx: &Arc<CudaContext>, src: &[u8]) -> Result<Self> {
-        ctx.bind_to_thread()?;
-        let mut p: *mut c_void = std::ptr::null_mut();
-        // SAFETY: plain pinned allocation; freed in Drop.
-        let r = unsafe {
-            sys::cuMemHostAlloc(
-                &mut p,
-                src.len().max(1),
-                sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
-            )
-        };
-        ensure!(r == sys::CUresult::CUDA_SUCCESS && !p.is_null(), "cuMemHostAlloc({} bytes) failed: {r:?}", src.len());
-        // SAFETY: `p` has `src.len()` writable bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p as *mut u8, src.len()) };
-        Ok(Self { ptr: p as *mut u8 })
-    }
-}
-
-impl Drop for PinnedBuf {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `cuMemHostAlloc`.
-        unsafe {
-            let _ = sys::cuMemFreeHost(self.ptr as *mut c_void);
-        }
-    }
-}
-
-/// `[n_exp]` expert matrices of one GGUF `[n_exp, n_out, n_in]` tensor: resident in VRAM or in pinned host memory,
-/// addressed through a device pointer table.
+/// `[n_exp]` expert matrices of one GGUF `[n_exp, n_out, n_in]` tensor, resident in VRAM and addressed through a
+/// device pointer table (server mode keeps every weight on the GPU: no host offload).
 struct Experts {
     #[allow(dead_code)]
-    dev: Option<CudaSlice<u8>>,
-    #[allow(dead_code)]
-    host: Option<PinnedBuf>,
+    dev: CudaSlice<u8>,
     ptrs: CudaSlice<u64>,
     ty: GgmlType,
 }
@@ -271,24 +233,17 @@ fn expert_bytes(g: &Gguf, name: &str) -> Result<usize> {
     Ok(g.tensor(name)?.ty.bytes_for(g.tensor(name)?.n_elements()))
 }
 
-fn load_experts(ctx: &Arc<CudaContext>, g: &Gguf, s: &Arc<CudaStream>, name: &str, resident: bool) -> Result<Experts> {
+fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<Experts> {
     let t = g.tensor(name)?;
     ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
     let per = t.ty.bytes_for((n_in * n_out) as u64);
     let raw = g.tensor_bytes(t)?;
     ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
-    let (dev, host, base) = if resident {
-        let d = crate::quant::upload_padded(s, raw)?;
-        let base = d.device_ptr(s).0;
-        (Some(d), None, base)
-    } else {
-        let h = PinnedBuf::from_bytes(ctx, raw)?;
-        let base = h.ptr as u64;
-        (None, Some(h), base)
-    };
+    let dev = crate::quant::upload_padded(s, raw)?;
+    let base = dev.device_ptr(s).0;
     let table: Vec<u64> = (0..n_exp).map(|e| base + (e * per) as u64).collect();
-    Ok(Experts { dev, host, ptrs: s.clone_htod(&table)?, ty: t.ty })
+    Ok(Experts { dev, ptrs: s.clone_htod(&table)?, ty: t.ty })
 }
 
 fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
@@ -575,12 +530,13 @@ pub struct LingBackend {
     graphs: std::cell::RefCell<HashMap<usize, SendGraph>>,
     capturing: std::cell::Cell<bool>,
     graphs_broken: std::cell::Cell<bool>,
-    /// experts resident in VRAM / host-pinned (per bank), for the load report
+    /// MoE layers resident in VRAM (always every layer; the second field is kept for tooling and is 0)
     pub expert_split: (usize, usize),
     prof: bool,
     /// `TLLM_LING_SKIP=kda,mla,moe,shared` (timing experiments only: the output is garbage)
     skip: String,
     grouped_min: usize,
+    gemm_dbg: u32,
     /// bf16 dequantisation scratch (weight, activation) of the dense prefill GEMM, grown on demand
     dense_scratch: std::cell::RefCell<(Option<CudaSlice<u16>>, Option<CudaSlice<u16>>)>,
     prof_acc: std::cell::RefCell<(Option<std::time::Instant>, std::collections::BTreeMap<&'static str, f64>)>,
@@ -727,7 +683,7 @@ impl LingBackend {
         }
         tracing::info!("Ling: latent KV pool {n_blocks} blocks x {BLOCK_SIZE} tokens x {} layers", pools.len());
 
-        // ---- experts: VRAM first, the rest pinned in host memory -----------------------------
+        // ---- experts: all resident in VRAM (server mode never offloads to host memory) -------
         let free = ctx.mem_get_info()?.0 as u64;
         let reserve =
             std::env::var("TLLM_LING_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
@@ -735,25 +691,27 @@ impl LingBackend {
             Some(mb) => mb << 20,
             None => free.saturating_sub(reserve),
         };
-        let (mut n_res, mut n_host) = (0usize, 0usize);
+        let mut n_res = 0usize;
         for il in c.n_dense..c.n_layers {
             let p = format!("blk.{il}");
             let need = (expert_bytes(&g, &format!("{p}.ffn_gate_exps.weight"))?
                 + expert_bytes(&g, &format!("{p}.ffn_up_exps.weight"))?
                 + expert_bytes(&g, &format!("{p}.ffn_down_exps.weight"))?) as u64;
-            let resident = need <= budget;
-            if resident {
-                budget -= need;
-                n_res += 1;
-            } else {
-                n_host += 1;
-            }
+            ensure!(
+                need <= budget,
+                "Ling: layer {il} experts ({:.2} GB) do not fit in the remaining {:.2} GB of VRAM; server mode keeps every \
+                 weight resident on the GPU, use a smaller quantisation or more GPUs",
+                need as f64 / 1e9,
+                budget as f64 / 1e9
+            );
+            budget -= need;
+            n_res += 1;
             let moe = MoeW {
                 router: load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?,
                 bias: load_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?,
-                gate: load_experts(&ctx, &g, &s, &format!("{p}.ffn_gate_exps.weight"), resident)?,
-                up: load_experts(&ctx, &g, &s, &format!("{p}.ffn_up_exps.weight"), resident)?,
-                down: load_experts(&ctx, &g, &s, &format!("{p}.ffn_down_exps.weight"), resident)?,
+                gate: load_experts(&g, &s, &format!("{p}.ffn_gate_exps.weight"))?,
+                up: load_experts(&g, &s, &format!("{p}.ffn_up_exps.weight"))?,
+                down: load_experts(&g, &s, &format!("{p}.ffn_down_exps.weight"))?,
                 sh_gate: load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?,
                 sh_up: load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?,
                 sh_down: load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?,
@@ -764,10 +722,7 @@ impl LingBackend {
             }
         }
         s.synchronize()?;
-        tracing::info!(
-            "Ling: {n_res} MoE layers resident in VRAM, {n_host} in pinned host memory ({:.1}s total)",
-            t0.elapsed().as_secs_f32()
-        );
+        tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
         Ok(Self {
             cfg,
             ctx,
@@ -790,10 +745,11 @@ impl LingBackend {
             graphs: Default::default(),
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
-            expert_split: (n_res, n_host),
+            expert_split: (n_res, 0),
             prof: std::env::var("TLLM_LING_PROF").is_ok(),
             skip: std::env::var("TLLM_LING_SKIP").unwrap_or_default(),
             dense_scratch: Default::default(),
+            gemm_dbg: std::env::var("TLLM_LING_GEMM_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             grouped_min: std::env::var("TLLM_LING_GROUPED_MIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1060,7 +1016,7 @@ impl LingBackend {
             return Ok(());
         }
         if !self.skip.contains("g_up") {
-            let (tyg, tyu, mode) = (w.gate.ty as u32, w.up.ty as u32, 0u32);
+            let (tyg, tyu, mode) = (w.gate.ty as u32, w.up.ty as u32, self.gemm_dbg << 1);
             let mut lb = self.s.launch_builder(gemm);
             lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.gate.ptrs);
             lb.arg(&w.up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&layer.clamp_exp);
@@ -1068,7 +1024,7 @@ impl LingBackend {
             unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
         }
         if !self.skip.contains("g_down") {
-            let (ty, mode, lim) = (w.down.ty as u32, 1u32, 0.0f32);
+            let (ty, mode, lim) = (w.down.ty as u32, 1u32 | (self.gemm_dbg << 1), 0.0f32);
             let mut lb = self.s.launch_builder(gemm);
             lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&w.down.ptrs);
             lb.arg(&w.down.ptrs).arg(&nff).arg(&d).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
@@ -1100,8 +1056,18 @@ impl LingBackend {
                 let (ne, tk) = (c.n_experts as u32, c.top_k as u32);
                 // router + group-limited top-k
                 self.mark("pre_moe");
-                w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, rows as u32)?;
-                {
+                if !self.skip.contains("route") {
+                    if w.router.ty == GgmlType::F32 && rows <= 16 && w.router.n_in.is_multiple_of(4) {
+                        let (n_in, n_out) = (w.router.n_in as u32, w.router.n_out as u32);
+                        let mut lb = self.s.launch_builder(&self.lk.gemv_f32);
+                        lb.arg(&mut sc.logits_r).arg(&w.router.bytes).arg(&sc.xn).arg(&n_in).arg(&n_out);
+                        // SAFETY: one warp per output row; `bytes` holds the f32 `[n_out, n_in]` matrix.
+                        unsafe { lb.launch(cfg1((n_out.div_ceil(8), rows as u32), 256)) }?;
+                    } else {
+                        w.router.matmul(&self.k, &mut sc.logits_r, &sc.xn, None, rows as u32)?;
+                    }
+                }
+                if !self.skip.contains("route") {
                     let (ng, gu, norm) = (c.n_groups as u32, c.groups_used as u32, c.norm_weights as u32);
                     let mut lb = self.s.launch_builder(&self.lk.route);
                     lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(&w.bias);
@@ -1111,7 +1077,11 @@ impl LingBackend {
                 }
                 self.mark("route");
                 if self.skip.contains("moe") {
-                } else if rows >= self.grouped_min && self.lk.moe_gemm.is_some() {
+                } else if rows >= self.grouped_min
+                    && self.lk.moe_gemm.is_some()
+                    && c.hidden.is_multiple_of(64)
+                    && c.n_ff_exp.is_multiple_of(64)
+                {
                     self.moe_grouped(sc, layer, w, rows)?;
                 } else {
                     {
@@ -1160,13 +1130,47 @@ impl LingBackend {
     fn device_step(&self, sc: &mut Scratch, pools: &mut [MlaPool], rows: usize, nseg: usize) -> Result<()> {
         let c = &self.cfg;
         let h = c.hidden;
-        let n_el = (rows * h) as u32;
-        self.token_embd.gather(&self.k, &mut sc.x, &sc.ids_in, rows as u32)?;
+        let (n_el, rows32, h32) = ((rows * h) as u32, rows as u32, h as u32);
+        self.token_embd.gather(&self.k, &mut sc.x, &sc.ids_in, rows32)?;
         let (mut ki, mut mi) = (0usize, 0usize);
+        // decode (one row): residual add + RMSNorm + activation quantisation are one kernel; the residual add of the
+        // FFN output is carried into the next layer's norm (`pend`)
+        let fuse = rows == 1 && h.is_multiple_of(32) && !self.prof && self.skip.is_empty();
+        let mut pend = false;
         for layer in &self.layers {
-            self.k.rms_norm(&mut sc.xn, &sc.x, &layer.attn_norm, c.eps, rows as u32, h as u32)?;
-            if rows == 1 {
-                self.quant(&mut sc.a_xn, &sc.xn, h)?;
+            if self.skip.contains("layers") {
+                break;
+            }
+            if fuse {
+                if pend {
+                    self.k.rms_norm_add_quantize_q8(
+                        &mut sc.a_xn,
+                        Some(&mut sc.xn),
+                        &mut sc.x,
+                        &sc.ffn_out,
+                        &layer.attn_norm,
+                        c.eps,
+                        1,
+                        h32,
+                    )?;
+                } else {
+                    self.k.rms_norm_quantize_q8(
+                        &mut sc.a_xn,
+                        Some(&mut sc.xn),
+                        &sc.x,
+                        &layer.attn_norm,
+                        c.eps,
+                        1,
+                        h32,
+                    )?;
+                }
+            } else {
+                if !self.skip.contains("norm") {
+                    self.k.rms_norm(&mut sc.xn, &sc.x, &layer.attn_norm, c.eps, rows32, h32)?;
+                }
+                if rows == 1 {
+                    self.quant(&mut sc.a_xn, &sc.xn, h)?;
+                }
             }
             self.mark("norm");
             match &layer.mix {
@@ -1185,16 +1189,38 @@ impl LingBackend {
                     mi += 1;
                 }
             }
-            self.k.add_assign(&mut sc.x, &sc.mix_out, n_el)?;
-            self.k.rms_norm(&mut sc.xn, &sc.x, &layer.ffn_norm, c.eps, rows as u32, h as u32)?;
-            if rows == 1 {
-                self.quant(&mut sc.a_xn, &sc.xn, h)?;
+            if fuse {
+                self.k.rms_norm_add_quantize_q8(
+                    &mut sc.a_xn,
+                    Some(&mut sc.xn),
+                    &mut sc.x,
+                    &sc.mix_out,
+                    &layer.ffn_norm,
+                    c.eps,
+                    1,
+                    h32,
+                )?;
+            } else {
+                self.k.add_assign(&mut sc.x, &sc.mix_out, n_el)?;
+                if !self.skip.contains("norm") {
+                    self.k.rms_norm(&mut sc.xn, &sc.x, &layer.ffn_norm, c.eps, rows32, h32)?;
+                }
+                if rows == 1 {
+                    self.quant(&mut sc.a_xn, &sc.xn, h)?;
+                }
             }
             if !self.skip.contains("ffn") {
                 self.run_ffn(sc, layer, rows)?;
             }
-            self.k.add_assign(&mut sc.x, &sc.ffn_out, n_el)?;
+            if fuse {
+                pend = true;
+            } else {
+                self.k.add_assign(&mut sc.x, &sc.ffn_out, n_el)?;
+            }
             self.mark("other");
+        }
+        if pend {
+            self.k.add_assign(&mut sc.x, &sc.ffn_out, n_el)?;
         }
         Ok(())
     }
@@ -1639,6 +1665,42 @@ mod tests {
         )
         .unwrap();
         eprintln!("expert split (resident, host): {:?}", be.expert_split);
+        for il in [0usize, 5, 6, 40] {
+            let l = &be.layers[il];
+            let mut d = String::new();
+            match &l.mix {
+                Mix::Kda(w) => {
+                    for (n, q) in [
+                        ("q", &w.q),
+                        ("k", &w.k),
+                        ("v", &w.v),
+                        ("f_a", &w.f_a),
+                        ("g_a", &w.g_a),
+                        ("beta", &w.beta),
+                        ("out", &w.out),
+                    ] {
+                        d += &format!(" {n}={:?}[{}x{}]", q.ty, q.n_out, q.n_in);
+                    }
+                }
+                Mix::Mla(w) => {
+                    for (n, q) in [("kv_a", &w.kv_a), ("gate", &w.gate), ("out", &w.out)] {
+                        d += &format!(" {n}={:?}[{}x{}]", q.ty, q.n_out, q.n_in);
+                    }
+                }
+            }
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => d += &format!(" ffn dense {:?}/{:?}/{:?}", gate.ty, up.ty, down.ty),
+                Ffn::Moe(m) => {
+                    d += &format!(
+                        " router={:?} sh={:?}/{:?}/{:?} exp={:?}/{:?}/{:?}",
+                        m.router.ty, m.sh_gate.ty, m.sh_up.ty, m.sh_down.ty, m.gate.ty, m.up.ty, m.down.ty
+                    )
+                }
+                Ffn::Pending => {}
+            }
+            eprintln!("LAYER {il}:{d}");
+        }
+        eprintln!("HEAD lm_head={:?}", be.lm_head.ty);
         let greedy = |outs: Vec<Out>| -> Vec<u32> {
             outs.into_iter()
                 .map(|o| match o {
