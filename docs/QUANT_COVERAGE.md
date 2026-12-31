@@ -78,3 +78,40 @@ toolkit for llama.cpp `test-backend-ops perf`, which is not installed (`~/cuda` 
 vLLM install. `~/tllm-marlin` on llmnode1 is only a Dec-27 snapshot of this repository (no git metadata); its only Marlin-related
 code is `moe_marlin.rs`, which is not present in current main, and no GPTQ/AWQ/FP8 Marlin kernels.
 <!-- END SERVER SECTION (tllm-cuda) -->
+
+<!-- BEGIN DESKTOP SECTION (tllm-wgpu, Vulkan/Metal) -->
+## Desktop (`tllm-wgpu`)
+
+Desktop is GPU-only: a type that lacks a kernel makes the tensor (and for the resident graphs the whole model) fall
+back to the CPU, which is a bug. Desktop loads **GGUF only** (no safetensors loader in `tllm-wgpu`), so FP8 means GGUF
+`FP8E4M3` (id 43) and int8 means Q8_0 / Q8_K; HF W8A8 / compressed-tensors checkpoints are not loadable on desktop.
+All GPU rows are verified against `tllm_core::ops::dequant_gguf_row` on lavapipe (tree and subgroup kernels):
+`kquant_dense_matmul_matches_cpu_tree_and_subgroup` (matvec for 1..5 rows + GEMM for 8/17 rows),
+`kquant_mul_mat_id_matches_cpu_dequant_dot_tree_and_subgroup`, `every_desktop_quant_has_matvec_gemm_and_mul_mat_id`.
+
+Columns: CPU = `ops::dequant_*`; MV = decode matvec (tree + subgroup); GEMM = tiled prefill GEMM; MoE-d / MoE-p =
+grouped `mul_mat_id` for decode / prefill (the grouped kernel serves both: up to 4 rows share one expert-weight read;
+there is no separate tiled MoE GEMM, see Open gaps); Graph = passes the resident-graph gates (`check_kquant_align`,
+`has_wgsl_matvec_for`) so `gpu_decode` / `gpu_inkling` / `gpu_qwen4` / nemh / Dory2 / MiMo keep the model on the GPU.
+Format: before -> after.
+
+| Type | CPU | MV | GEMM | MoE-d / MoE-p | Graph |
+|---|---|---|---|---|---|
+| Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, NVFP4 | ok | ok | ok | ok | ok (unchanged) |
+| Q5_0, Q5_1, Q4_0, Q4_1 | ok | ok | none -> **ok** | ok (tree only for Q4_1/Q5_0/Q5_1) -> **ok, subgroup added** | ok |
+| IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M | ok | ok | none -> **ok** | ok | ok |
+| MXFP4, Q2_0 | ok | ok | none -> **ok** | ok | ok |
+| Q8_K | ok | none -> **ok** | none -> **ok** | none -> **ok** | refused -> **ok** |
+| TQ1_0, TQ2_0 | ok | none -> **ok** | none -> **ok** | none -> **ok** | refused -> **ok** |
+| Q1_0 | ok | none -> **ok** | none -> **ok** | none -> **ok** | refused -> **ok** |
+| FP8 E4M3 (GGUF) | ok | none -> **ok** | none -> **ok** | none -> **ok** | refused -> **ok** |
+| int8 (HF W8A8) / FP8 safetensors | n/a | not loadable on desktop | | | |
+
+Implementation: `kquant_shaders.rs` (`QKind::{Q8K,TQ1_0,TQ2_0,Q1_0,FP8}` item kernels shared by matvec, grouped
+mul_mat_id, fused GLU and the Dory small-matvec), `gemm_shaders.rs` (20 types, in-tile dequant, lazily compiled on the
+first prefill that needs the type), `shaders::XQ_TYPES` / `moe_shaders::xq` pipeline tables.
+
+### Open gaps
+- Grouped MoE prefill is the 4-rows-per-expert-read matvec, not a tiled GEMM (llama.cpp `mul_mm_id`). Correct and
+  on-GPU, but weight traffic is `rows/4`x a real GEMM for large prompts.
+- A (rare) FP8 NaN encoding (0x7f / 0xff) decodes as +-480 on the GPU, NaN on the CPU.
