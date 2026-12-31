@@ -1406,6 +1406,7 @@ impl WgpuBackend {
         let mut gpu_bytes = 0u64;
 
         // Fault the bytes this loop reads into the page cache on worker threads, a few GiB ahead of the uploads.
+        let staging = crate::host_import::staged::Guard::new(&device, &queue);
         let (populate, consumed) =
             populate_plan(&gguf, &plan, &cfg, effective_budget.vram_bytes, !views_on && !streaming);
         crate::host_tier::mark("populate started");
@@ -1547,6 +1548,7 @@ impl WgpuBackend {
             crate::shaders::UPLOAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
             crate::shaders::UPLOAD_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64
         ));
+        drop(staging);
         drop(populate);
         crate::host_tier::mark("weights uploaded");
         let model_bytes = gguf.total_tensor_bytes();
@@ -2437,10 +2439,23 @@ fn self_check(
     } else if let Some(dec) = decoder.as_mut() {
         // Check resident multi-token prefill AND single-token decode against CPU.
         let r_dec = run(inner, item(SEQ_REF, vec![next], toks.len()), &CpuOnlyAccel);
-        let g_pre =
-            dec.forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[]).ok().and_then(|(mut v, _)| v.pop());
+        let dbg = std::env::var_os("TLLM_WGPU_DEBUG").is_some();
+        let g_pre = dec
+            .forward_tokens(inner, accel, SEQ_RES, &toks, 0, true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check prefill failed: {e:#}");
+                }
+            })
+            .ok()
+            .and_then(|(mut v, _)| v.pop());
         let g_dec = dec
             .forward_tokens(inner, accel, SEQ_RES, &[next], toks.len(), true, false, &[])
+            .inspect_err(|e| {
+                if dbg {
+                    eprintln!("[tllm-wgpu] resident self-check decode failed: {e:#}");
+                }
+            })
             .ok()
             .and_then(|(mut v, _)| v.pop());
         let ok = match (g_pre, r_dec, g_dec) {

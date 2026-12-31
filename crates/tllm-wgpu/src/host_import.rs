@@ -190,3 +190,115 @@ pub fn probe_import(device: &wgpu::Device, ptr: *const u8, len: usize) -> bool {
 pub fn probe_align(device: &wgpu::Device) -> Option<usize> {
     align(device)
 }
+
+/// Host-to-VRAM weight upload through two reusable imported staging buffers.
+///
+/// `create_buffer_init` makes wgpu allocate a fresh pinned staging buffer per weight, and on NVIDIA filling it costs
+/// minutes of system time for a 22 GiB model. Here the bytes are copied into one of two anonymous-RAM staging
+/// buffers imported once ([`import`]) and moved with `copy_buffer_to_buffer`, the copy of one piece overlapping
+/// the `memcpy` of the next. `TLLM_STAGED_UPLOAD=0` turns it off.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) mod staged {
+    use std::cell::RefCell;
+
+    const PIECE: usize = 128 << 20;
+    /// Weights smaller than this keep the plain path (the staging round trip is not worth it).
+    const MIN_BYTES: usize = 4 << 20;
+
+    struct Slot {
+        buf: wgpu::Buffer,
+        mem: memmap2::MmapMut,
+        pending: Option<wgpu::SubmissionIndex>,
+    }
+
+    struct Staging {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        slots: Vec<Slot>,
+        next: usize,
+    }
+
+    thread_local! {
+        static STAGING: RefCell<Option<Staging>> = const { RefCell::new(None) };
+    }
+
+    /// While alive, [`upload`] on this thread goes through the staging buffers; dropping it waits for the copies.
+    pub(crate) struct Guard;
+
+    impl Guard {
+        pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+            if !super::vk::enabled() || std::env::var("TLLM_STAGED_UPLOAD").is_ok_and(|v| v == "0") {
+                return None;
+            }
+            let align = super::align(device)?;
+            let size = PIECE.div_ceil(align) * align;
+            let mut slots = Vec::new();
+            for _ in 0..2 {
+                let mem = memmap2::MmapMut::map_anon(size).ok()?;
+                let buf = super::import(device, mem.as_ptr(), size)?;
+                slots.push(Slot { buf, mem, pending: None });
+            }
+            let st = Staging { device: device.clone(), queue: queue.clone(), slots, next: 0 };
+            STAGING.with(|s| *s.borrow_mut() = Some(st));
+            Some(Guard)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(st) = STAGING.with(|s| s.borrow_mut().take()) {
+                let _ = st.device.poll(wgpu::Maintain::Wait);
+            }
+        }
+    }
+
+    /// A STORAGE | COPY_DST buffer holding `bytes` zero-padded to a multiple of 4, or `None` when no staging is
+    /// active on this thread (or the weight is small).
+    pub(crate) fn upload(device: &wgpu::Device, label: &str, bytes: &[u8]) -> Option<wgpu::Buffer> {
+        if bytes.len() < MIN_BYTES {
+            return None;
+        }
+        STAGING.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let st = guard.as_mut()?;
+            let padded = bytes.len().div_ceil(4) * 4;
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: padded as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut off = 0usize;
+            while off < padded {
+                let n = PIECE.min(padded - off);
+                let i = st.next;
+                st.next = (st.next + 1) % st.slots.len();
+                if let Some(idx) = st.slots[i].pending.take() {
+                    let _ = st.device.poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
+                }
+                let real = n.min(bytes.len().saturating_sub(off));
+                let slot = &mut st.slots[i];
+                slot.mem[..real].copy_from_slice(&bytes[off..off + real]);
+                slot.mem[real..n].fill(0);
+                let mut enc = st.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&slot.buf, 0, &dst, off as u64, n as u64);
+                slot.pending = Some(st.queue.submit(Some(enc.finish())));
+                off += n;
+            }
+            Some(dst)
+        })
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) mod staged {
+    pub(crate) struct Guard;
+    impl Guard {
+        pub(crate) fn new(_device: &wgpu::Device, _queue: &wgpu::Queue) -> Option<Self> {
+            None
+        }
+    }
+    pub(crate) fn upload(_device: &wgpu::Device, _label: &str, _bytes: &[u8]) -> Option<wgpu::Buffer> {
+        None
+    }
+}
