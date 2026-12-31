@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         load_desktop_backend_with_draft(&path, budget, None, draft_path.as_deref())?
     };
     eprintln!("load {:.1}s", t0.elapsed().as_secs_f32());
-    let mut ids = tok.encode(&prompt, true, true)?;
+    let mut ids = tok.encode(&prompt, std::env::var_os("PROBE_NO_BOS").is_none(), true)?;
     eprintln!("prompt ids: {ids:?}");
     let mut out = Vec::new();
     let mut pos = 0usize;

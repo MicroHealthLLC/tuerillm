@@ -1469,6 +1469,9 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         summary: "Colibri Xiaomi MiMo-V2.6-Pro 1.02T-A42B frontier MoE (RL & MOPD GGUF) with NVMe streaming",
     },
     // 19. Kimi-K3 (Colibri 2.8T-A104B multimodal frontier MoE)
+    // NOTE: the non-expert weights alone are ~45 GB (Q6_K attention / dense / shared experts) and the routed experts are
+    // >= 550 GB, so the minimums below (48 GiB GPU, 384 GiB RAM) mark every 24 GiB-class desktop as Incompatible. The
+    // Desktop engine has no Kimi (`kimi-k3` / `kimi-k31`) forward pass yet either.
     DesktopModel {
         id: "kimi-k3",
         aliases: &["kimi3"],
@@ -1477,8 +1480,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         origin: CatalogOrigin::Colibri,
         params_label: "2.8T (104B active)",
         active_params_b: 104.0,
-        min_vram_gb: 24,
-        min_ram_gb: 128,
+        min_vram_gb: 48,
+        min_ram_gb: 384,
         base_tps: 9.0,
         has_vision: true,
         has_speculative: false,
@@ -1490,8 +1493,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "unsloth/Kimi-K3-GGUF",
                 quant: "UD-IQ1_S",
                 size_gb: 553.2,
-                min_vram_gb: 24,
-                min_ram_gb: 128,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 78,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1502,8 +1505,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "unsloth/Kimi-K3-GGUF",
                 quant: "UD-IQ1_M",
                 size_gb: 604.3,
-                min_vram_gb: 24,
-                min_ram_gb: 128,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 83,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1514,8 +1517,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "unsloth/Kimi-K3-GGUF",
                 quant: "UD-IQ2_XXS",
                 size_gb: 662.3,
-                min_vram_gb: 24,
-                min_ram_gb: 192,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 88,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1526,8 +1529,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "unsloth/Kimi-K3-GGUF",
                 quant: "UD-Q2_K_XL",
                 size_gb: 802.1,
-                min_vram_gb: 32,
-                min_ram_gb: 256,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 94,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1545,8 +1548,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
         origin: CatalogOrigin::Colibri,
         params_label: "2.8T (104B active)",
         active_params_b: 104.0,
-        min_vram_gb: 24,
-        min_ram_gb: 128,
+        min_vram_gb: 48,
+        min_ram_gb: 384,
         base_tps: 9.0,
         has_vision: true,
         has_speculative: false,
@@ -1558,8 +1561,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
                 quant: "IQ1_S",
                 size_gb: 552.0,
-                min_vram_gb: 24,
-                min_ram_gb: 128,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 80,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1570,8 +1573,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
                 quant: "IQ1_M",
                 size_gb: 603.4,
-                min_vram_gb: 24,
-                min_ram_gb: 128,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 85,
                 files: &[],
                 drafter_gb: 0.0,
@@ -1582,8 +1585,8 @@ pub const DESKTOP_MODELS: &[DesktopModel] = &[
                 repo: "KarLexAI/Kimi-K3.1-Pro-GGUF",
                 quant: "IQ2_XXS",
                 size_gb: 661.1,
-                min_vram_gb: 24,
-                min_ram_gb: 192,
+                min_vram_gb: 48,
+                min_ram_gb: 384,
                 quality: 90,
                 files: &[],
                 drafter_gb: 0.0,
@@ -2753,6 +2756,19 @@ mod tests {
                 integrated: false,
                 est_bw_gbs: 272.0,
             }],
+        }
+    }
+
+    #[test]
+    fn kimi_k3_is_incompatible_with_a_24gib_gpu_even_with_huge_ram_and_disk() {
+        let mut hw = hw_24gb_gpu_64gb_ram();
+        hw.total_ram_bytes = gib(251);
+        hw.avail_ram_bytes = gib(217);
+        hw.storage_free_bytes = gib(2700);
+        hw.storage_total_bytes = gib(3200);
+        for id in ["kimi-k3", "kimi-k3.1-pro"] {
+            let a = assess_fit(&hw, find_desktop_model(id).unwrap());
+            assert_eq!(a.tier, FitTier::Incompatible, "{id}: {}", a.reason);
         }
     }
 

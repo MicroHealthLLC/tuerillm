@@ -20,6 +20,7 @@ use crate::device::{open_device, WgpuAdapterInfo};
 use crate::file_views::FileViews;
 use crate::gpu_decode::GpuDecoder;
 use crate::gpu_decode::NemoGpuDecoder;
+use crate::gpu_dsv4::DsGpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_ling::LingGpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
@@ -930,6 +931,8 @@ pub struct WgpuBackend {
     pub(crate) ink_decoder: Option<InklingGpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Qwen4-35B-A3B (`qwen4exp`).
     pub(crate) q4_decoder: Option<Qwen4GpuDecoder>,
+    /// GPU graph for DeepSeek-V4.1-Flash (`deepseek41`), with expert streaming for split MoE layers.
+    pub(crate) ds_decoder: Option<DsGpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for NemoChonk (`nemochonk`).
     pub(crate) nemo_decoder: Option<NemoGpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Ling-3.2-Air (`bailingmoe3`).
@@ -977,6 +980,8 @@ impl WgpuBackend {
         };
         if let Some(d) = &self.ling_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
+        } else if let Some(d) = &self.ds_decoder {
+            format!("GPU graph{mapped}{}", cold(d.split_layers()))
         } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
@@ -1008,6 +1013,8 @@ impl WgpuBackend {
                 (d.expert_arena_stats(), split, if split == 0 { 0 } else { min_hot })
             })
         });
+        let dec = dec
+            .or_else(|| self.ds_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots())));
         let dec = dec.or_else(|| {
             self.nemo_decoder.as_ref().map(|d| {
                 let (split, min_hot) = d.moe_split_stats();
@@ -1195,6 +1202,7 @@ impl WgpuBackend {
                     .map(|d| d.expert_arena_stats())
                     .or_else(|| self.ling_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
+                    .or_else(|| self.ds_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.nemo_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
                     serde_json::json!({
@@ -1525,6 +1533,13 @@ impl WgpuBackend {
         if q4_decoder.is_some() {
             tracing::info!("Qwen4 GPU-resident graph enabled (decode, prefill, verify)");
         }
+        let ds_decoder = DsGpuDecoder::new(&inner, &accel);
+        if let Some(d) = &ds_decoder {
+            tracing::info!(
+                split_layers = d.split_layers(),
+                "DeepSeek-V4.1 GPU graph enabled (decode, prefill, verify)"
+            );
+        }
         let nemo_decoder = NemoGpuDecoder::new(&inner, &accel);
         if nemo_decoder.is_some() {
             tracing::info!("NemoChonk GPU-resident graph enabled (decode, prefill, verify)");
@@ -1539,6 +1554,7 @@ impl WgpuBackend {
             && inner.placement().mmap_bytes < (2u64 << 30)
             && (!views_on || model_bytes < (2u64 << 30))
             && q4_decoder.is_none()
+            && ds_decoder.is_none()
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
         {
@@ -1547,6 +1563,7 @@ impl WgpuBackend {
         if decoder.is_none()
             && ink_decoder.is_none()
             && q4_decoder.is_none()
+            && ds_decoder.is_none()
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
             && gpu_note.is_empty()
@@ -1567,6 +1584,7 @@ impl WgpuBackend {
             decoder,
             ink_decoder,
             q4_decoder,
+            ds_decoder,
             nemo_decoder,
             ling_decoder,
             drafter: None,
@@ -1678,6 +1696,7 @@ impl WgpuBackend {
             || self.q4_decoder.is_some()
             || self.nemo_decoder.is_some()
             || self.ling_decoder.is_some()
+            || self.ds_decoder.is_some()
     }
 
     /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
@@ -1739,6 +1758,11 @@ impl WgpuBackend {
     /// Whether the Ling GPU-resident graph is active.
     pub fn ling_decode_active(&self) -> bool {
         self.ling_decoder.is_some()
+    }
+
+    /// Whether the DeepSeek-V4.1 GPU graph is active.
+    pub fn deepseek41_decode_active(&self) -> bool {
+        self.ds_decoder.is_some()
     }
 
     /// Whether the Qwen4 GPU-resident graph is active.
@@ -1844,6 +1868,9 @@ impl WgpuBackend {
         if let Some(d) = self.q4_decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.ds_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(d) = self.nemo_decoder.as_mut() {
             d.free_seq(seq);
         }
@@ -1864,6 +1891,20 @@ impl WgpuBackend {
         }
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
 
+        if let Some(dec) = self.ds_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
         if let Some(dec) = self.nemo_decoder.as_mut() {
             if !it.tokens.is_empty() {
                 // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
@@ -2124,6 +2165,9 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.q4_decoder.as_mut() {
             d.truncate_seq(&self.accel, seq, new_computed_len);
         }
+        if let Some(d) = self.ds_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(d) = self.nemo_decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
@@ -2149,6 +2193,9 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.q4_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.ds_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(d) = self.nemo_decoder.as_mut() {
