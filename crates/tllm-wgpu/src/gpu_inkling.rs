@@ -84,6 +84,11 @@ fn attn_split_min_len() -> usize {
 }
 const MAX_WAVE_TOKENS: usize = 16;
 
+fn rms_sg_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_RMS_SG").is_none())
+}
+
 fn headnorm4_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_HEADNORM4").is_none())
@@ -1454,6 +1459,57 @@ struct Headnorm4Params {
     seg: [HnSeg; 4],
 }
 
+/// RMSNorm with a single workgroup barrier: each subgroup reduces its lanes with `subgroupAdd`, the per-subgroup
+/// partials meet once in shared memory, and every thread sums the (few) partials itself. The shared tree kernel
+/// needs 9 barriers for 256 threads.
+pub const INK_RMS_SG_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    eps: f32,
+    wg_x: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+var<workgroup> part: array<f32, 64>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let row = wg.y * params.wg_x + wg.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let dim = params.dim;
+    let base = row * dim;
+    var ss: f32 = 0.0;
+    for (var i: u32 = tid; i < dim; i = i + 256u) {
+        let v = x[base + i];
+        ss = ss + v * v;
+    }
+    let sg_sum = subgroupAdd(ss);
+    if (lane == 0u) {
+        part[tid / sg_size] = sg_sum;
+    }
+    workgroupBarrier();
+    var tot: f32 = 0.0;
+    for (var k: u32 = 0u; k < 256u / sg_size; k = k + 1u) {
+        tot = tot + part[k];
+    }
+    let inv_rms = inverseSqrt(tot / f32(dim) + params.eps);
+    for (var j: u32 = tid; j < dim; j = j + 256u) {
+        out[base + j] = x[base + j] * inv_rms * w[j];
+    }
+}
+"#;
+
 /// Merge of the [`INK_ATTN_SPLIT_WGSL`] partials: the sink enters as the extra logit 0 (`m = 0`, `l = 1`),
 /// then the sigmoid output gate. One workgroup per q head.
 pub const INK_ATTN_COMBINE_WGSL: &str = r#"
@@ -1940,6 +1996,8 @@ struct InkPipes {
     /// The four head norms of a layer in one dispatch (needs 11 storage bindings).
     headnorm4: Option<wgpu::ComputePipeline>,
     l_headnorm4: wgpu::BindGroupLayout,
+    /// Single-barrier subgroup RMSNorm (subgroup devices; every real GPU has subgroups of >= 4 lanes, the shared partials hold 64).
+    rms_sg: Option<wgpu::ComputePipeline>,
     /// Decode Q8_0 matvec (subgroup devices only).
     q8: Option<wgpu::ComputePipeline>,
     mix_score: wgpu::ComputePipeline,
@@ -2039,6 +2097,7 @@ impl InkPipes {
             headnorm4: (device.limits().max_storage_buffers_per_shader_stage >= 11)
                 .then(|| make("ink-headnorm4", INK_HEADNORM4_WGSL, &l_headnorm4)),
             l_headnorm4,
+            rms_sg: use_sg.then(|| make("ink-rms-sg", INK_RMS_SG_WGSL, &base.layout_ro_ro_rw)),
             q8: use_sg.then(|| make("ink-q8-mv", INK_Q8_MV_WGSL, &base.layout_ro_ro_rw)),
             mix_score: make("ink-mix-score", &mix_split_wgsl(INK_MIX_SCORE_BODY_WGSL), &l_mix_score),
             mix_out: make("ink-mix-out", &mix_split_wgsl(INK_MIX_OUT_BODY_WGSL), &l_mix_out),
@@ -3367,7 +3426,8 @@ impl<'a, 'r> Gb<'a, 'r> {
         let pl = &self.accel.pipelines;
         let (gx, gy) = tiled_workgroups(rows as u32, self.r.max_wg);
         let prm = RmsNormParams { n_rows: rows as u32, dim: dim as u32, eps, wg_x: gx };
-        self.r.dispatch(&pl.rms_norm, &pl.layout_ro_ro_rw, &[x, w, out], bytemuck::bytes_of(&prm), (gx, gy, 1))
+        let pipe = self.d.ip.rms_sg.as_ref().filter(|_| rms_sg_enabled()).unwrap_or(&pl.rms_norm);
+        self.r.dispatch(pipe, &pl.layout_ro_ro_rw, &[x, w, out], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     fn copy(
@@ -4809,6 +4869,77 @@ mod tests {
         let ip = InkPipes::new(&device, &base);
         for (n_in, n_out) in [(2304usize, 8192usize), (3072, 2304), (2304, 12288), (2304, 100000)] {
             let _ = q8_pair_case(&device, &queue, &base, &ip, n_in, n_out, true);
+        }
+    }
+
+    /// The single-barrier subgroup RMSNorm against the shared tree kernel (ragged dims, several rows).
+    #[test]
+    fn rms_sg_matches_tree_rmsnorm() {
+        use wgpu::util::DeviceExt;
+        let mut v =
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SUBGROUP);
+        v.subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+            .subgroup_operations(naga::valid::SubgroupOperationSet::all());
+        v.validate(&naga::front::wgsl::parse_str(INK_RMS_SG_WGSL).expect("parse")).expect("validate");
+        let Ok((_, device, queue)) = crate::device::open_device(None) else {
+            assert!(std::env::var_os("TLLM_REQUIRE_GPU_TESTS").is_none(), "no adapter");
+            return;
+        };
+        let base = crate::shaders::WgpuComputePipelines::compile(&device);
+        let ip = InkPipes::new(&device, &base);
+        let Some(sg) = ip.rms_sg.as_ref() else {
+            eprintln!("no SUBGROUP: rms_sg not built");
+            return;
+        };
+        let mut seed = 5u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        for (rows, dim) in [(1usize, 2304usize), (3, 100), (2, 4096)] {
+            let x: Vec<f32> = (0..rows * dim).map(|_| rnd() * 3.0).collect();
+            let w: Vec<f32> = (0..dim).map(|_| 1.0 + rnd() * 0.2).collect();
+            let xb = crate::gpu_decode::f32_buf(&device, "x", &x);
+            let wb = crate::gpu_decode::f32_buf(&device, "w", &w);
+            let mut outs = Vec::new();
+            for pipe in [sg, &base.rms_norm] {
+                let ob = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("o"),
+                    size: (rows * dim * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let prm = RmsNormParams { n_rows: rows as u32, dim: dim as u32, eps: 1e-6, wg_x: rows as u32 };
+                let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("p"),
+                    contents: bytemuck::bytes_of(&prm),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &base.layout_ro_ro_rw,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: pb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: xb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: wb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: ob.as_entire_binding() },
+                    ],
+                });
+                let stg = staging_buf(&device, "stg", rows * dim);
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(rows as u32, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&ob, 0, &stg, 0, (rows * dim * 4) as u64);
+                queue.submit(Some(enc.finish()));
+                outs.push(read_staging(&device, &[(&stg, rows * dim)]).unwrap().remove(0));
+            }
+            for (a, b) in outs[0].iter().zip(&outs[1]) {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{a} vs {b}");
+            }
         }
     }
 }
