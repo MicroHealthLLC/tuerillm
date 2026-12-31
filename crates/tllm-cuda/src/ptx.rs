@@ -535,6 +535,25 @@ const MMVQ_TYPES: [(tllm_gguf::GgmlType, &str, u32); 24] = {
 
 /// First `MMVQ_TYPES` entry that already had a dedicated tuned kernel before the `mmvq` port.
 const MMVQ_LEGACY_FROM: usize = 19;
+/// Dynamic shared memory of `mmq_<type>_nt{1,2,4,8}`: two stages of 64 raw weight rows (`nch` 16-byte chunks covering a
+/// block plus its misalignment, 16 B bank pad) and two stages of `8 * NT` `ActQ8` token rows (336 B).
+fn mmq_smem_bytes(ty: tllm_gguf::GgmlType, nt: u32) -> u32 {
+    use tllm_gguf::GgmlType::*;
+    let nch = (ty.block().1 as u32 + 29) / 16;
+    // grid tables staged in shared memory (words * 4)
+    let tbl = match ty {
+        IQ2XXS | IQ3S => 2048,
+        IQ2XS => 4096,
+        IQ3XXS => 1024,
+        IQ2S | IQ1S | IQ1M => 8192,
+        _ => 0,
+    };
+    2 * 64 * (16 * nch + 16) + 2 * 336 * 8 * nt + tbl
+}
+/// Upper bound passed to `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for the mmq kernels (IQ2_S / IQ1, `NT = 8`: 65 KiB).
+/// `.minnctapersm` of the mmq kernels (register cap `65536 / (128 * n)`).
+const MMQ_MIN_CTAS: u32 = 2;
+const MMQ_SMEM_MAX: i32 = 96 * 1024;
 
 /// Routes the legacy types through `mmvq` regardless of the environment (unit tests; [`prefer_native_mmvq`]).
 pub(crate) static MMVQ_LEGACY_FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -660,6 +679,13 @@ impl Kernels {
                 "gemma_mm_repacked_128x64",
             ] {
                 patch_launch_bounds(&mut ptx_sm80, entry, 256, 2);
+            }
+            // 128-thread mmq CTAs: without a bound ptxas caps them at 64 registers and serializes the MMA -> epilogue
+            // chains of the `NT` token tiles; with it the tiles interleave.
+            for (_, n, _) in MMVQ_TYPES.iter() {
+                for nt in [1, 2, 4, 8] {
+                    patch_launch_bounds(&mut ptx_sm80, &format!("mmq_{n}_nt{nt}"), 128, MMQ_MIN_CTAS);
+                }
             }
             ctx.load_module(Ptx::from_src(ptx_sm80))
                 .map_err(|e| tracing::warn!("sm_80 PTX module failed to load ({e}); tensor-core kernels disabled"))
@@ -1087,12 +1113,16 @@ impl Kernels {
                         return None;
                     }
                     let m = m80.as_ref()?;
-                    Some([
-                        m.load_function(&format!("mmq_{n}_nt1")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt2")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt4")).ok()?,
-                        m.load_function(&format!("mmq_{n}_nt8")).ok()?,
-                    ])
+                    let load = |nt: u32| -> Option<CudaFunction> {
+                        let f = m.load_function(&format!("mmq_{n}_nt{nt}")).ok()?;
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            MMQ_SMEM_MAX,
+                        )
+                        .ok()?;
+                        Some(f)
+                    };
+                    Some([load(1)?, load(2)?, load(4)?, load(8)?])
                 })
                 .collect(),
         })
@@ -2988,10 +3018,12 @@ impl Kernels {
     ) -> Result<bool> {
         let Some(idx) = self.mmvq_index(ty, n_in) else { return Ok(false) };
         let mc = self.mmvq.as_ref().and_then(|q| q.mc[idx].as_ref());
-        let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256));
+        // The mmq kernels copy whole 16-byte chunks around each row block: the last row needs 16 bytes of slack.
+        let w_slack = w.len() >= n_out as usize * (n_in as usize / 256) * (ty.block().1 as usize) + 16;
+        let mmq = self.mmq_iq.get(idx).and_then(|f| f.as_ref()).filter(|_| n_in.is_multiple_of(256) && w_slack);
         static MMQ_MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let mmq_min =
-            *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(17));
+            *MMQ_MIN.get_or_init(|| std::env::var("TLLM_MMQ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3));
         let mmq_min = if mc.is_some() { mmq_min } else { mmq_min.min(9) };
         if m == 0
             || m > if mmq.is_some() {
@@ -3047,9 +3079,17 @@ impl Kernels {
                 _ => 3,
             }];
             let cfg = LaunchConfig {
-                grid_dim: (n_out.div_ceil(16).max(1), 1, 1),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
+                grid_dim: (n_out.div_ceil(64).max(1), 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: mmq_smem_bytes(
+                    ty,
+                    match m {
+                        0..=8 => 1,
+                        9..=16 => 2,
+                        17..=32 => 4,
+                        _ => 8,
+                    },
+                ),
             };
             let mut lb = self.stream.launch_builder(func);
             lb.arg(y).arg(w).arg(act_ref).arg(&m).arg(&n_in).arg(&n_out);
