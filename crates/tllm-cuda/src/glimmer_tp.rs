@@ -463,7 +463,9 @@ impl GlimMmvq {
         }
         let Some(f) = &self.fused else { bail!("fused glim kernels not loaded") };
         let null_ptr: u64 = 0;
-        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // Few rows (decode): one wide CTA per row; the pre-norm quantize pass loops over `dim / 32` warp blocks.
+        let threads = if n_rows <= 16 && dim >= 2048 { 1024 } else { 256 };
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         let mut lb = stream.launch_builder(&f.post_norm_add_pre_norm_quant_q8);
         if let Some(oa) = out_act {
             lb.arg(oa);
@@ -1050,10 +1052,10 @@ pub(crate) fn act_q8_ok(w: &QuantWeight, mv: Option<&GlimMmvq>, m: u32) -> bool 
     if !*GATE.get_or_init(|| std::env::var("TLLM_GLIM_ACT_GATE").map_or(true, |v| v != "0")) {
         return w.uses_dp4a();
     }
-    w.uses_dp4a()
-        && (m == 1
+    (w.uses_dp4a() && (m == 1
             || matches!(w.ty, tllm_gguf::GgmlType::Q8_0 | tllm_gguf::GgmlType::MXFP4)
-            || mv.is_some_and(|mv| mv.kq_covers(w.ty, w.n_in, m)))
+            || mv.is_some_and(|mv| mv.kq_covers(w.ty, w.n_in, m))))
+        || (w.mmvq_native() && m <= 16)
 }
 
 const DEFAULT_PREFILL_CHUNK: usize = 2048;

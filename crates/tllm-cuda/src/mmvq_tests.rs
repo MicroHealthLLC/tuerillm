@@ -107,7 +107,7 @@ fn check_type(ty: GgmlType, tol: f64) -> Result<()> {
         assert!(wdq.iter().all(|v| v.is_finite()), "{ty:?}: non-finite reference weights");
         let w_d = crate::quant::upload_padded(&s, &raw)?;
         let mut rng = Lcg(77 + ty as u64);
-        for &m in &[1usize, 2, 3, 5, 8] {
+        for &m in &[1usize, 2, 3, 5, 8, 12, 16] {
             let x: Vec<f32> = (0..m * n_in).map(|_| rng.f()).collect();
             let x_d = s.clone_htod(&x)?;
             let mut y_d = s.alloc_zeros::<f32>(m * n_out)?;
@@ -163,3 +163,4 @@ mmvq_test!(mmvq_iq2_xs, IQ2XS, 6e-3);
 mmvq_test!(mmvq_iq2_s, IQ2S, 6e-3);
 mmvq_test!(mmvq_iq3_xxs, IQ3XXS, 6e-3);
 mmvq_test!(mmvq_iq3_s, IQ3S, 6e-3);
+mmvq_test!(mmvq_q5_k, Q5K, 2e-4);
