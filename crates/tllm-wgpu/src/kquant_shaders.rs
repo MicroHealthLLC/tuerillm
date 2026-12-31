@@ -1807,11 +1807,10 @@ fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce, layout: Layout) -> String {
         .replace("@SGR@", &SG_ROWS.to_string())
 }
 
-/// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K` / `NVFP4`, spliced from the `Q6_K` GEMM so
-/// the tiling, shared-memory layout and epilogue stay identical; only the weight-dequantisation
-/// stage (writing one 32-value slice of 8 values per lane into `sb`) differs.
-pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
-    let (row_stride, dequant) = match kind {
+/// `(row bytes per block, dequant snippet)` of the K-quant / NVFP4 GEMM: the snippet decodes the 8 weights at
+/// `k0 + lane * 8` of the row at `row_b` (bytes) into `sb[bdst .. bdst + 8]`.
+pub(crate) fn gemm_dequant(kind: QKind) -> (u32, &'static str) {
+    match kind {
         QKind::Q2K => (
             84u32,
             r#"            let sb_i = k0 >> 8u;
@@ -1889,8 +1888,14 @@ pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
 "#,
         ),
         _ => unreachable!("gemm_wgsl only generates Q2_K / Q3_K / NVFP4"),
-    };
-    // Splice 1: the `Q6_K` row stride.
+    }
+}
+
+/// Tiled prefill GEMM (`BM=64, BN=32, BK=32`) for `Q2_K` / `Q3_K` / `NVFP4`, spliced from the `Q6_K` GEMM so
+/// the tiling, shared-memory layout and epilogue stay identical; only the weight-dequantisation
+/// stage (writing one 32-value slice of 8 values per lane into `sb`) differs.
+pub(crate) fn gemm_wgsl(kind: QKind, q6_gemm: &str) -> String {
+    let (row_stride, dequant) = gemm_dequant(kind); // Splice 1: the `Q6_K` row stride.
     let mut src = q6_gemm.replace("let row_b = og * n_sb * 210u;", &format!("let row_b = og * n_sb * {row_stride}u;"));
     if kind == QKind::NVFP4 {
         // 64-weight blocks (the K-quant GEMMs count 256-weight super-blocks) + the decode helpers.

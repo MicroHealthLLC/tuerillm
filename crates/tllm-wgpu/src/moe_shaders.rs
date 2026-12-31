@@ -1780,7 +1780,39 @@ pub(crate) struct MoePipelines {
     pub(crate) xq: Vec<(GgmlType, wgpu::ComputePipeline)>,
     /// `(uniform, ro, rw)` layout for `pack_jobs`.
     pub(crate) layout_ro_rw: wgpu::BindGroupLayout,
+    /// Expert sort + tile table kernel of the tiled prefill GEMM (`(uniform, ro, rw, rw)` layout).
+    pub(crate) tile_jobs: wgpu::ComputePipeline,
+    pub(crate) layout_tile_jobs: wgpu::BindGroupLayout,
+    /// Tiled expert GEMMs, compiled on first use (one slot per [`TILED_TYPES`] entry).
+    tiled: Vec<std::sync::OnceLock<wgpu::ComputePipeline>>,
+    tile_cfg: crate::tile_gemm::TileCfg,
+    device: wgpu::Device,
+    layout_ro3_rw: wgpu::BindGroupLayout,
 }
+
+/// Quant types the tiled expert GEMM is generated for (order = slot in `MoePipelines::tiled`).
+pub(crate) const TILED_TYPES: [GgmlType; 20] = [
+    GgmlType::Q4K,
+    GgmlType::Q5K,
+    GgmlType::Q6K,
+    GgmlType::Q8_0,
+    GgmlType::Q2K,
+    GgmlType::Q3K,
+    GgmlType::NVFP4,
+    GgmlType::F16,
+    GgmlType::BF16,
+    GgmlType::F32,
+    GgmlType::Q4_0,
+    GgmlType::Q4_1,
+    GgmlType::Q5_0,
+    GgmlType::Q5_1,
+    GgmlType::MXFP4,
+    GgmlType::IQ4NL,
+    GgmlType::IQ4XS,
+    GgmlType::IQ2S,
+    GgmlType::IQ3XXS,
+    GgmlType::IQ3S,
+];
 
 impl MoePipelines {
     pub(crate) fn compile(
@@ -1813,6 +1845,10 @@ impl MoePipelines {
         let layout_ro_rw = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tllm-moe-ro-rw"),
             entries: &[uni(0), sto(1, true), sto(2, false)],
+        });
+        let layout_tile_jobs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tllm-moe-tile-jobs"),
+            entries: &[uni(0), sto(1, true), sto(2, false), sto(3, false)],
         });
         let make = |label: &str, wgsl: &str, layout: &wgpu::BindGroupLayout| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1913,8 +1949,58 @@ impl MoePipelines {
                     nvfp4: sg(QKind::NVFP4),
                 }
             }),
+            tile_jobs: make("moe_tile_jobs", crate::tile_gemm::MOE_TILE_JOBS_WGSL, &layout_tile_jobs),
+            layout_tile_jobs,
+            tiled: TILED_TYPES.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            tile_cfg: crate::tile_gemm::TileCfg::default_cfg(),
+            device: device.clone(),
+            layout_ro3_rw: layout_ro3_rw.clone(),
             layout_ro_rw,
         }
+    }
+
+    /// Tiled (expert-sorted, shared-memory GEMM) `mul_mat_id` pipeline for `ty` at width `n_in`, compiled on first
+    /// use; `None` when the type has no tiled kernel or `TLLM_WGPU_NO_MOE_TILE` is set.
+    pub(crate) fn tiled_pipeline(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_MOE_TILE").is_some()) {
+            return None;
+        }
+        if !crate::tile_gemm::has_tiled_moe(ty, n_in) {
+            return None;
+        }
+        let idx = TILED_TYPES.iter().position(|t| *t == ty)?;
+        Some(self.tiled[idx].get_or_init(|| {
+            let label = format!("mul_mat_id_tile_{ty:?}");
+            let wgsl = crate::tile_gemm::moe_tile_gemm_wgsl(ty, self.tile_cfg).expect("tiled kernel");
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&label),
+                source: wgpu::ShaderSource::Wgsl(crate::wview::patch_weight_wgsl(&label, &wgsl).into_owned().into()),
+            });
+            let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&label),
+                bind_group_layouts: &[&self.layout_ro3_rw],
+                push_constant_ranges: &[],
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(&label),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        }))
+    }
+
+    /// Slots per tile of the tiled kernels.
+    pub(crate) fn tile_bm(&self) -> u32 {
+        self.tile_cfg.bm
+    }
+
+    /// `(gx, gy)` output-tile grid (`BN` outputs per workgroup) of the tiled kernels.
+    pub(crate) fn tile_groups(&self, n_out: usize, max_wg: u32) -> (u32, u32) {
+        crate::shaders::tiled_workgroups(self.tile_cfg.out_tiles(n_out), max_wg)
     }
 
     /// `(gx, gy)` workgroup grid covering `n_out` output rows for [`Self::mul_mat_id_pipeline_for`]
