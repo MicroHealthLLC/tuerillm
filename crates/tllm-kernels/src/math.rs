@@ -216,6 +216,7 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
         34 => n_in / 256 * 54,    // TQ1_0
         35 => n_in / 256 * 66,    // TQ2_0
         39 => n_in / 32 * 17,     // MXFP4
+        42 => n_in / 64 * 18,     // Q2_0
         44 => n_in / 64 * 36,     // NVFP4
         _ => 0,
     }
@@ -461,6 +462,14 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
             let qb = *w.add(base + 4 + s * 8 + (r & 7));
             let nib = if r < 8 { qb & 0x0f } else { qb >> 4 };
             MXFP4_VALUES[nib as usize] * 2.0 * d
+        }
+        42 => {
+            // Q2_0: 64 elems / 18 B (`f16 d`, `qs[16]`); `(q - 1) * d`, q = 2-bit field j % 4 of byte j / 4.
+            let base = (e / 64) * 18;
+            let j = e & 63;
+            let d = f16_to_f32(*w.add(base), *w.add(base + 1));
+            let q = ((*w.add(base + 2 + (j >> 2)) >> ((j & 3) * 2)) & 3) as i32;
+            d * ((q - 1) as f32)
         }
         _ => 0.0,
     }
