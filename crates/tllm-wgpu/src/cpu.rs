@@ -3452,6 +3452,23 @@ fn route_experts_g(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// `from_parts_gpu` defers the CPU-only RAM-tier expert copies; `fill_ram` restores them (the no-GPU-graph and
+    /// failed-self-check path of `WgpuBackend::load`).
+    #[test]
+    fn deferred_ram_experts_are_filled_on_demand() {
+        let mut g = Gguf::new_in_memory(std::collections::HashMap::new());
+        let data: Vec<u8> = (0..4 * 2 * 4 * 4).map(|i| i as u8).collect(); // 4 experts of 2 rows x 4 f32
+        g.add_owned_tensor("blk.0.ffn_up_exps.weight", vec![4, 2, 4], GgmlType::F32, &data).unwrap();
+        let mut b = HostExpertBank::load_opt(&g, "blk.0.ffn_up_exps.weight", 0, 1, 2, true).unwrap();
+        assert!(b.ram_experts.is_empty() && b.ram_pending == Some((1, 3)));
+        b.fill_ram(&g).unwrap();
+        assert_eq!(b.ram_experts.len(), 2);
+        assert_eq!(b.ram_experts[&1], data[32..64]);
+        assert!(b.ram_pending.is_none());
+        let eager = HostExpertBank::load(&g, "blk.0.ffn_up_exps.weight", 0, 1, 2).unwrap();
+        assert_eq!(eager.ram_experts.len(), 2);
+    }
+
     use super::*;
     use tllm_gguf::write::Builder;
     use tllm_gguf::Value;

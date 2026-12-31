@@ -1618,17 +1618,6 @@ impl WgpuBackend {
         if g4_decoder.is_some() {
             tracing::info!("Gemma4 GPU-resident graph enabled (decode, prefill, verify)");
         }
-        if decoder.is_none()
-            && ink_decoder.is_none()
-            && q4_decoder.is_none()
-            && ds_decoder.is_none()
-            && nemo_decoder.is_none()
-            && ling_decoder.is_none()
-            && g4_decoder.is_none()
-        {
-            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
-            inner.fill_ram_experts()?;
-        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1641,6 +1630,18 @@ impl WgpuBackend {
             && g4_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
+        }
+        // No GPU graph (or the self-check switched a failing one off): the CPU path keeps its RAM-tier experts.
+        if decoder.is_none()
+            && ink_decoder.is_none()
+            && q4_decoder.is_none()
+            && ds_decoder.is_none()
+            && nemo_decoder.is_none()
+            && ling_decoder.is_none()
+            && g4_decoder.is_none()
+        {
+            // No GPU graph: the CPU path keeps its RAM-tier experts after all.
+            inner.fill_ram_experts()?;
         }
         if decoder.is_none()
             && ink_decoder.is_none()
