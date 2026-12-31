@@ -170,6 +170,21 @@ impl Gguf {
                 parts.push(parse_shard(p, i)?);
             }
         }
+        // A separate per-layer (n-gram / Engram) table GGUF holding only `per_layer_token_embd.weight`, given by
+        // `TLLM_GGUF_EXTRA` or found next to a split model as `*engram*.gguf` / `*ngram*.gguf`, is appended as an
+        // extra shard (llama.cpp does the same with extra `-m` paths) and replaces the model's own copy, if any.
+        for extra in ple_only_extras(path) {
+            let idx = parts.len();
+            if let Ok(p) = parse_shard(&extra, idx) {
+                if p.tensors.len() == 1 && p.tensors[0].name == "per_layer_token_embd.weight" {
+                    for q in &mut parts {
+                        q.tensors.retain(|t| t.name != "per_layer_token_embd.weight");
+                    }
+                    parts.push(p);
+                    break;
+                }
+            }
+        }
         let version = parts[0].version;
         let mut metadata = HashMap::new();
         let mut tensors = Vec::new();
@@ -426,6 +441,29 @@ pub fn parse_header(buf: &[u8], path: &Path) -> Result<Header> {
 }
 
 /// `foo-00001-of-00003.gguf` -> all three paths, if present.
+/// Candidate per-layer-embedding-only GGUFs for the model at `path`: `TLLM_GGUF_EXTRA`, else (split models only) a
+/// sibling whose name contains `engram` / `ngram`.
+fn ple_only_extras(path: &Path) -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("TLLM_GGUF_EXTRA").filter(|s| !s.is_empty()) {
+        return vec![PathBuf::from(p)];
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name.contains("-of-") {
+        return vec![];
+    }
+    let Ok(rd) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return vec![] };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            n.ends_with(".gguf") && !n.contains("-of-") && (n.contains("engram") || n.contains("ngram"))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 fn split_siblings(path: &Path, count: u16) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return vec![] };
     let tail = format!("-of-{count:05}.gguf");

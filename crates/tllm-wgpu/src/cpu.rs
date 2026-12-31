@@ -268,6 +268,7 @@ fn tensor_priority(name: &str, has_separate_output: bool) -> u8 {
         || name.contains("hc_")
         || name.contains(".ple_")
         || name.contains(".indexer.")
+        || name.contains("engram_")
         // Dory2.0 loop-seam state update (`state_update.weight`): applied once per loop.
         || name.starts_with("state_update")
     {
@@ -1779,7 +1780,7 @@ impl CpuGgufBackend {
             bail!("layer {layer} is not a MoE layer");
         };
         let logits = router.matmul(&self.gguf, &CpuOnlyAccel, xn, rows, self.n_threads)?;
-        let sigmoid = self.cfg.moe_gating == MoeGating::Sigmoid;
+        let gating = self.cfg.moe_gating;
         let mut ranks = Vec::with_capacity(rows * n_experts);
         let mut probs = Vec::with_capacity(rows * n_experts);
         for r in 0..rows {
@@ -1787,7 +1788,11 @@ impl CpuGgufBackend {
             let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum: f32 = l.iter().map(|&v| (v - mx).exp()).sum::<f32>().max(1e-12);
             for (i, &v) in l.iter().enumerate() {
-                let p = if sigmoid { sigmoid_f32(v) } else { (v - mx).exp() / sum };
+                let p = match gating {
+                    MoeGating::Sigmoid => sigmoid_f32(v),
+                    MoeGating::SqrtSoftplus => deepseek41::softplus(v).sqrt(),
+                    _ => (v - mx).exp() / sum,
+                };
                 probs.push(p);
                 ranks.push(p + router_bias.as_ref().and_then(|b| b.get(i).copied()).unwrap_or(0.0));
             }

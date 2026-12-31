@@ -100,7 +100,12 @@ fn main(
 
     if (params.use_sigmoid != 0u) {
         for (var i: u32 = tid; i < n_exp; i = i + 64u) {
-            let p = 1.0 / (1.0 + exp(-logits[base + i]));
+            let lg = logits[base + i];
+            // `use_sigmoid == 2`: DeepSeek-V4 sqrt(softplus) gating.
+            var p = 1.0 / (1.0 + exp(-lg));
+            if (params.use_sigmoid == 2u) {
+                p = sqrt(select(log(1.0 + exp(lg)), lg, lg > 20.0));
+            }
             probs[i] = p;
             let b = select(0.0, bias[i], params.has_bias != 0u);
             ranks[i] = p + b;
@@ -223,7 +228,12 @@ fn main(
 
     if (params.use_sigmoid != 0u) {
         for (var i: u32 = tid; i < n_exp; i = i + 64u) {
-            let p = 1.0 / (1.0 + exp(-logits[base + i]));
+            let lg = logits[base + i];
+            // `use_sigmoid == 2`: DeepSeek-V4 sqrt(softplus) gating.
+            var p = 1.0 / (1.0 + exp(-lg));
+            if (params.use_sigmoid == 2u) {
+                p = sqrt(select(log(1.0 + exp(lg)), lg, lg > 20.0));
+            }
             probs[i] = p;
             let b = select(0.0, bias[i], params.has_bias != 0u);
             ranks[i] = p + b;
