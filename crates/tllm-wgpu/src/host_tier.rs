@@ -366,6 +366,17 @@ impl TierState {
         if ord == 0 {
             return None;
         }
+        {
+            // Let the per-layer (prefill / verify) path copy experts from these mirrors with GPU DMA.
+            let mut reg = accel.host_src.write().unwrap_or_else(|e| e.into_inner());
+            for j in &jobs {
+                if let Some(tl) = &layers[j.il] {
+                    for (name, hb) in j.names.iter().zip([&tl.gate, &tl.up, &tl.down]) {
+                        reg.insert((*name).clone(), (hb.buf.clone(), hb.stride));
+                    }
+                }
+            }
+        }
         let jobs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tier_jobs"),
             size: 4 * TABLE_BYTES,

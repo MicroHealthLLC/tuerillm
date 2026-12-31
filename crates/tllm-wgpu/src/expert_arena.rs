@@ -654,6 +654,7 @@ pub(crate) fn arena_route(
                 stats.bytes_loaded += load_expert_slot(inner, accel, name, e, slot)?;
             }
         }
+        flush_slot_copies(accel);
     }
     out.copy_ns = t_copy.elapsed().as_nanos() as u64;
     if out.copies > 0 {
@@ -737,6 +738,7 @@ pub(crate) fn arena_wave_load(
             bytes += load_expert_slot(inner, accel, name, e, slot)?;
         }
     }
+    flush_slot_copies(accel);
     let mut mc = cache.lock().unwrap_or_else(|p| p.into_inner());
     mc.stats.bytes_loaded += bytes;
     mc.stats.stalls += 1;
@@ -857,11 +859,15 @@ pub(crate) fn arena_ahead_copy(
             mc.stats.pred_loads += 1;
         }
     }
+    flush_slot_copies(accel);
     Ok(())
 }
 
 /// Start reading routed expert `e` of bank `name` from disk.
 fn prefetch_expert(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize) {
+    if has_host_src(accel, name) {
+        return;
+    }
     let t0 = std::time::Instant::now();
     prefetch_expert_inner(inner, accel, name, e);
     phase_add(5, t0);
@@ -947,12 +953,77 @@ fn prefetch_expert_inner(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, 
     }
 }
 
-/// Copy routed expert `e` of bank `name` into VRAM slot `slot`.
+/// One recorded expert -> slot copy from a host mirror (see [`WgpuAccel::host_src`]).
+pub(crate) struct SlotCopy {
+    /// Hash of the bank name (groups the copies of one bank).
+    key: u64,
+    src: wgpu::Buffer,
+    src_off: u64,
+    dst: wgpu::Buffer,
+    dst_off: u64,
+    size: u64,
+}
+
+/// Submit the slot copies recorded since the last flush as one command buffer (queue order keeps them ahead of any
+/// later dispatch). Call after a batch of [`load_expert_slot`]s and before the compute that reads the slots.
+pub(crate) fn flush_slot_copies(accel: &WgpuAccel) {
+    let mut copies = std::mem::take(&mut *accel.pending_copies.lock().unwrap_or_else(|p| p.into_inner()));
+    // Group per destination bank, ascending slot (stable: a repeated slot keeps its order).
+    copies.sort_by_key(|c| (c.key, c.dst_off));
+    if copies.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut enc = accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("slot_copies") });
+    // Merge neighbours (same buffers, consecutive offsets) into one copy: gate/up/down of adjacent slots.
+    let mut i = 0;
+    while i < copies.len() {
+        let c = &copies[i];
+        let mut size = c.size;
+        let mut j = i + 1;
+        while j < copies.len()
+            && copies[j].src == c.src
+            && copies[j].dst == c.dst
+            && copies[j].src_off == c.src_off + size
+            && copies[j].dst_off == c.dst_off + size
+        {
+            size += copies[j].size;
+            j += 1;
+        }
+        enc.copy_buffer_to_buffer(&c.src, c.src_off, &c.dst, c.dst_off, size);
+        i = j;
+    }
+    accel.queue.submit(Some(enc.finish()));
+    phase_add(6, t0);
+}
+
+/// Whether routed bank `name` has a host-RAM mirror (copies then run as GPU DMA, no disk read-ahead needed).
+fn has_host_src(accel: &WgpuAccel, name: &str) -> bool {
+    accel.host_src.read().unwrap_or_else(|p| p.into_inner()).contains_key(name)
+}
+
+/// Copy routed expert `e` of bank `name` into VRAM slot `slot`. From a host mirror the copy is only recorded
+/// ([`flush_slot_copies`] submits it); otherwise it is a `write_buffer` from the mapped file.
 fn load_expert_slot(inner: &CpuGgufBackend, accel: &WgpuAccel, name: &str, e: usize, slot: usize) -> Result<u64> {
     let bank = accel.expert_banks.get(name).with_context(|| format!("no expert bank {name}"))?;
+    let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
+    if let Some((src, stride)) = accel.host_src.read().unwrap_or_else(|p| p.into_inner()).get(name) {
+        let stride = *stride as u64;
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        accel.pending_copies.lock().unwrap_or_else(|p| p.into_inner()).push(SlotCopy {
+            key: h.finish(),
+            src: src.clone(),
+            src_off: e as u64 * stride,
+            dst: bank.chunks[0].buf.clone(),
+            dst_off: bank.chunks[0].off + slot as u64 * stride,
+            size: stride,
+        });
+        return Ok(eb as u64);
+    }
     let t = inner.gguf.tensor(name)?;
     let full = inner.gguf.tensor_bytes(t)?;
-    let eb = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
     let src = full.get(e * eb..(e + 1) * eb).with_context(|| format!("expert {e} out of range in {name}"))?;
     let off = (slot * bank.exp_stride_bytes) as u64;
     // Pads to the bank stride and appends the NVFP4 expert's scale tail.

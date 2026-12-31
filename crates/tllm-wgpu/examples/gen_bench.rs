@@ -70,6 +70,7 @@ fn main() -> anyhow::Result<()> {
         need_logits: true,
         embed_overrides: vec![],
     };
+    let pchunk: usize = std::env::var("TLLM_BENCH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
     let mut pp_rates = vec![];
     let mut tg_rates = vec![];
     for rep in 0..=reps {
@@ -88,7 +89,7 @@ fn main() -> anyhow::Result<()> {
         let mut last = 0u32;
         let prompt = toks(pp, 3 + rep, cur_text);
         let mut first_chunk = 0.0f64;
-        for (ci, chunk) in prompt.chunks(512).enumerate() {
+        for (ci, chunk) in prompt.chunks(pchunk).enumerate() {
             let tc = Instant::now();
             match &be.forward_step(&[item(seq, chunk.to_vec(), pos)], &[true])?[0] {
                 StepLogits::GreedyToken(tk) => last = *tk,
