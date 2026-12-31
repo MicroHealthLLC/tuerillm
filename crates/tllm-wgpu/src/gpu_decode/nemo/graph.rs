@@ -18,7 +18,15 @@ struct HcRead<'a> {
 }
 
 impl NemoGpuDecoder {
-    fn copy(&self, r: &mut Rec, src: &wgpu::Buffer, dst: &wgpu::Buffer, len: usize, so: usize, d_off: usize) -> Result<()> {
+    fn copy(
+        &self,
+        r: &mut Rec,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        len: usize,
+        so: usize,
+        d_off: usize,
+    ) -> Result<()> {
         let g = r.elem_groups(len);
         let prm = CopyParams { len: len as u32, src_off: so as u32, dst_off: d_off as u32, wg_x: g.0 };
         r.dispatch(&self.base.copy, &self.base.l_ro_rw, &[src, dst], bytemuck::bytes_of(&prm), (g.0, g.1, 1))
@@ -75,7 +83,13 @@ impl NemoGpuDecoder {
                 out_tile_x: gx,
                 w_off: gw.chunks[0].buf.w_off(),
             };
-            r.dispatch(gemm, &pl.layout_ro_ro_rw, &[x, &gw.chunks[0].buf, out], bytemuck::bytes_of(&prm), (gx, gy, gz))?;
+            r.dispatch(
+                gemm,
+                &pl.layout_ro_ro_rw,
+                &[x, &gw.chunks[0].buf, out],
+                bytemuck::bytes_of(&prm),
+                (gx, gy, gz),
+            )?;
         } else if single {
             let (pipe, rpw) = pl.matvec_pipeline_for(gw.ty, n_in).context("no matvec kernel")?;
             let (gx, gy) = pl.matvec_groups_for(gw.ty, n_out, n_in);
@@ -146,6 +160,7 @@ impl NemoGpuDecoder {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mul_mat_id(
         &self,
         accel: &WgpuAccel,
@@ -173,14 +188,9 @@ impl NemoGpuDecoder {
         };
         let bufs: [&dyn crate::wview::AsWeight; 4] = [x, &bank.chunks[0], jobs, out];
         match indirect {
-            Some(at) => r.dispatch_indirect(
-                pipe,
-                &pl.layout_ro3_rw,
-                &bufs,
-                bytemuck::bytes_of(&prm),
-                &self.s.moe_args,
-                at,
-            ),
+            Some(at) => {
+                r.dispatch_indirect(pipe, &pl.layout_ro3_rw, &bufs, bytemuck::bytes_of(&prm), &self.s.moe_args, at)
+            }
             None => r.dispatch(pipe, &pl.layout_ro3_rw, &bufs, bytemuck::bytes_of(&prm), (gx, gy, n_groups as u32)),
         }
     }
@@ -201,7 +211,8 @@ impl NemoGpuDecoder {
         n_tok: usize,
     ) -> Result<()> {
         let s = &self.s;
-        let flags = u32::from(pending.is_some()) | (u32::from(reads[0].is_some()) << 1) | (u32::from(reads[1].is_some()) << 2);
+        let flags =
+            u32::from(pending.is_some()) | (u32::from(reads[0].is_some()) << 1) | (u32::from(reads[1].is_some()) << 2);
         let r1 = reads[0].map_or(0, |x| x.r_off);
         let r2 = reads[1].map_or(0, |x| x.r_off);
         let prm = [
@@ -445,16 +456,7 @@ impl NemoGpuDecoder {
                 }
                 // Shared expert up projection runs beside the routed experts; one activation pass covers both.
                 self.mm(accel, r, &mx.sh_up, &s.cur, &s.sh_fm, m)?;
-                self.mul_mat_id(
-                    accel,
-                    r,
-                    &mx.up_exps,
-                    &s.lat,
-                    &s.moe_jobs,
-                    &s.moe_fm,
-                    n_slots,
-                    grouped.then_some(0),
-                )?;
+                self.mul_mat_id(accel, r, &mx.up_exps, &s.lat, &s.moe_jobs, &s.moe_fm, n_slots, grouped.then_some(0))?;
                 self.relu2c(r, &s.sh_fm, m * mx.sh_up.n_out, &s.moe_fm, n_slots * mx.inter)?;
                 self.mul_mat_id(
                     accel,
@@ -566,7 +568,8 @@ impl NemoGpuDecoder {
         } else {
             1
         };
-        let sample_req = if logit_rows == 1 && !all_logits && self.sampler.is_some() { self.sample_req.take() } else { None };
+        let sample_req =
+            if logit_rows == 1 && !all_logits && self.sampler.is_some() { self.sample_req.take() } else { None };
         self.ensure_scratch(accel, m, logit_rows);
         self.ensure_seq(accel, seq, start_pos + m)?;
         let has_gdp = self.gdp_dims.iter().any(Option::is_some);
@@ -596,9 +599,7 @@ impl NemoGpuDecoder {
                     enc.clear_buffer(sb, 0, None);
                     enc.clear_buffer(cb, 0, None);
                 }
-                if let (Some(slot), Some(Some(cks)), Some(Some(ckc))) =
-                    (restore, gs.ck_s.get(il), gs.ck_conv.get(il))
-                {
+                if let (Some(slot), Some(Some(cks)), Some(Some(ckc))) = (restore, gs.ck_s.get(il), gs.ck_conv.get(il)) {
                     enc.copy_buffer_to_buffer(cks, slot as u64 * sbytes, sb, 0, sbytes);
                     enc.copy_buffer_to_buffer(ckc, slot as u64 * cbytes, cb, 0, cbytes);
                 }
@@ -614,7 +615,8 @@ impl NemoGpuDecoder {
         let pass = enc
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nemo_forward"), timestamp_writes: None })
             .forget_lifetime();
-        let mut r = Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer: None };
+        let mut r =
+            Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: Some(enc), timer: None };
         let rec = self.record(accel, &mut r, &gs, m, start_pos, logit_rows, all_logits, ck_on);
         r.pass = None;
         let mut enc = r.enc.take().context("encoder")?;
@@ -650,7 +652,8 @@ impl NemoGpuDecoder {
         gs.hist.extend_from_slice(tokens);
         gs.ck = ck_on.then_some((start_pos, m + 1));
         self.seqs.insert(seq, gs);
-        let logits = if n_rows > 0 { Some(read_staging(device, &self.s.staging_logits, n_rows * vocab)?) } else { None };
+        let logits =
+            if n_rows > 0 { Some(read_staging(device, &self.s.staging_logits, n_rows * vocab)?) } else { None };
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());

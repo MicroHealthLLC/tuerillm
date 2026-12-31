@@ -91,6 +91,7 @@ pub(crate) struct NemoDesc {
     pub head_dim: usize,
     pub attn_scale: f32,
     pub max_context: usize,
+    #[allow(dead_code)]
     pub idx_top_k: usize,
     pub expert_weights_scale: f32,
 }
