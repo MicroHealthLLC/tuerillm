@@ -51,6 +51,7 @@ pub struct MimoLoadOpts {
 struct MimoKernels {
     prep: CudaFunction,
     attn: CudaFunction,
+    attn_tile: CudaFunction,
     route: CudaFunction,
     scale_add: CudaFunction,
 }
@@ -73,6 +74,7 @@ impl MimoKernels {
         Ok(Self {
             prep: f("mimo_prep_f32")?,
             attn: f("mimo_attn_f32")?,
+            attn_tile: f("mimo_attn_tile_f32")?,
             route: f("mimo_route_f32")?,
             scale_add: f("mimo_scale_add_f32")?,
         })
@@ -182,6 +184,8 @@ struct Env<'a> {
     bs: u32,
     /// Block-table row stride (`u32` entries per item).
     stride: u32,
+    /// Prefill runs `(first token, length, item row, first position)`; empty = decode shape (one token per item).
+    runs: Vec<(usize, usize, u32, u32)>,
     events: &'a TpEventBarrier,
     cells: &'a [SyncCell],
     barrier: &'a std::sync::Barrier,
@@ -249,6 +253,10 @@ impl Rank {
                 // SAFETY: scratch sized for `max_rows`; slots index the pool.
                 unsafe { lb.launch(cfg1((mu, nq + 2 * nkv), 128)) }?;
             }
+            if env.runs.is_empty()
+                || 16 % (nq_l / nkv_l.max(1)).max(1) != 0
+                || cfg.head_dim_k > 192
+                || cfg.head_dim_v > 128
             {
                 let null = 0u64;
                 let mut lb = s.launch_builder(&mk.attn);
@@ -261,6 +269,38 @@ impl Rank {
                 lb.arg(&mb).arg(&bs).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&window).arg(&scale).arg(&dt);
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((mu, nq), 128)) }?;
+            } else {
+                // Prefill: one tiled launch per run of consecutive tokens of a sequence.
+                let g = nq_l / nkv_l;
+                let (q_base, o_base, t_base) = {
+                    let (a, _g1) = sc.q.device_ptr(s);
+                    let (b, _g2) = sc.attn.device_ptr(s);
+                    let (c, _g3) = inp.tab.device_ptr(s);
+                    (a, b, c)
+                };
+                let sink_ptr = match &lw.sinks {
+                    Some(sk) => sk.device_ptr(s).0,
+                    None => 0u64,
+                };
+                let (kp, vp) = (k_pools[il].device_ptr(s).0, v_pools[il].device_ptr(s).0);
+                for &(tok0, len, item, pos0) in &env.runs {
+                    let qp = q_base + (tok0 * nq_l * cfg.head_dim_k * 4) as u64;
+                    let op = o_base + (tok0 * nq_l * cfg.head_dim_v * 4) as u64;
+                    let tp = t_base + (item as usize * env.stride as usize * 4) as u64;
+                    let lenu = len as u32;
+                    let mut lb = s.launch_builder(&mk.attn_tile);
+                    lb.arg(&op).arg(&qp).arg(&sink_ptr).arg(&kp).arg(&vp).arg(&tp).arg(&pos0).arg(&lenu);
+                    lb.arg(&bs).arg(&nq).arg(&nkv).arg(&hdk).arg(&hdv).arg(&window).arg(&scale).arg(&dt);
+                    let blocks = len.div_ceil(16 / g) as u32;
+                    // SAFETY: pointers address this rank's scratch / pools; the run lies inside the batch.
+                    unsafe {
+                        lb.launch(LaunchConfig {
+                            grid_dim: (blocks, nkv, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }?;
+                }
             }
             lw.wo.matmul(k, cell(), &sc.attn, None, mu)?;
             reduce(&mut sc.ar_acc, &mut sc.ar_recv)?;
@@ -660,6 +700,17 @@ impl MimoBackend {
         let h = cfg.hidden;
         let (cg, sg) = self.rope_tables(b.pos, cfg.rope_base);
         let (cs, ss) = self.rope_tables(b.pos, cfg.rope_base_swa);
+        // Runs of consecutive tokens of one sequence; a batch of single-token runs is the decode shape.
+        let mut runs: Vec<(usize, usize, u32, u32)> = Vec::new();
+        for i in 0..m {
+            match runs.last_mut() {
+                Some(r) if r.2 == b.item[i] && b.pos[i] == r.3 + r.1 as u32 => r.1 += 1,
+                _ => runs.push((i, 1, b.item[i], b.pos[i])),
+            }
+        }
+        let tile_on = std::env::var("TLLM_MIMO_TILE").map_or(true, |v| v != "0");
+        let decode_shape = runs.iter().all(|r| r.1 == 1) || !tile_on;
+        let runs = if decode_shape { Vec::new() } else { runs };
         let barrier = std::sync::Barrier::new(w);
         let (ctxs, streams, kernels, events) = (&self.tp.ctxs, &self.tp.streams, &self.tp.kernels, &*self.tp.events);
         let (ranks, cells) = (&self.ranks, &self.cells);
@@ -669,11 +720,13 @@ impl MimoBackend {
             kv_dtype: self.kv_dtype,
             bs: self.block_size as u32,
             stride: self.tab_stride as u32,
+            runs,
             events,
             cells,
             barrier: &barrier,
         };
-        let use_graph = mimo_graph_enabled() && m <= GRAPH_MAX_ROWS && !MIMO_GRAPH_BROKEN.load(Ordering::Relaxed);
+        let use_graph =
+            mimo_graph_enabled() && decode_shape && m <= GRAPH_MAX_ROWS && !MIMO_GRAPH_BROKEN.load(Ordering::Relaxed);
         let outs = self.tp.pool.parallel_for(|gi| -> Result<BatchOut> {
             // SAFETY: bind this worker thread to its GPU context.
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
@@ -875,5 +928,83 @@ impl Backend for MimoBackend {
 
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         bail!("MiMo is a chat/completion model; use /v1/chat/completions")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cudarc::driver::CudaContext;
+
+    /// GPU: the tiled prefill attention must match the per-(token, head) reference kernel (sinks, GQA packing, sliding
+    /// window, runs starting at a non-zero position).
+    #[test]
+    fn gpu_attn_tile_matches_reference() -> Result<()> {
+        if !crate::driver_present() {
+            eprintln!("skip gpu_attn_tile_matches_reference: no NVIDIA driver");
+            return Ok(());
+        }
+        let ctx = CudaContext::new(0)?;
+        let s = ctx.default_stream();
+        let mk = MimoKernels::load(&s)?;
+        let (hdk, hdv, bs) = (192usize, 128usize, 16usize);
+        let mut seed = 0x1234_5678_u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32) - 0.5
+        };
+        for &(nq, nkv, window, pos0, len) in
+            &[(16usize, 1usize, 0usize, 0usize, 37usize), (16, 2, 0, 0, 37), (16, 2, 12, 20, 45), (16, 1, 0, 33, 7)]
+        {
+            let total = pos0 + len;
+            let nblk = total.div_ceil(bs) + 1;
+            let bf = |x: f32| (x.to_bits() >> 16) as u16;
+            let kdata: Vec<u16> = (0..nblk * bs * nkv * hdk).map(|_| bf(rnd() * 2.0)).collect();
+            let vdata: Vec<u16> = (0..nblk * bs * nkv * hdv).map(|_| bf(rnd() * 2.0)).collect();
+            let kb: Vec<u8> = kdata.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let vb: Vec<u8> = vdata.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let q: Vec<f32> = (0..len * nq * hdk).map(|_| rnd() * 2.0).collect();
+            let sinks: Vec<f32> = (0..nq).map(|_| rnd() * 2.0).collect();
+            let table: Vec<u32> = (0..nblk as u32).collect();
+            let (k_pool, v_pool) = (s.clone_htod(&kb)?, s.clone_htod(&vb)?);
+            let (qd, sk, tab) = (s.clone_htod(&q)?, s.clone_htod(&sinks)?, s.clone_htod(&table)?);
+            let item = s.clone_htod(&vec![0u32; len])?;
+            let pos: Vec<u32> = (0..len as u32).map(|i| pos0 as u32 + i).collect();
+            let posd = s.clone_htod(&pos)?;
+            let mut ref_out = s.alloc_zeros::<f32>(len * nq * hdv)?;
+            let mut tile_out = s.alloc_zeros::<f32>(len * nq * hdv)?;
+            let (mb, bsu, nqu, nkvu, hdku, hdvu, win, scale, dt) =
+                (nblk as u32, bs as u32, nq as u32, nkv as u32, hdk as u32, hdv as u32, window as u32, 0.07f32, 1u32);
+            {
+                let mut lb = s.launch_builder(&mk.attn);
+                lb.arg(&mut ref_out).arg(&qd).arg(&sk).arg(&k_pool).arg(&v_pool).arg(&tab).arg(&item).arg(&posd);
+                lb.arg(&mb).arg(&bsu).arg(&nqu).arg(&nkvu).arg(&hdku).arg(&hdvu).arg(&win).arg(&scale).arg(&dt);
+                // SAFETY: buffers sized above.
+                unsafe { lb.launch(cfg1((len as u32, nqu), 128)) }?;
+            }
+            {
+                let g = nq / nkv;
+                let (p0, l32) = (pos0 as u32, len as u32);
+                let mut lb = s.launch_builder(&mk.attn_tile);
+                lb.arg(&mut tile_out).arg(&qd).arg(&sk).arg(&k_pool).arg(&v_pool).arg(&tab).arg(&p0).arg(&l32);
+                lb.arg(&bsu).arg(&nqu).arg(&nkvu).arg(&hdku).arg(&hdvu).arg(&win).arg(&scale).arg(&dt);
+                // SAFETY: as above.
+                unsafe {
+                    lb.launch(LaunchConfig {
+                        grid_dim: (len.div_ceil(16 / g) as u32, nkvu, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }?;
+            }
+            let (a, b) = (s.clone_dtoh(&ref_out)?, s.clone_dtoh(&tile_out)?);
+            let maxd = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let maxv = a.iter().map(|x| x.abs()).fold(0f32, f32::max);
+            assert!(
+                maxd < 2e-4 * maxv.max(1.0),
+                "nq {nq} nkv {nkv} win {window} pos0 {pos0} len {len}: max diff {maxd} (max |ref| {maxv})"
+            );
+        }
+        Ok(())
     }
 }
