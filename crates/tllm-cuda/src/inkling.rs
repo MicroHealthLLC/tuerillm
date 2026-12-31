@@ -337,7 +337,11 @@ pub struct InkKernels {
     convolve: CudaFunction,
     conv_hist: CudaFunction,
     l2_clip: CudaFunction,
-    argmax: CudaFunction,
+    argmax_part: CudaFunction,
+    argmax_fin: CudaFunction,
+    argmax_scratch: RefCell<CudaSlice<u32>>,
+    qk_prep: CudaFunction,
+    convolve2: CudaFunction,
     attn: CudaFunction,
     /// Tensor-core FA2 prefill with relative bias + sink (sm_80 module, `head_dim == 128`, `d_rel == 16`).
     fa: Option<CudaFunction>,
@@ -356,6 +360,8 @@ pub struct InkKernels {
     moe_up_q8: CudaFunction,
     /// `TLLM_INK_V1=1` selects the pre-round-4 kernels (attention merge, RMSNorm) for A/B runs.
     v1: bool,
+    /// Fused small kernels (K/V conv pair, q/k/v/r prep); `TLLM_INK_NO_FUSE=1` restores the separate launches.
+    fuse: bool,
     rms_norm2: CudaFunction,
     moe_down_q8: CudaFunction,
     moe_down_q_split: CudaFunction,
@@ -444,7 +450,11 @@ impl InkKernels {
             convolve: f("ink_convolve_f32")?,
             conv_hist: f("ink_conv_hist_f32")?,
             l2_clip: f("ink_l2_clip_f32")?,
-            argmax: f("ink_argmax_f32")?,
+            argmax_part: f("ink_argmax_part_f32")?,
+            argmax_fin: f("ink_argmax_fin_f32")?,
+            argmax_scratch: RefCell::new(s.alloc_zeros(1 << 18)?),
+            qk_prep: f("ink_qk_prep_f32")?,
+            convolve2: f("ink_convolve2_f32")?,
             attn: f("ink_attn_f32")?,
             route: f("ink_route_f32")?,
             route_w32: f("ink_route_w32_f32")?,
@@ -455,6 +465,7 @@ impl InkKernels {
             moe_down_q: f("ink_moe_down_q_f32")?,
             moe_up_q8: f("ink_moe_up_q8_f32")?,
             v1: std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1"),
+            fuse: std::env::var("TLLM_INK_NO_FUSE").is_err(),
             rms_norm2: f("ink_rms_norm_f32")?,
             moe_down_q8: f("ink_moe_down_q8_f32")?,
             moe_down_q_split: f("ink_moe_down_q_split_f32")?,
@@ -1085,9 +1096,84 @@ impl InkKernels {
         stride: u32,
         n: u32,
     ) -> Result<()> {
-        let mut lb = self.s.launch_builder(&self.argmax);
-        lb.arg(out).arg(logits).arg(&n_rows).arg(&stride).arg(&n);
-        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let chunks = n.div_ceil(4096);
+        ensure!((n_rows * chunks * 2) as usize <= 1 << 18, "argmax scratch too small for {n_rows} rows");
+        let mut part = self.argmax_scratch.borrow_mut();
+        let mut lb = self.s.launch_builder(&self.argmax_part);
+        lb.arg(&mut *part).arg(logits).arg(&chunks).arg(&stride).arg(&n);
+        let cfg = LaunchConfig { grid_dim: (chunks, n_rows, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(cfg) }?;
+        let mut lb = self.s.launch_builder(&self.argmax_fin);
+        lb.arg(out).arg(&*part).arg(&chunks);
+        let cfg = LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Fused attention-input prep of one layer: L2-clip `q` (scale, tau), `k`, `r` and RMS-normalise `v`.
+    #[allow(clippy::too_many_arguments)]
+    fn qk_prep(
+        &self,
+        q: &mut CudaSlice<f32>,
+        q_scale: &CudaSlice<f32>,
+        k: &mut CudaSlice<f32>,
+        v: &mut CudaSlice<f32>,
+        r: &mut CudaSlice<f32>,
+        r_scale: &CudaSlice<f32>,
+        tau: Option<&CudaSlice<f32>>,
+        (nqh, nkvh, mu, hd, n_rel): (u32, u32, u32, u32, u32),
+        (thr_q, thr_r, eps): (f32, f32, f32),
+    ) -> Result<()> {
+        let null = 0u64;
+        let mut lb = self.s.launch_builder(&self.qk_prep);
+        lb.arg(q).arg(q_scale).arg(k).arg(v).arg(r).arg(r_scale);
+        match tau {
+            Some(t) => lb.arg(t),
+            None => lb.arg(&null),
+        };
+        lb.arg(&nqh).arg(&nkvh).arg(&mu).arg(&hd).arg(&n_rel).arg(&thr_q).arg(&thr_r).arg(&eps);
+        let cfg =
+            LaunchConfig { grid_dim: (mu * (2 * nqh + 2 * nkvh), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// K and V short convolutions of one layer in a single launch (decode / short chunks; no time slicing).
+    #[allow(clippy::too_many_arguments)]
+    fn convolve_kv(
+        &self,
+        outs: (&mut CudaSlice<f32>, &mut CudaSlice<f32>),
+        curs: (&CudaSlice<f32>, &CudaSlice<f32>),
+        weights: (&CudaSlice<f32>, &CudaSlice<f32>),
+        dyns: (Option<&CudaSlice<f32>>, Option<&CudaSlice<f32>>),
+        b: &Batch,
+        hist_offs: (u32, u32),
+        n_ch: u32,
+        n_conv: u32,
+        n_heads_dyn: u32,
+    ) -> Result<()> {
+        let null = 0u64;
+        let mut lb = self.s.launch_builder(&self.convolve2);
+        lb.arg(outs.0).arg(curs.0).arg(weights.0);
+        match dyns.0 {
+            Some(d) => lb.arg(d),
+            None => lb.arg(&null),
+        };
+        lb.arg(&hist_offs.0).arg(outs.1).arg(curs.1).arg(weights.1);
+        match dyns.1 {
+            Some(d) => lb.arg(d),
+            None => lb.arg(&null),
+        };
+        lb.arg(&hist_offs.1).arg(&b.state_ptrs).arg(&b.item_start).arg(&b.item_len);
+        lb.arg(&n_ch).arg(&n_conv).arg(&n_heads_dyn);
+        let cfg = LaunchConfig {
+            grid_dim: (n_ch.div_ceil(128), b.n_items as u32, 2),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(cfg) }?;
         Ok(())
@@ -2327,10 +2413,15 @@ impl InklingBackend {
         let bytes_per_block: usize =
             kv_dims.iter().map(|d| 2 * block_size * d * kv_dtype.bytes_per_elem()).sum::<usize>().max(1);
         // Reserve room for the activation workspace; never trust the planner budget beyond free VRAM.
-        // `TLLM_INK_KV_FRAC` (default 0.85): share of the free VRAM (after the weights) given to the KV pool; the
-        // rest covers graph scratch, prefill workspaces and the CUDA context.
-        let kv_frac = std::env::var("TLLM_INK_KV_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.85);
-        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| (f as f64 * kv_frac.clamp(0.1, 0.95)) as u64);
+        // Sizing from the real free VRAM (weights are resident): the conservative 72% share always applies; when
+        // that cannot hold one full-context sequence (HF NVFP4: ~3.9 GiB free -> ~30k tokens) the pool grows up
+        // to what one `max_model_len` sequence needs, capped at `TLLM_INK_KV_FRAC` (default 0.95) of the free VRAM.
+        let kv_cap = std::env::var("TLLM_INK_KV_FRAC").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.95);
+        let one_seq = ((opts.max_context.max(1).div_ceil(block_size) + 2) * bytes_per_block) as u64;
+        let free_budget = ctx.mem_get_info().ok().map(|(f, _)| {
+            let base = (f as f64 * 0.72) as u64;
+            base.max(one_seq.min((f as f64 * kv_cap.clamp(0.1, 0.97)) as u64))
+        });
         let budget = match (opts.kv_bytes_budget, free_budget) {
             (0, Some(f)) => f / 2,
             // The planner sizes weights from the nominal GGUF types (NVFP4 experts read as 8-bit), so its KV
@@ -3102,28 +3193,44 @@ impl InklingBackend {
         let n_conv = cfg.n_conv as u32;
         let mut k = self.buf(kv_dim)?;
         let mut v = self.buf(kv_dim)?;
-        self.ik.convolve(
-            &mut k,
-            &k_raw,
-            &l.k_conv,
-            k_dyn.as_ref(),
-            b,
-            k_off as u32,
-            kv_dim as u32,
-            n_conv,
-            nkvh as u32,
-        )?;
-        self.ik.convolve(
-            &mut v,
-            &v_raw,
-            &l.v_conv,
-            v_dyn.as_ref(),
-            b,
-            v_off as u32,
-            kv_dim as u32,
-            n_conv,
-            nkvh as u32,
-        )?;
+        // Decode / short chunks (no time slicing): K and V convolutions in one launch.
+        let max_len = b.items.iter().map(|x| x.1).max().unwrap_or(0);
+        if max_len <= 128 && self.ik.fuse {
+            self.ik.convolve_kv(
+                (&mut k, &mut v),
+                (&k_raw, &v_raw),
+                (&l.k_conv, &l.v_conv),
+                (k_dyn.as_ref(), v_dyn.as_ref()),
+                b,
+                (k_off as u32, v_off as u32),
+                kv_dim as u32,
+                n_conv,
+                nkvh as u32,
+            )?;
+        } else {
+            self.ik.convolve(
+                &mut k,
+                &k_raw,
+                &l.k_conv,
+                k_dyn.as_ref(),
+                b,
+                k_off as u32,
+                kv_dim as u32,
+                n_conv,
+                nkvh as u32,
+            )?;
+            self.ik.convolve(
+                &mut v,
+                &v_raw,
+                &l.v_conv,
+                v_dyn.as_ref(),
+                b,
+                v_off as u32,
+                kv_dim as u32,
+                n_conv,
+                nkvh as u32,
+            )?;
+        }
         for t in [k_raw, v_raw].into_iter().chain(k_dyn).chain(v_dyn) {
             self.give(t);
         }
@@ -3131,10 +3238,24 @@ impl InklingBackend {
         self.lap(b, "a6 k/v conv");
         // 3. clip / normalize; full-attention layers also apply the log-scaled position multiplier.
         let tau = (!l.is_swa).then_some(&b.tau);
-        self.ik.l2_clip(&mut q, Some(&l.q_clip), tau, mu, nqh as u32, hd as u32, cfg.qk_clip)?;
-        self.ik.l2_clip(&mut k, None, None, mu, nkvh as u32, hd as u32, cfg.qk_clip)?;
-        self.k.rms_norm_inplace(&mut v, &self.ones, cfg.eps, (m * nkvh) as u32, hd as u32)?;
-        self.ik.l2_clip(&mut r_cur, Some(&l.rel_clip), tau, mu, nqh as u32, n_rel as u32, cfg.rel_clip)?;
+        if !self.ik.fuse {
+            self.ik.l2_clip(&mut q, Some(&l.q_clip), tau, mu, nqh as u32, hd as u32, cfg.qk_clip)?;
+            self.ik.l2_clip(&mut k, None, None, mu, nkvh as u32, hd as u32, cfg.qk_clip)?;
+            self.k.rms_norm_inplace(&mut v, &self.ones, cfg.eps, (m * nkvh) as u32, hd as u32)?;
+            self.ik.l2_clip(&mut r_cur, Some(&l.rel_clip), tau, mu, nqh as u32, n_rel as u32, cfg.rel_clip)?;
+        } else {
+            self.ik.qk_prep(
+                &mut q,
+                &l.q_clip,
+                &mut k,
+                &mut v,
+                &mut r_cur,
+                &l.rel_clip,
+                tau,
+                (nqh as u32, nkvh as u32, mu, hd as u32, n_rel as u32),
+                (cfg.qk_clip, cfg.rel_clip, cfg.eps),
+            )?;
+        }
 
         self.lap(b, "a7 clips+norms");
         // 4. K/V into the paged pool and relative-bias sink attention.

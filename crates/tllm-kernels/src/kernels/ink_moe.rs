@@ -2930,29 +2930,36 @@ pub unsafe extern "ptx-kernel" fn ink_rms_norm_f32(
     }
 }
 
-/// Greedy argmax over the first `n` columns of each `[stride]`-wide logits row (the padded vocab tail is
-/// excluded); one block (256 threads) per row, ties -> lowest index. Keeps greedy decode off the host:
-/// 4 bytes per row come back instead of ~800 KB.
+/// Greedy argmax, pass 1: grid `(chunks, rows)`, block 256. Block `(c, r)` scans columns
+/// `[c * 4096, min((c + 1) * 4096, n))` of row `r` (`stride` apart) and writes its `(max, index)` to
+/// `part[(r * chunks + c) * 2 ..]`. One block per row serialised ~800 KB of reads on a single SM
+/// (~140 us at m = 1); splitting the vocab over ~49 blocks makes it bandwidth bound (~8 us).
 #[no_mangle]
-pub unsafe extern "ptx-kernel" fn ink_argmax_f32(out: *mut u32, logits: *const f32, n_rows: u32, stride: u32, n: u32) {
-    let row = _block_idx_x() as u32;
-    if row >= n_rows {
-        return;
-    }
+pub unsafe extern "ptx-kernel" fn ink_argmax_part_f32(
+    part: *mut u32,
+    logits: *const f32,
+    chunks: u32,
+    stride: u32,
+    n: u32,
+) {
+    let c = _block_idx_x() as u32;
+    let row = _block_idx_y() as u32;
     let t = _thread_idx_x() as u32;
     let lane = t & 31;
     let warp = t >> 5;
     let sm: *mut u32;
     core::arch::asm!(
-        ".shared .align 4 .b8 ink_am_smem[64];",
-        "cvta.shared.u64 {0}, ink_am_smem;",
+        ".shared .align 4 .b8 ink_amp_smem[64];",
+        "cvta.shared.u64 {0}, ink_amp_smem;",
         out(reg64) sm,
     );
     let r = logits.add(row as usize * stride as usize);
+    let lo = c * 4096;
+    let hi = if lo + 4096 < n { lo + 4096 } else { n };
     let mut bv = f32::NEG_INFINITY;
     let mut bi = u32::MAX;
-    let mut j = t;
-    while j < n {
+    let mut j = lo + t;
+    while j < hi {
         let v = *r.add(j as usize);
         if v > bv || (v == bv && j < bi) {
             bv = v;
@@ -2988,6 +2995,162 @@ pub unsafe extern "ptx-kernel" fn ink_argmax_f32(out: *mut u32, logits: *const f
             }
             w += 1;
         }
+        let o = ((row * chunks + c) * 2) as usize;
+        *part.add(o) = fv.to_bits();
+        *part.add(o + 1) = fi;
+    }
+}
+
+/// Greedy argmax, pass 2: one block (64 threads) per row merges the `chunks` partials into `out[row]`
+/// (ties -> lowest index).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_argmax_fin_f32(out: *mut u32, part: *const u32, chunks: u32) {
+    let row = _block_idx_x() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let sm: *mut u32;
+    core::arch::asm!(
+        ".shared .align 4 .b8 ink_amf_smem[16];",
+        "cvta.shared.u64 {0}, ink_amf_smem;",
+        out(reg64) sm,
+    );
+    let mut bv = f32::NEG_INFINITY;
+    let mut bi = u32::MAX;
+    let mut c = t;
+    while c < chunks {
+        let o = ((row * chunks + c) * 2) as usize;
+        let v = f32::from_bits(*part.add(o));
+        let i = *part.add(o + 1);
+        if v > bv || (v == bv && i < bi) {
+            bv = v;
+            bi = i;
+        }
+        c += 64;
+    }
+    let mut off = 16;
+    while off > 0 {
+        let ov = f32::from_bits(shfl_bfly_u(bv.to_bits(), off));
+        let oi = shfl_bfly_u(bi, off);
+        if ov > bv || (ov == bv && oi < bi) {
+            bv = ov;
+            bi = oi;
+        }
+        off >>= 1;
+    }
+    let warp = t >> 5;
+    if lane == 0 {
+        *sm.add(warp as usize) = bv.to_bits();
+        *sm.add(2 + warp as usize) = bi;
+    }
+    _syncthreads();
+    if t == 0 {
+        let (v0, i0) = (f32::from_bits(*sm), *sm.add(2));
+        let (v1, i1) = (f32::from_bits(*sm.add(1)), *sm.add(3));
+        let fi = if v1 > v0 || (v1 == v0 && i1 < i0) { i1 } else { i0 };
         *out.add(row as usize) = if fi == u32::MAX { 0 } else { fi };
+    }
+}
+
+/// One RMS / L2 job of [`ink_qk_prep_f32`]: block of 128 threads, `row`-th row of `data[rows, vec_dim]`.
+#[inline(always)]
+unsafe fn qk_row_sumsq(data: *const f32, scale: *const f32, vec_dim: u32, t: u32) -> f32 {
+    let mut ss = 0.0f32;
+    let mut j = t;
+    while j < vec_dim {
+        let mut v = *data.add(j as usize);
+        if !scale.is_null() {
+            v *= *scale.add(j as usize);
+        }
+        ss += v * v;
+        j += 128;
+    }
+    ss
+}
+
+/// Fused attention-input normalisation of one layer (replaces 3 `ink_l2_clip_f32` launches and the
+/// V `rms_norm_inplace`): per token row, `q` and `r` are L2-clipped (`* scale[head, :] * tau`), `k` is
+/// L2-clipped and `v` is RMS-normalised in place. Grid `mu * (2 * nqh + 2 * nkvh)` blocks of 128 threads:
+/// the block index selects the job (q rows, then k, then v, then r).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn ink_qk_prep_f32(
+    q: *mut f32,
+    q_scale: *const f32,
+    k: *mut f32,
+    v: *mut f32,
+    r: *mut f32,
+    r_scale: *const f32,
+    tau: *const f32,
+    nqh: u32,
+    nkvh: u32,
+    mu: u32,
+    hd: u32,
+    n_rel: u32,
+    thr_q: f32,
+    thr_r: f32,
+    eps: f32,
+) {
+    let mut blk = _block_idx_x() as u32;
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = t >> 5;
+    let sm: *mut f32;
+    core::arch::asm!(
+        ".shared .align 4 .b8 ink_qkp_smem[16];",
+        "cvta.shared.u64 {0}, ink_qkp_smem;",
+        out(reg64) sm,
+    );
+    // job: 0 q (l2, scale, tau), 1 k (l2), 2 v (rms), 3 r (l2, scale, tau)
+    let nq = mu * nqh;
+    let nk = mu * nkvh;
+    let (job, row) = if blk < nq {
+        (0u32, blk)
+    } else {
+        blk -= nq;
+        if blk < nk {
+            (1, blk)
+        } else {
+            blk -= nk;
+            if blk < nk {
+                (2, blk)
+            } else {
+                (3, blk - nk)
+            }
+        }
+    };
+    let (data, scale, dim, heads) = match job {
+        0 => (q, q_scale, hd, nqh),
+        1 => (k, core::ptr::null(), hd, nkvh),
+        2 => (v, core::ptr::null(), hd, nkvh),
+        _ => (r, r_scale, n_rel, nqh),
+    };
+    let row_p = data.add(row as usize * dim as usize);
+    let head = (row % heads) as usize;
+    let sc = if scale.is_null() { core::ptr::null() } else { scale.add(head * dim as usize) };
+    let ss = warp_sum(qk_row_sumsq(row_p, sc, dim, t));
+    if lane == 0 {
+        *sm.add(warp as usize) = ss;
+    }
+    _syncthreads();
+    let tot = *sm + *sm.add(1) + *sm.add(2) + *sm.add(3);
+    let f = if job == 2 {
+        math::rms_scale(tot, dim as f32, eps)
+    } else {
+        let thr = if job == 3 { thr_r } else { thr_q };
+        let norm = math::sqrtf(tot);
+        let f = if norm > thr { thr / norm } else { 1.0 };
+        if (job == 0 || job == 3) && !tau.is_null() {
+            f * *tau.add((row / heads) as usize)
+        } else {
+            f
+        }
+    };
+    let mut j = t;
+    while j < dim {
+        let mut x = *row_p.add(j as usize);
+        if !sc.is_null() {
+            x *= *sc.add(j as usize);
+        }
+        *row_p.add(j as usize) = x * f;
+        j += 128;
     }
 }
