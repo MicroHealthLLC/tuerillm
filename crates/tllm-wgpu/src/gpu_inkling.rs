@@ -1327,6 +1327,84 @@ fn main(
 }
 "#;
 
+/// Single-row (decode) `BF16` matvec, subgroup reduction, two output rows per subgroup, four per 64-thread
+/// workgroup (`n_in % 16 == 0`). One lane takes a 16-element chunk of a row as eight consecutive words (two bf16
+/// per word, widened with a shift / mask), consecutive lanes take consecutive chunks, so a subgroup reads
+/// contiguous 32 B pieces of both rows with 16 loads in flight per lane. The generic BF16 matvec is latency bound.
+pub const INK_BF16_MV_WGSL: &str = r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_rows: u32,
+    out_tile_x: u32,
+    w_off: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+fn bf4(a: u32, b: u32) -> vec4<f32> {
+    return vec4<f32>(
+        bitcast<f32>(a << 16u),
+        bitcast<f32>(a & 0xffff0000u),
+        bitcast<f32>(b << 16u),
+        bitcast<f32>(b & 0xffff0000u),
+    );
+}
+
+fn chunk_dot(wb: u32, xb: u32) -> f32 {
+    var v: array<u32, 8>;
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        v[i] = w[params.w_off + wb + i];
+    }
+    var d: f32 = 0.0;
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        d = d + dot(bf4(v[2u * i], v[2u * i + 1u]), x4[xb + i]);
+    }
+    return d;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let o_lin = (wg.y * params.out_tile_x + wg.x) * 4u;
+    if (o_lin >= params.n_out) {
+        return;
+    }
+    let lanes = min(sg_size, 64u);
+    let sgi = lidx / lanes;
+    let nsg = 64u / lanes;
+    let n_chunks = params.n_in / 16u;
+    let row_words = params.n_in / 2u;
+    for (var pr = sgi; pr < 2u; pr = pr + nsg) {
+        let o = o_lin + pr * 2u;
+        if (o < params.n_out) {
+            let o1 = min(o + 1u, params.n_out - 1u);
+            var a0: f32 = 0.0;
+            var a1: f32 = 0.0;
+            for (var c = lane; c < n_chunks; c = c + lanes) {
+                let xb = c * 4u;
+                a0 = a0 + chunk_dot(o * row_words + c * 8u, xb);
+                a1 = a1 + chunk_dot(o1 * row_words + c * 8u, xb);
+            }
+            let s0 = subgroupAdd(a0);
+            let s1 = subgroupAdd(a1);
+            if (lane == 0u) {
+                out[o] = s0;
+                if (o + 1u < params.n_out) {
+                    out[o + 1u] = s1;
+                }
+            }
+        }
+    }
+}
+"#;
+
 /// The four per-layer head norms (Q L2 clip x tau, K L2 clip, V RMSNorm, relative-bias clip x tau) in one dispatch:
 /// workgroup `row` of the concatenated row space belongs to segment `s` (cumulative `row_end`), and otherwise runs
 /// [`INK_HEADNORM_WGSL`]'s per-row math. Four dispatches (~7 us each, launch + drain dominated) become one.
@@ -2004,6 +2082,7 @@ struct InkPipes {
     rms_sg: Option<wgpu::ComputePipeline>,
     /// Decode Q8_0 matvec (subgroup devices only).
     q8: Option<wgpu::ComputePipeline>,
+    bf16: Option<wgpu::ComputePipeline>,
     mix_score: wgpu::ComputePipeline,
     mix_out: wgpu::ComputePipeline,
     mix_norm: wgpu::ComputePipeline,
@@ -2103,6 +2182,7 @@ impl InkPipes {
             l_headnorm4,
             rms_sg: use_sg.then(|| make("ink-rms-sg", INK_RMS_SG_WGSL, &base.layout_ro_ro_rw)),
             q8: use_sg.then(|| make("ink-q8-mv", INK_Q8_MV_WGSL, &base.layout_ro_ro_rw)),
+            bf16: use_sg.then(|| make("ink-bf16-mv", INK_BF16_MV_WGSL, &base.layout_ro_ro_rw)),
             mix_score: make("ink-mix-score", &mix_split_wgsl(INK_MIX_SCORE_BODY_WGSL), &l_mix_score),
             mix_out: make("ink-mix-out", &mix_split_wgsl(INK_MIX_OUT_BODY_WGSL), &l_mix_out),
             mix_norm: make("ink-mix-norm", &mix_split_wgsl(INK_MIX_NORM_BODY_WGSL), &l_mix_norm),
@@ -2284,6 +2364,24 @@ fn convert_rows(src: GgmlType, bytes: &[u8], n_in: usize, n_out: usize, target: 
     Some(out)
 }
 
+/// F32 copies of the BF16 loop-controller weights (`down`, `gain`, `forget`; each a few hundred KB). The Q8_K_XL
+/// file stores them as BF16, which keeps the fused two-dispatch decode controller (F32 weights only) off and
+/// leaves four dispatches (cat + three generic matvecs) per controller.
+fn build_ctrl_wide(inner: &CpuGgufBackend, accel: &WgpuAccel, desc: &InkDesc) -> HashMap<String, wgpu::Buffer> {
+    let mut out = HashMap::new();
+    for lp in &desc.loops {
+        for w in lp.down.iter().chain(&lp.gain).chain(&lp.forget) {
+            let Some(gw) = accel.weights.get(&w.name) else { continue };
+            if gw.ty != GgmlType::BF16 || gw.chunks.len() != 1 || gw.scale != 1.0 || out.contains_key(&w.name) {
+                continue;
+            }
+            let Some(b) = pack_seg_bytes(inner, w, GgmlType::F32) else { continue };
+            out.insert(w.name.clone(), crate::shaders::upload_packed_weight(&accel.device, "ink_ctrl_f32", &b));
+        }
+    }
+    out
+}
+
 fn pack_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_PACK").is_none())
@@ -2331,7 +2429,7 @@ fn build_packs(inner: &CpuGgufBackend, accel: &WgpuAccel, desc: &InkDesc) -> (Ve
             let Some(first) = accel.weights.get(&segs[0].1.name) else { continue };
             let (ty, n_in) = (first.ty, segs[0].1.n_in);
             let row_bytes = ty.bytes_for(n_in as u64);
-            if !matches!(ty, GgmlType::Q8_0 | GgmlType::F32)
+            if !matches!(ty, GgmlType::Q8_0 | GgmlType::F32 | GgmlType::BF16)
                 || !row_bytes.is_multiple_of(4)
                 || !check_kquant_align(ty, n_in)
                 || accel.pipelines.matvec_pipeline_for(ty, n_in).is_none()
@@ -2490,6 +2588,9 @@ pub(crate) struct InklingGpuDecoder {
     layers: Vec<LayerBufs>,
     packs: Vec<Option<LayerPack>>,
     pk_align: u64,
+    /// Loop-controller weights stored as BF16 in the file, widened (exactly) to F32 once so the fused decode
+    /// controller kernels, which read F32, apply to them too.
+    ctrl_wide: HashMap<String, wgpu::Buffer>,
     loop_queries: Vec<wgpu::Buffer>,
     tok_norm: wgpu::Buffer,
     out_res_query: wgpu::Buffer,
@@ -2740,6 +2841,7 @@ impl InklingGpuDecoder {
         let rank = desc.loops.iter().flat_map(|l| l.down.iter()).map(|w| w.n_out).max().unwrap_or(rank);
         let conv_dims: Vec<usize> = desc.slot_kv_dims.iter().map(|&kv| past * (2 * kv + 2 * h)).collect();
         let (packs, pk_floats, pk_align) = build_packs(inner, accel, &desc);
+        let ctrl_wide = build_ctrl_wide(inner, accel, &desc);
         tracing::info!(
             packed = packs.iter().flatten().count(),
             layers = packs.len(),
@@ -2850,6 +2952,7 @@ impl InklingGpuDecoder {
             layers,
             packs,
             pk_align,
+            ctrl_wide,
             loop_queries,
             tok_norm,
             out_res_query,
@@ -3619,7 +3722,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         let gw = self.accel.weights.get(&w.name).context("resident weight missing")?;
         let (n_in, n_out) = (w.n_in, w.n_out);
         if rows == 1 && self.q8_ok(gw.ty, n_in) {
-            return self.q8_dispatch(&gw.chunks[0].buf, x, out.as_entire_binding(), n_in, n_out);
+            return self.q8_dispatch(gw.ty, &gw.chunks[0].buf, x, out.as_entire_binding(), n_in, n_out);
         }
         if rows >= crate::shaders::GEMM_MIN_ROWS {
             if let Some(gemm) = pl.gemm_pipeline(gw.ty, n_in) {
@@ -3664,12 +3767,17 @@ impl<'a, 'r> Gb<'a, 'r> {
     fn q8_ok(&self, ty: GgmlType, n_in: usize) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_INK_NO_Q8").is_some());
-        !off && ty == GgmlType::Q8_0 && n_in.is_multiple_of(64) && self.d.ip.q8.is_some()
+        !off && match ty {
+            GgmlType::Q8_0 => n_in.is_multiple_of(64) && self.d.ip.q8.is_some(),
+            GgmlType::BF16 => n_in.is_multiple_of(16) && self.d.ip.bf16.is_some(),
+            _ => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn q8_dispatch(
         &mut self,
+        ty: GgmlType,
         w: &dyn AsWeight,
         x: &wgpu::Buffer,
         out: wgpu::BindingResource<'_>,
@@ -3677,7 +3785,7 @@ impl<'a, 'r> Gb<'a, 'r> {
         n_out: usize,
     ) -> Result<()> {
         let d = self.d;
-        let pipe = d.ip.q8.as_ref().context("q8 kernel")?;
+        let pipe = if ty == GgmlType::BF16 { d.ip.bf16.as_ref() } else { d.ip.q8.as_ref() }.context("q8 kernel")?;
         let (gx, gy) = tiled_workgroups((n_out as u32).div_ceil(4), self.r.max_wg);
         let prm = MatvecParams { n_in: n_in as u32, n_out: n_out as u32, n_rows: 1, out_tile_x: gx, w_off: w.w_off() };
         self.r.dispatch_res(
@@ -3692,7 +3800,7 @@ impl<'a, 'r> Gb<'a, 'r> {
     /// One packed projection group (single activation row).
     fn packed_matvec(&mut self, g: &PackGroup, x: &wgpu::Buffer, out: &wgpu::Buffer) -> Result<()> {
         if self.q8_ok(g.ty, g.n_in) {
-            return self.q8_dispatch(&g.wbuf, x, out.as_entire_binding(), g.n_in, g.n_out);
+            return self.q8_dispatch(g.ty, &g.wbuf, x, out.as_entire_binding(), g.n_in, g.n_out);
         }
         let pl = &self.accel.pipelines;
         let (pipe, _) = pl.matvec_pipeline_for(g.ty, g.n_in).context("no matvec kernel")?;
@@ -3722,7 +3830,7 @@ impl<'a, 'r> Gb<'a, 'r> {
                     offset: (row_start * 4) as u64,
                     size: NonZeroU64::new((c.rows * 4) as u64),
                 });
-                self.q8_dispatch(&c.buf, x, out_res, w.n_in, c.rows)?;
+                self.q8_dispatch(gw.ty, &c.buf, x, out_res, w.n_in, c.rows)?;
                 row_start += c.rows;
                 continue;
             }
@@ -3976,10 +4084,12 @@ impl<'a, 'r> Gb<'a, 'r> {
             return false;
         }
         let ok = |w: &InkWRef| {
-            self.accel
-                .weights
-                .get(&w.name)
-                .is_some_and(|g| g.ty == tllm_gguf::GgmlType::F32 && g.chunks.len() == 1 && g.scale == 1.0)
+            self.d.ctrl_wide.contains_key(&w.name)
+                || self
+                    .accel
+                    .weights
+                    .get(&w.name)
+                    .is_some_and(|g| g.ty == tllm_gguf::GgmlType::F32 && g.chunks.len() == 1 && g.scale == 1.0)
         };
         lp.down[j].n_out <= 256
             && lp.gain[j].n_in == lp.down[j].n_out
@@ -4005,9 +4115,15 @@ impl<'a, 'r> Gb<'a, 'r> {
         let lp = &d.desc.loops[li];
         if m == 1 && self.fused_ctrl_ok(lp, j) {
             // Decode: two dispatches (down incl. the cat RMSNorms, gain+forget) instead of cat + three matvecs.
-            let wd = &self.accel.weights[&lp.down[j].name].chunks[0].buf;
-            let wg = &self.accel.weights[&lp.gain[j].name].chunks[0].buf;
-            let wf = &self.accel.weights[&lp.forget[j].name].chunks[0].buf;
+            let wbuf = |n: &str| -> &dyn AsWeight {
+                match d.ctrl_wide.get(n) {
+                    Some(b) => b,
+                    None => &self.accel.weights[n].chunks[0].buf,
+                }
+            };
+            let wd = wbuf(&lp.down[j].name);
+            let wg = wbuf(&lp.gain[j].name);
+            let wf = wbuf(&lp.forget[j].name);
             let rank = lp.down[j].n_out;
             let prm = [h as u32, rank as u32, 1e-6f32.to_bits(), wd.w_off()];
             self.r.dispatch(
@@ -4944,11 +5060,13 @@ mod tests {
     }
 
     /// Run the pair Q8_0 matvec (and the generic Q8_0 matvec) over random weights; returns `(pair, generic, cpu)`.
+    #[allow(clippy::too_many_arguments)]
     fn q8_pair_case(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         base: &crate::shaders::WgpuComputePipelines,
         ip: &InkPipes,
+        ty: GgmlType,
         n_in: usize,
         n_out: usize,
         bench: bool,
@@ -4962,14 +5080,18 @@ mod tests {
         let wf: Vec<f32> = (0..n_in * n_out).map(|_| rnd()).collect();
         let mut wq = Vec::new();
         for row in wf.chunks(n_in) {
-            tllm_core::ops::quantize_q8_0(row, &mut wq);
+            if ty == GgmlType::BF16 {
+                wq.extend(row.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()));
+            } else {
+                tllm_core::ops::quantize_q8_0(row, &mut wq);
+            }
         }
         let x: Vec<f32> = (0..n_in).map(|_| rnd()).collect();
-        let rb = GgmlType::Q8_0.bytes_for(n_in as u64);
+        let rb = ty.bytes_for(n_in as u64);
         let mut cpu = vec![0.0f32; n_out];
         let mut deq = vec![0.0f32; n_in];
         for (o, c) in cpu.iter_mut().enumerate() {
-            tllm_core::ops::dequant_gguf_row(GgmlType::Q8_0, &wq[o * rb..(o + 1) * rb], &mut deq).unwrap();
+            tllm_core::ops::dequant_gguf_row(ty, &wq[o * rb..(o + 1) * rb], &mut deq).unwrap();
             *c = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
         }
         let wbuf = crate::shaders::upload_packed_weight(device, "w", &wq);
@@ -4983,9 +5105,9 @@ mod tests {
                 mapped_at_creation: false,
             });
             let (pipe, per_wg) = if pair {
-                (ip.q8.as_ref().unwrap(), 4u32)
+                (if ty == GgmlType::BF16 { ip.bf16.as_ref() } else { ip.q8.as_ref() }.unwrap(), 4u32)
             } else {
-                let (pp, _) = base.matvec_pipeline_for(GgmlType::Q8_0, n_in).unwrap();
+                let (pp, _) = base.matvec_pipeline_for(ty, n_in).unwrap();
                 (pp, if base.sg.is_some() { 4 } else { 1 })
             };
             let (gx, gy) = crate::shaders::tiled_workgroups((n_out as u32).div_ceil(per_wg), 65535);
@@ -5024,7 +5146,7 @@ mod tests {
                 let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
                 let gb = (wq.len() as f64) / 1e9;
                 eprintln!(
-                    "BENCH q8_0 {} n_in={n_in} n_out={n_out}: {us:.1} us  {:.0} GB/s",
+                    "BENCH {ty:?} {} n_in={n_in} n_out={n_out}: {us:.1} us  {:.0} GB/s",
                     if pair { "pair" } else { "generic" },
                     gb / us * 1e6
                 );
@@ -5053,10 +5175,12 @@ mod tests {
             eprintln!("no SUBGROUP: pair Q8_0 kernel not built");
             return;
         }
-        for (n_in, n_out) in [(64usize, 5usize), (2304, 37), (3072, 130), (128, 1)] {
-            let (pair, _generic, cpu) = q8_pair_case(&device, &queue, &base, &ip, n_in, n_out, false);
-            for (o, (a, b)) in pair.iter().zip(&cpu).enumerate() {
-                assert!((a - b).abs() <= 1e-3 * (n_in as f32).sqrt(), "n_in {n_in} row {o}: {a} vs {b}");
+        for ty in [GgmlType::Q8_0, GgmlType::BF16] {
+            for (n_in, n_out) in [(64usize, 5usize), (2304, 37), (3072, 130), (128, 1)] {
+                let (pair, _generic, cpu) = q8_pair_case(&device, &queue, &base, &ip, ty, n_in, n_out, false);
+                for (o, (a, b)) in pair.iter().zip(&cpu).enumerate() {
+                    assert!((a - b).abs() <= 1e-3 * (n_in as f32).sqrt(), "{ty:?} n_in {n_in} row {o}: {a} vs {b}");
+                }
             }
         }
     }
@@ -5067,8 +5191,10 @@ mod tests {
         let Ok((_, device, queue)) = crate::device::open_device(None) else { return };
         let base = crate::shaders::WgpuComputePipelines::compile(&device);
         let ip = InkPipes::new(&device, &base);
-        for (n_in, n_out) in [(2304usize, 8192usize), (3072, 2304), (2304, 12288), (2304, 100000)] {
-            let _ = q8_pair_case(&device, &queue, &base, &ip, n_in, n_out, true);
+        for ty in [GgmlType::Q8_0, GgmlType::BF16] {
+            for (n_in, n_out) in [(2304usize, 8192usize), (3072, 2304), (2304, 3072), (2304, 100000)] {
+                let _ = q8_pair_case(&device, &queue, &base, &ip, ty, n_in, n_out, true);
+            }
         }
     }
 

@@ -1351,17 +1351,24 @@ fn route_experts_eps(
 /// Public (hidden) so other backends' parity tests (`tllm-cuda`) can compare against the CPU reference.
 #[doc(hidden)]
 pub fn build_synthetic_inkling2_loop_gguf(tag: &str) -> std::path::PathBuf {
-    build_synthetic_inkling2_loop_gguf_with(tag, false)
+    build_synthetic_inkling2_loop_gguf_with(tag, false, false)
 }
 
 /// [`build_synthetic_inkling2_loop_gguf`] with NVFP4 (ggml id 40) routed experts and per-expert F32
 /// `.scale` tensors (`blk.N.ffn_gate_up_exps.scale` / `ffn_down_exps.scale`), the unsloth Inkling-2 layout.
 #[doc(hidden)]
 pub fn build_synthetic_inkling2_nvfp4_gguf(tag: &str) -> std::path::PathBuf {
-    build_synthetic_inkling2_loop_gguf_with(tag, true)
+    build_synthetic_inkling2_loop_gguf_with(tag, true, false)
 }
 
-fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path::PathBuf {
+/// [`build_synthetic_inkling2_nvfp4_gguf`] with the dense attention / loop-controller projections stored as BF16
+/// (the Q8_K_XL layout), so the BF16 decode matvec, BF16 packing and widened fused controllers run.
+#[doc(hidden)]
+pub fn build_synthetic_inkling2_bf16_gguf(tag: &str) -> std::path::PathBuf {
+    build_synthetic_inkling2_loop_gguf_with(tag, true, true)
+}
+
+fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool, bf16: bool) -> std::path::PathBuf {
     use tllm_gguf::write::Builder;
     use tllm_gguf::Value;
     let hidden = 64usize; // multiple of 64 for Q2_0
@@ -1385,6 +1392,16 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
     let f32b = |len: usize, seed: f32| -> Vec<u8> {
         let v: Vec<f32> = (0..len).map(|i| (((i as f32 + seed) * 0.17).sin()) * 0.15).collect();
         bytemuck::cast_slice(&v).to_vec()
+    };
+    // Dense projections: F32, or (BF16 variant, the Q8_K_XL layout) bf16-rounded values stored as BF16.
+    let dty = if bf16 { GgmlType::BF16 } else { GgmlType::F32 };
+    let dense = |len: usize, seed: f32| -> Vec<u8> {
+        let v: Vec<f32> = (0..len).map(|i| (((i as f32 + seed) * 0.17).sin()) * 0.15).collect();
+        if bf16 {
+            v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        } else {
+            bytemuck::cast_slice(&v).to_vec()
+        }
     };
     let ones = |len: usize| -> Vec<u8> { bytemuck::cast_slice(&vec![1.0f32; len]).to_vec() };
     let q2_0_bytes = |n_in: usize, n_out: usize, n_exp: usize, seed: usize| -> Vec<u8> {
@@ -1478,48 +1495,43 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
         let s = (i + 1) as f32 * 10.0;
         let ext = if swa { n_swa } else { n_rel_ext };
         b = b
-            .tensor(
-                &format!("{p}.attn_q.weight"),
-                &[hidden as u64, q_dim as u64],
-                GgmlType::F32,
-                f32b(hidden * q_dim, s + 1.0),
-            )
+            .tensor(&format!("{p}.attn_q.weight"), &[hidden as u64, q_dim as u64], dty, dense(hidden * q_dim, s + 1.0))
             .tensor(
                 &format!("{p}.attn_k.weight"),
                 &[hidden as u64, kv_dim as u64],
-                GgmlType::F32,
-                f32b(hidden * kv_dim, s + 2.0),
+                dty,
+                dense(hidden * kv_dim, s + 2.0),
             )
             .tensor(
                 &format!("{p}.attn_v.weight"),
                 &[hidden as u64, kv_dim as u64],
-                GgmlType::F32,
-                f32b(hidden * kv_dim, s + 3.0),
+                dty,
+                dense(hidden * kv_dim, s + 3.0),
             )
             .tensor(
                 &format!("{p}.attn_output.weight"),
                 &[q_dim as u64, hidden as u64],
-                GgmlType::F32,
-                f32b(q_dim * hidden, s + 4.0),
+                dty,
+                dense(q_dim * hidden, s + 4.0),
             )
             .tensor(
                 &format!("{p}.attn_gate.weight"),
                 &[hidden as u64, q_dim as u64],
-                GgmlType::F32,
-                f32b(hidden * q_dim, s + 5.0),
+                dty,
+                dense(hidden * q_dim, s + 5.0),
             )
             .tensor(&format!("{p}.attn_q_clip.weight"), &[head_dim as u64, n_head as u64], GgmlType::F32, ones(q_dim))
             .tensor(
                 &format!("{p}.attn_sink_proj.weight"),
                 &[hidden as u64, n_head as u64],
-                GgmlType::F32,
-                f32b(hidden * n_head, s + 6.0),
+                dty,
+                dense(hidden * n_head, s + 6.0),
             )
             .tensor(
                 &format!("{p}.attn_rel.weight"),
                 &[hidden as u64, (n_rel * n_head) as u64],
-                GgmlType::F32,
-                f32b(hidden * n_rel * n_head, s + 7.0),
+                dty,
+                dense(hidden * n_rel * n_head, s + 7.0),
             )
             .tensor(
                 &format!("{p}.attn_rel_bias.weight"),
@@ -1617,14 +1629,14 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
                 .tensor(
                     &format!("{p}.attn_k_conv_proj.weight"),
                     &[hidden as u64, (n_conv * n_head_kv) as u64],
-                    GgmlType::F32,
-                    f32b(hidden * n_conv * n_head_kv, s + 15.0),
+                    dty,
+                    dense(hidden * n_conv * n_head_kv, s + 15.0),
                 )
                 .tensor(
                     &format!("{p}.attn_v_conv_proj.weight"),
                     &[hidden as u64, (n_conv * n_head_kv) as u64],
-                    GgmlType::F32,
-                    f32b(hidden * n_conv * n_head_kv, s + 16.0),
+                    dty,
+                    dense(hidden * n_conv * n_head_kv, s + 16.0),
                 );
         }
         if i > 0 {
@@ -1649,20 +1661,20 @@ fn build_synthetic_inkling2_loop_gguf_with(tag: &str, nvfp4: bool) -> std::path:
                     .tensor(
                         &format!("{p}.loop_{cn}_ctrl_down.weight"),
                         &[(2 * hidden) as u64, rank as u64],
-                        GgmlType::F32,
-                        f32b(2 * hidden * rank, cs),
+                        dty,
+                        dense(2 * hidden * rank, cs),
                     )
                     .tensor(
                         &format!("{p}.loop_{cn}_ctrl_gain.weight"),
                         &[rank as u64, hidden as u64],
-                        GgmlType::F32,
-                        f32b(rank * hidden, cs + 1.0),
+                        dty,
+                        dense(rank * hidden, cs + 1.0),
                     )
                     .tensor(
                         &format!("{p}.loop_{cn}_ctrl_forget.weight"),
                         &[rank as u64, hidden as u64],
-                        GgmlType::F32,
-                        f32b(rank * hidden, cs + 2.0),
+                        dty,
+                        dense(rank * hidden, cs + 2.0),
                     );
             }
         }

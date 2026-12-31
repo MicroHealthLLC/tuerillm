@@ -2964,6 +2964,18 @@ mod tests {
         inkling_graph_parity(path, false);
     }
 
+    /// The Q8_K_XL layout: BF16 attention / sink / loop-controller projections. Exercises the BF16 decode matvec,
+    /// BF16 projection packing and the F32-widened fused controllers against the CPU reference.
+    #[test]
+    fn inkling_bf16_dense_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
+        let path = crate::cpu::build_synthetic_inkling2_bf16_gguf("gpu-bf16");
+        let g = tllm_gguf::Gguf::open(&path).unwrap();
+        assert_eq!(g.tensor("blk.1.attn_q.weight").unwrap().ty, GgmlType::BF16);
+        assert_eq!(g.tensor("blk.1.loop_q_ctrl_down.weight").unwrap().ty, GgmlType::BF16);
+        drop(g);
+        inkling_graph_parity(path, false);
+    }
+
     /// Pre-select budget sizes (in KiB) that produce distinct partially resident MoE layers using
     /// CPU-only `plan_tiered_placement`, avoiding dozens of full WGSL shader recompilations during tests.
     fn split_budget_candidates(
