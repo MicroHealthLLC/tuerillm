@@ -2086,7 +2086,7 @@ impl Qwen35Backend {
             }
             {
                 let mut yn = sc.yn.slice_mut(r * vd..(r + 1) * vd);
-                let mut a_v = sc.a_v.slice_mut(r * av as usize..(r + 1) * av as usize);
+                let mut a_v = sc.a_v.slice_mut(r * av..(r + 1) * av);
                 let co = sc.conv_out.slice(r * cd as usize..(r + 1) * cd as usize);
                 let ba = sc.ba.slice(r * ba_n..(r + 1) * ba_n);
                 let z = sc.z.slice(r * vd..(r + 1) * vd);
