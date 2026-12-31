@@ -27,6 +27,9 @@ mod kernels {
     use crate::math;
     use core::arch::nvptx::*;
 
+    /// Native `dp4a` decode GEMV (`mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>`) for the non-Q4_K-family GGUF types.
+    mod mmvq;
+
     /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
     mod gemv_v4;
 
