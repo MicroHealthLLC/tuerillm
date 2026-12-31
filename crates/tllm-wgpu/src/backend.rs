@@ -1021,8 +1021,13 @@ impl WgpuBackend {
             "tokens": a.tokens,
             "stalls": a.stalls + st.stalls,
             "stall_ms": (a.stall_ns + st.stall_ns) as f64 / 1e6,
+            "phase_ms": crate::expert_arena::PHASE_NS.iter().map(|p| p.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect::<Vec<_>>(),
             "expert_stalls": a.stalls,
             "waves": a.waves,
+            "bytes_loaded": a.bytes_loaded,
+            "demand_loads": a.loads,
+            "pred_loads": a.pred_loads,
+            "pred_load_hits": a.pred_load_hits,
             "cpu_experts": a.cpu,
             "cpu_layers": a.cpu_layers,
             "stream_layers": ring_layers,
@@ -1194,7 +1199,7 @@ impl WgpuBackend {
     /// Load a GGUF model onto the selected `wgpu` GPU/iGPU adapter with tiered VRAM/RAM/mmap placement.
     pub fn load(path: &Path, budget: TieredBudget, prefer_gpu_idx: Option<usize>) -> Result<Self> {
         let (adapter, device, queue) = open_device(prefer_gpu_idx)?;
-        let gguf = Arc::new(Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?);
+        let gguf = Arc::new(crate::arch_fix::open_gguf(path)?);
         let cfg = DesktopModelConfig::from_gguf(&gguf)?;
         cfg.ensure_supported()?;
 
@@ -1688,6 +1693,11 @@ impl WgpuBackend {
 
     pub fn expert_cache_stats(&self) -> ExpertCacheStats {
         self.inner.expert_cache_stats()
+    }
+
+    /// Residency counters (hit rate, stalls, CPU-computed layers, copy bytes) as JSON, for benchmarks.
+    pub fn residency_snapshot(&self) -> serde_json::Value {
+        self.residency_report()
     }
 
     pub fn config(&self) -> &DesktopModelConfig {

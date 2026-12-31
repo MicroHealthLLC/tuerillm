@@ -1283,7 +1283,7 @@ pub struct CpuGgufBackend {
 impl CpuGgufBackend {
     /// Load a GGUF model for pure-Rust multi-threaded CPU execution under `budget`.
     pub fn load(path: &Path, budget: TieredBudget) -> Result<Self> {
-        let gguf = Arc::new(Gguf::open(path).with_context(|| format!("open GGUF {}", path.display()))?);
+        let gguf = Arc::new(crate::arch_fix::open_gguf(path)?);
         let cfg = DesktopModelConfig::from_gguf(&gguf)?;
         cfg.ensure_supported()?;
         // CPU-only backend places 0 bytes in GPU VRAM.

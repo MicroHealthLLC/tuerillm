@@ -84,6 +84,7 @@ var<workgroup> probs: array<f32, 1024>;
 var<workgroup> ranks: array<f32, 1024>;
 var<workgroup> used: array<u32, 1024>;
 var<workgroup> smem: array<f32, 64>;
+var<workgroup> smem_i: array<u32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -151,25 +152,49 @@ fn main(
         workgroupBarrier();
     }
 
-    if (tid == 0u) {
-        let top_k = min(params.top_k, n_exp);
-        var w_sum: f32 = 0.0;
-        let out_base = r * params.top_k * 2u;
-        for (var k: u32 = 0u; k < top_k; k = k + 1u) {
-            var best_i: u32 = 0u;
-            var best_r: f32 = -3.0e38;
-            for (var i: u32 = 0u; i < n_exp; i = i + 1u) {
-                if (used[i] == 0u && ranks[i] > best_r) {
-                    best_r = ranks[i];
-                    best_i = i;
+    // Top-k: `top_k` rounds of a workgroup arg-max (each thread scans its strided slice, then a tree reduce).
+    // Ties resolve to the lowest expert index, like the serial scan this replaced (one thread looping
+    // `top_k x n_experts`, ~230 us for 512 experts).
+    let top_k = min(params.top_k, n_exp);
+    let out_base = r * params.top_k * 2u;
+    var w_sum: f32 = 0.0;
+    for (var k: u32 = 0u; k < top_k; k = k + 1u) {
+        var best_i: u32 = 0u;
+        var best_r: f32 = -3.0e38;
+        for (var i: u32 = tid; i < n_exp; i = i + 64u) {
+            if (used[i] == 0u && ranks[i] > best_r) {
+                best_r = ranks[i];
+                best_i = i;
+            }
+        }
+        smem[tid] = best_r;
+        smem_i[tid] = best_i;
+        workgroupBarrier();
+        var st: u32 = 32u;
+        while (st > 0u) {
+            if (tid < st) {
+                let ov = smem[tid + st];
+                let oi = smem_i[tid + st];
+                if (ov > smem[tid] || (ov == smem[tid] && oi < smem_i[tid])) {
+                    smem[tid] = ov;
+                    smem_i[tid] = oi;
                 }
             }
-            used[best_i] = 1u;
-            let w = probs[best_i];
+            workgroupBarrier();
+            st = st >> 1u;
+        }
+        let sel = smem_i[0];
+        workgroupBarrier();
+        if (tid == 0u) {
+            used[sel] = 1u;
+            let w = probs[sel];
             w_sum = w_sum + w;
-            route_out[out_base + k * 2u] = best_i;
+            route_out[out_base + k * 2u] = sel;
             route_out[out_base + k * 2u + 1u] = bitcast<u32>(w);
         }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
         let norm_inv = select(1.0, 1.0 / max(w_sum, 1.0e-12), params.norm_weights != 0u);
         let scale = select(1.0, params.weights_scale, params.weights_scale != 0.0);
         let factor = norm_inv * scale;

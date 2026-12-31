@@ -139,7 +139,7 @@ impl Family {
     pub fn from_arch(arch: &str) -> Self {
         match arch {
             "lfm2" | "lfm2moe" => Self::Lfm2,
-            "qwen35" | "qwen35moe" => Self::Qwen35,
+            "qwen35" | "qwen35moe" | "qwen3next" => Self::Qwen35,
             "muse-glimmer" | "muse_glimmer" => Self::MuseGlimmer,
             "ricursive" | "ripple" => Self::Ripple,
             "inkling2" | "inkling2_loop" => Self::Inkling2,
@@ -167,6 +167,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "lfm2moe"
             | "qwen35"
             | "qwen35moe"
+            | "qwen3next"
             | "muse-glimmer"
             | "muse_glimmer"
             | "ricursive"
@@ -439,6 +440,7 @@ impl DesktopModelConfig {
             | "qwen3moe"
             | "qwen35"
             | "qwen35moe"
+            | "qwen3next"
             | "lfm2"
             | "lfm2moe"
             | "mistral-contrastive"
@@ -534,7 +536,7 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
@@ -647,7 +649,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
                 self.arch_raw
             );
         }

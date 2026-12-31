@@ -4,6 +4,7 @@
 //! Zero C++, zero Python, and zero vendor SDK build requirements — compiles cleanly on
 //! Linux (`x86_64`/`aarch64`), macOS (Apple Silicon `aarch64`), and Windows (`x86_64`).
 
+mod arch_fix;
 pub mod backend;
 pub mod config;
 pub mod cpu;

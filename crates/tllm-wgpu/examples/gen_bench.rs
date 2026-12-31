@@ -15,7 +15,13 @@ fn main() -> anyhow::Result<()> {
     let path = std::path::PathBuf::from(&a[1]);
     let num = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (pp, tg, reps, depth) = (num(2, 512), num(3, 128), num(4, 3), num(5, 0));
-    let budget = TieredBudget { vram_bytes: 22 << 30, ram_bytes: 64 << 30, allow_mmap_stream: true };
+    let gib = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(d) << 30;
+    // `TLLM_BENCH_VRAM_GIB` / `TLLM_BENCH_RAM_GIB` shrink the tiers to exercise expert streaming on a smaller model.
+    let budget = TieredBudget {
+        vram_bytes: gib("TLLM_BENCH_VRAM_GIB", 22),
+        ram_bytes: gib("TLLM_BENCH_RAM_GIB", 64),
+        allow_mmap_stream: true,
+    };
     let t0 = Instant::now();
     let mut be = WgpuBackend::load(&path, budget, None)?;
     eprintln!(
@@ -71,6 +77,7 @@ fn main() -> anyhow::Result<()> {
             tg_rates.push(tg_rate);
         }
         eprintln!("rep {rep}: pp{pp} {pp_rate:.1} t/s  tg{tg} {tg_rate:.2} t/s (depth {depth})");
+        eprintln!("residency: {}", be.residency_snapshot());
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     println!(

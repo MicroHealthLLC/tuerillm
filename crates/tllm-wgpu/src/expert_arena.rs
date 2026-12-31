@@ -435,6 +435,15 @@ pub(crate) struct ExpertArenaStats {
     pub(crate) cpu_layers: u64,
 }
 
+/// Host-turn phase timers (ns, process-wide): 0 = wait for the segment readback, 1 = routing + demand copies,
+/// 2 = prediction planning, 3 = early (ahead) copies, 4 = waves.
+pub(crate) static PHASE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Add the time since `t0` to phase `i` of [`PHASE_NS`].
+pub(crate) fn phase_add(i: usize, t0: std::time::Instant) {
+    PHASE_NS[i].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl MoeCache {
     /// One arena per layer that splits: `Some((n_experts, hot, top_k))`.
     pub(crate) fn new(layers: impl Iterator<Item = Option<(usize, usize, usize)>>) -> Self {

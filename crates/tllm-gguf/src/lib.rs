@@ -124,6 +124,8 @@ struct Shard {
     path: PathBuf,
     /// None when built from header bytes only (planning without the weights).
     mmap: Option<Mmap>,
+    /// Built in memory by [`Gguf::add_owned_tensor`]: there is no file behind it, so dropping pages would lose data.
+    owned: bool,
     /// Read-only handle for `fcntl(F_RDADVISE)` (macOS), opened on first use.
     #[cfg(target_os = "macos")]
     advise_file: std::sync::OnceLock<Option<std::fs::File>>,
@@ -206,6 +208,7 @@ impl Gguf {
             shards.push(Shard {
                 path: p,
                 mmap: None,
+                owned: false,
                 #[cfg(target_os = "macos")]
                 advise_file: Default::default(),
             });
@@ -235,6 +238,31 @@ impl Gguf {
         self.get(&format!("{arch}.{key}"))
     }
 
+    /// Register a tensor whose bytes live in memory instead of the file (an architecture fix-up such as splitting a
+    /// fused projection into the per-purpose weights the engine loads by name). It gets its own read-only anonymous
+    /// shard, so `tensor_bytes`, `shard_bytes` and every tensor-name lookup treat it like any file tensor.
+    pub fn add_owned_tensor(&mut self, name: &str, dims: Vec<u64>, ty: GgmlType, data: &[u8]) -> Result<()> {
+        let info = TensorInfo { name: name.to_string(), dims, ty, offset: 0, shard: self.shards.len() };
+        if data.len() != info.n_bytes() {
+            return Err(GgufError::Truncated(info.n_bytes()));
+        }
+        let mut m = memmap2::MmapMut::map_anon(data.len().max(1))
+            .map_err(|source| GgufError::Io { path: PathBuf::from("<in-memory>"), source })?;
+        m[..data.len()].copy_from_slice(data);
+        let mmap = m.make_read_only()
+            .map_err(|source| GgufError::Io { path: PathBuf::from("<in-memory>"), source })?;
+        self.shards.push(Shard {
+            path: PathBuf::from("<in-memory>"),
+            mmap: Some(mmap),
+            owned: true,
+            #[cfg(target_os = "macos")]
+            advise_file: Default::default(),
+        });
+        self.index.insert(info.name.clone(), self.tensors.len());
+        self.tensors.push(info);
+        Ok(())
+    }
+
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
         self.index.get(name).map(|&i| &self.tensors[i]).ok_or_else(|| GgufError::NoTensor(name.to_string()))
     }
@@ -259,7 +287,7 @@ impl Gguf {
     /// copied to the GPU and a later CPU read simply faults them back in. No-op where unsupported.
     pub fn release_range(&self, shard: usize, start: usize, len: usize) {
         #[cfg(unix)]
-        if let Some(mmap) = self.shards.get(shard).and_then(|s| s.mmap.as_ref()) {
+        if let Some(mmap) = self.shards.get(shard).filter(|s| !s.owned).and_then(|s| s.mmap.as_ref()) {
             let page = 16 * 1024;
             let off = start.div_ceil(page) * page;
             let end = (start + len).min(mmap.len()) / page * page;
@@ -348,6 +376,7 @@ fn parse_shard(path: &Path, shard_idx: usize) -> Result<ParsedShard> {
         shard: Shard {
             path: path.to_path_buf(),
             mmap: Some(mmap),
+            owned: false,
             #[cfg(target_os = "macos")]
             advise_file: Default::default(),
         },
