@@ -38,6 +38,8 @@ mod dory;
 mod fused;
 mod mimo;
 mod nemh;
+mod nemo;
+pub(crate) use nemo::NemoGpuDecoder;
 pub(crate) use mimo::upload_split_qkv;
 #[cfg(test)]
 mod mimo_test;
