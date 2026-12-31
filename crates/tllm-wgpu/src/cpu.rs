@@ -18,6 +18,7 @@ use tllm_gguf::{GgmlType, Gguf};
 
 mod decode_api;
 mod deepseek41;
+pub mod deepseek41_synth;
 #[cfg(test)]
 pub(crate) mod deepseek41_test;
 mod dory2;
@@ -45,8 +46,9 @@ mod qwen4;
 pub(crate) mod qwen4_test;
 pub(crate) use decode_api::{DecodeDesc, DecodeFfn, DecodeLayer, DecodeMixer};
 pub(crate) use deepseek41::{ds_rope_freqs, DsDesc};
-pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
+pub use deepseek41_synth::build_synthetic_deepseek41_gguf;
+pub(crate) use dory2::Dory2Model;
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
 pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};

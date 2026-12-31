@@ -1300,6 +1300,19 @@ unsafe fn row_dot_pair(
 /// llama.cpp clamped SwiGLU (`limit > 0`): `min(silu(gate), limit) * clamp(up, -limit, limit)`; plain SwiGLU otherwise.
 #[inline(always)]
 fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
+    if limit < -1e-6 {
+        // DeepSeek-V4.1 mode (`limit = -c`): `silu(min(gate, c)) * clamp(up, -c, c)`
+        let c = -limit;
+        let g = if gate > c { c } else { gate };
+        let u = if up > c {
+            c
+        } else if up < -c {
+            -c
+        } else {
+            up
+        };
+        return math::silu_one(g) * u;
+    }
     let a = math::silu_one(gate);
     if limit > 1e-6 {
         let a = if a > limit { limit } else { a };
