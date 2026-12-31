@@ -95,6 +95,10 @@ mod kernels {
     /// QSA indexer (pooled keys, scoring, top-k selection).
     mod q4_k;
 
+    /// Ling (`bailingmoe3`) kernels (`ling_*`: KDA conv / scan, group-limited router, clamped expert GEMVs) and the
+    /// reusable absorbed-MLA kernels over a paged latent pool (`mla_*`).
+    mod ling_k;
+
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.
     mod fused_ops;
