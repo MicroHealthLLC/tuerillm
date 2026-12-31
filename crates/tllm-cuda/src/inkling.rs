@@ -4138,7 +4138,13 @@ mod tests {
                         ops::dequant_gguf_row(ty, rr, dd).unwrap();
                     }
                     deq.extend(d);
-                    ws.push(QuantWeight { bytes: crate::quant::upload_padded(&s, &raw).unwrap(), ty, n_in, n_out });
+                    ws.push(QuantWeight {
+                        bytes: crate::quant::upload_padded(&s, &raw).unwrap(),
+                        ty,
+                        n_in,
+                        n_out,
+                        out_scale: 1.0,
+                    });
                 }
                 (ws, deq)
             };
@@ -4263,6 +4269,7 @@ mod tests {
                     ty: GgmlType::NVFP4,
                     n_in,
                     n_out,
+                    out_scale: 1.0,
                 })
                 .collect();
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();

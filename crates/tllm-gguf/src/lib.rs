@@ -217,6 +217,12 @@ impl Gguf {
         Ok(Self { shards, version, metadata, tensors, index })
     }
 
+    /// An empty in-memory GGUF (metadata only; tensors are added with [`Gguf::add_owned_tensor`]). Used to present
+    /// a Hugging Face checkpoint to the GGUF-name based loaders.
+    pub fn new_in_memory(metadata: HashMap<String, Value>) -> Self {
+        Self { shards: Vec::new(), version: 3, metadata, tensors: Vec::new(), index: HashMap::new() }
+    }
+
     pub fn architecture(&self) -> Option<&str> {
         self.get_str("general.architecture")
     }

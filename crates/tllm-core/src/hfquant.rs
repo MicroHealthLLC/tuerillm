@@ -123,7 +123,7 @@ impl QuantConfig {
 }
 
 /// Which HF packing a linear layer uses (detected from the tensors present).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinearKind {
     /// Plain `F32`/`F16`/`BF16` `<p>.weight`.
     Float,

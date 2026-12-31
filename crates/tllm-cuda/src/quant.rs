@@ -60,7 +60,13 @@ impl PreQuantizedHost {
 
     /// Upload the pre-quantized host buffer onto GPU stream `s`.
     pub fn upload(&self, s: &Arc<CudaStream>) -> Result<QuantWeight> {
-        Ok(QuantWeight { bytes: upload_padded(s, &self.bytes)?, ty: self.ty, n_in: self.n_in, n_out: self.n_out })
+        Ok(QuantWeight {
+            bytes: upload_padded(s, &self.bytes)?,
+            ty: self.ty,
+            n_in: self.n_in,
+            n_out: self.n_out,
+            out_scale: 1.0,
+        })
     }
 }
 
@@ -125,6 +131,10 @@ pub struct QuantWeight {
     pub ty: GgmlType,
     pub n_in: usize,
     pub n_out: usize,
+    /// Tensor-level multiplier applied to the matmul output (`1.0` except NVFP4 HF checkpoints with a
+    /// `weight_scale_2` / `weight_global_scale`). Fused kernels that bypass [`QuantWeight::matmul`] must
+    /// check [`QuantWeight::has_out_scale`].
+    pub out_scale: f32,
 }
 
 impl QuantWeight {
@@ -141,6 +151,14 @@ impl QuantWeight {
             .with_context(|| format!("preparing host weight {name} ({:?} [{n_in}, {n_out}])", t.ty))
     }
 
+    /// Upload a weight repacked by the shared HF quant loader ([`tllm_core::hfquant`]), keeping its tensor-level
+    /// `out_scale` (NVFP4) for [`Self::matmul`].
+    pub fn from_host_weight(hw: &tllm_core::hfquant::HostWeight, stream: &Arc<CudaStream>) -> Result<Self> {
+        let mut w = Self::from_raw_slice(hw.ty, &hw.bytes, hw.n_in, hw.n_out, stream, IsqMode::None)?;
+        w.out_scale = hw.out_scale;
+        Ok(w)
+    }
+
     /// Upload a 2-D GGUF weight tensor (`dims = [n_in, n_out]` in ggml order, allowing trailing `1`s)
     /// onto `stream`, optionally applying In-Situ Quantization (`isq`) if the stored tensor is `F32`/`BF16`/`F16`.
     pub fn load_2d(g: &Gguf, stream: &Arc<CudaStream>, name: &str, isq: IsqMode) -> Result<Self> {
@@ -150,8 +168,13 @@ impl QuantWeight {
         }
         let n_in = t.dims[0] as usize;
         let n_out = t.dims[1] as usize;
-        Self::from_raw_slice(t.ty, g.tensor_bytes(t)?, n_in, n_out, stream, isq)
-            .with_context(|| format!("uploading {name} ({:?} [{n_in}, {n_out}])", t.ty))
+        let mut w = Self::from_raw_slice(t.ty, g.tensor_bytes(t)?, n_in, n_out, stream, isq)
+            .with_context(|| format!("uploading {name} ({:?} [{n_in}, {n_out}])", t.ty))?;
+        // HF-checkpoint adapter side channel: `<name>.oscale` = tensor-level output multiplier (NVFP4).
+        if let Some(sc) = oscale_of(g, name)? {
+            w.out_scale = sc;
+        }
+        Ok(w)
     }
 
     /// Upload a 2-D GGUF weight tensor converting `F32` to `BF16` (RNE) when `n_in` is even so
@@ -292,7 +315,7 @@ impl QuantWeight {
             stream.memcpy_dtod(&p.bytes.slice(0..nb), &mut dst.slice_mut(off..off + nb))?;
             off += nb;
         }
-        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows }))
+        Ok(Some(Self { bytes: dst, ty, n_in, n_out: total_rows, out_scale: 1.0 }))
     }
 
     /// Upload a row-parallel input-column shard `[col_start .. col_start + col_count]`
@@ -340,7 +363,7 @@ impl QuantWeight {
             ops::dequant_gguf_row(t.ty, &raw[r * full_row_bytes..(r + 1) * full_row_bytes], &mut full_f32)?;
             ops::quantize_q8_0(&full_f32[col_start..col_start + col_count], &mut packed);
         }
-        Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out })
+        Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in: col_count, n_out, out_scale: 1.0 })
     }
 
     /// Row-parallel shard whose natural boundary `valid_start..valid_start + valid_count` splits a
@@ -377,7 +400,7 @@ impl QuantWeight {
             valid_start + valid_count,
         )
         .with_context(|| format!("window row shard {name}"))?;
-        Ok(Self { bytes: upload_padded(stream, &bytes)?, ty: t.ty, n_in: win_count, n_out })
+        Ok(Self { bytes: upload_padded(stream, &bytes)?, ty: t.ty, n_in: win_count, n_out, out_scale: 1.0 })
     }
 
     /// Upload each expert slice `[n_in, n_out]` from a 3-D GGUF MoE tensor (`dims = [n_in, n_out, n_experts]`).
@@ -435,9 +458,9 @@ impl QuantWeight {
             return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in, n_out });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
-            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out });
+            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out, out_scale: 1.0 });
         }
-        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out })
+        Ok(Self { bytes: upload_padded(stream, raw)?, ty, n_in, n_out, out_scale: 1.0 })
     }
 
     /// Execute `y[m, n_out] = x[m, n_in] · Wᵀ` using the optimal kernel for `(self.ty, m)`.
@@ -450,7 +473,17 @@ impl QuantWeight {
         x_act: Option<&CudaSlice<u8>>,
         m: u32,
     ) -> Result<()> {
-        k.gemm_gguf(y, &self.bytes, x, x_act, m, self.n_in as u32, self.n_out as u32, self.ty)
+        k.gemm_gguf(y, &self.bytes, x, x_act, m, self.n_in as u32, self.n_out as u32, self.ty)?;
+        if self.out_scale != 1.0 {
+            k.scale(y, self.out_scale, m * self.n_out as u32)?;
+        }
+        Ok(())
+    }
+
+    /// True when the matmul output needs the tensor-level [`Self::out_scale`] (fused kernels must not be used).
+    #[inline]
+    pub fn has_out_scale(&self) -> bool {
+        self.out_scale != 1.0
     }
 
     /// Gather `n_ids` rows (`[n_ids, n_in]`) directly on GPU from an embedding `QuantWeight`.
@@ -573,6 +606,17 @@ pub fn load_f32_vec(g: &Gguf, stream: &Arc<CudaStream>, name: &str) -> Result<(C
         .with_context(|| format!("{name}: expected F32/F16/BF16 vector, got {:?}", t.ty))?;
     let dev = stream.clone_htod(&host)?;
     Ok((dev, host))
+}
+
+/// Tensor-level output scale stored by the HF adapter (`<name>.oscale`, one f32).
+pub fn oscale_of(g: &Gguf, name: &str) -> Result<Option<f32>> {
+    let sn = format!("{name}.oscale");
+    if !g.has_tensor(&sn) {
+        return Ok(None);
+    }
+    let t = g.tensor(&sn)?;
+    let b = g.tensor_bytes(t)?;
+    Ok(Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
 }
 
 /// Optional 1-D vector loader (returns `Ok(None)` when the tensor is absent).

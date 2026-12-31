@@ -1121,11 +1121,17 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
             }
             (GgmlType::F32, Cow::Owned(f.iter().flat_map(|v| v.to_le_bytes()).collect()))
         };
-        return Ok(QuantWeight { bytes: upload_bytes(s, &bytes)?, ty, n_in: raw.n_in, n_out: raw.n_out });
+        return Ok(QuantWeight {
+            bytes: upload_bytes(s, &bytes)?,
+            ty,
+            n_in: raw.n_in,
+            n_out: raw.n_out,
+            out_scale: 1.0,
+        });
     }
     let q = to_q8_0(raw, mx)?;
     let ty = if mx { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
-    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out })
+    Ok(QuantWeight { bytes: upload_bytes(s, &q)?, ty, n_in: raw.n_in, n_out: raw.n_out, out_scale: 1.0 })
 }
 
 /// Widest dense projection input the fragment kernels take (sizes the shared activation scratch).

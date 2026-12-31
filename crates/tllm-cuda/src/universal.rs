@@ -329,10 +329,34 @@ pub struct UniversalBackend {
 
 impl UniversalBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
+        let g = Gguf::open(&path)?;
+        Self::load_gguf(&g, cfg, opts)
+    }
+
+    /// Load a llama / mistral / qwen2 / qwen3 Hugging Face safetensors directory (BF16, FP8, INT8, GPTQ, AWQ,
+    /// compressed-tensors, NVFP4, MXFP4) through the shared HF quant loader.
+    pub fn load_hf(dir: impl AsRef<std::path::Path>, opts: UniversalLoadOpts) -> Result<Self> {
+        let dir = dir.as_ref();
+        let t0 = std::time::Instant::now();
+        let hg = tllm_core::hf_gguf::hf_dir_as_gguf(dir, tllm_core::hf_gguf::HfGgufOpts { fold_out_scale: false })
+            .with_context(|| format!("open HF checkpoint {}", dir.display()))?;
+        tracing::info!(
+            "HF checkpoint {}: {} ({:?}); repacked in {:.1}s",
+            dir.display(),
+            hg.quant.cfg.as_ref().map_or_else(|| "unquantized".to_string(), |c| c.describe()),
+            hg.kinds,
+            t0.elapsed().as_secs_f32()
+        );
+        let mut cfg = UniversalConfig::from_gguf(&hg.gguf)?;
+        // HF weights are not row-permuted for interleaved RoPE (the GGUF converter does that for llama).
+        cfg.rope_neox = true;
+        Self::load_gguf(&hg.gguf, cfg, opts)
+    }
+
+    pub fn load_gguf(g: &Gguf, cfg: UniversalConfig, opts: UniversalLoadOpts) -> Result<Self> {
         let ctx = CudaContext::new(opts.ordinal).context("create CUDA context")?;
         let k = Kernels::load(&ctx)?;
         let s = ctx.default_stream();
-        let g = Gguf::open(&path)?;
         let isq = opts.isq;
 
         let token_embd = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
@@ -722,7 +746,7 @@ impl UniversalBackend {
                 let iu = inter as u32;
                 let mut mid = self.s.alloc_zeros::<f32>(m * inter)?;
                 if let Some(wg) = gate {
-                    if m == 1 && b_up.is_none() {
+                    if m == 1 && b_up.is_none() && !wg.has_out_scale() && !up.has_out_scale() {
                         self.k.ffn_gate_up_gguf(
                             &mut mid,
                             &wg.bytes,

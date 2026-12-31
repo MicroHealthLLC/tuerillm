@@ -269,6 +269,7 @@ impl ExpertBank {
                     ty: gh.ty,
                     n_in: gh.n_in,
                     n_out: gh.n_out,
+                    out_scale: 1.0,
                 });
             }
             up_slots.push(QuantWeight {
@@ -276,12 +277,14 @@ impl ExpertBank {
                 ty: up_host.ty,
                 n_in: up_host.n_in,
                 n_out: up_host.n_out,
+                out_scale: 1.0,
             });
             down_slots.push(QuantWeight {
                 bytes: stream.clone_htod(down_host.expert_bytes(s_idx))?,
                 ty: down_host.ty,
                 n_in: down_host.n_in,
                 n_out: down_host.n_out,
+                out_scale: 1.0,
             });
         }
         // Reset hit/miss counters after warmup.
