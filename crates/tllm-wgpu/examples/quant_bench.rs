@@ -75,7 +75,11 @@ fn main() -> anyhow::Result<()> {
             continue;
         }
         let row_bytes = ty.bytes_for(n_in as u64) as usize;
-        let n_out = ((target_bytes.min(max_bind) as usize / row_bytes) / 32 * 32).max(32);
+        // QB_NOUT / QB_BUFS reproduce llama.cpp's `test-backend-ops` shapes (one L2-resident 4096-row matrix).
+        let n_out = std::env::var("QB_NOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(((target_bytes.min(max_bind) as usize / row_bytes) / 32 * 32).max(32));
         let bytes = n_out * row_bytes;
         let w: Vec<u8> = (0..bytes)
             .map(|_| {
@@ -83,7 +87,9 @@ fn main() -> anyhow::Result<()> {
                 (seed >> 40) as u8
             })
             .collect();
-        let bufs: Vec<wgpu::Buffer> = (0..8).map(|_| upload_packed_weight(&device, "qb_w", &w)).collect();
+        let bufs: Vec<wgpu::Buffer> = (0..std::env::var("QB_BUFS").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+            .map(|_| upload_packed_weight(&device, "qb_w", &w))
+            .collect();
         let bpw = row_bytes as f64 * 8.0 / n_in as f64;
         let gbs = |p: &WgpuComputePipelines, rows: usize, kname: &mut &'static str| -> Option<f64> {
             p.bench_matmul(&device, &queue, ty, &bufs, n_in, n_out, rows, reps, kname).ok().flatten()
