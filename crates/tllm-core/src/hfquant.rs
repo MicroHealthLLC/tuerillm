@@ -272,7 +272,7 @@ impl Fp8Scale {
         ensure!(shape.len() == 2, "FP8 weight_scale: unsupported shape {shape:?}");
         let (rows, cols) = (shape[0], shape[1]);
         if rows == n_out {
-            ensure!(n_in % cols == 0, "FP8 group scale cols {cols} do not divide n_in {n_in}");
+            ensure!(n_in.is_multiple_of(cols), "FP8 group scale cols {cols} do not divide n_in {n_in}");
             return Ok(Fp8Scale::Group { gs: n_in / cols, ng: cols, scales: vals });
         }
         let (bn, bk) = match block {

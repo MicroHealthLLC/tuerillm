@@ -1450,6 +1450,11 @@ fn hf_fvec(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str) -> Result<Cu
 }
 
 fn hf_load_w(st: &SafeTensorsBundle, s: &Arc<CudaStream>, name: &str, force_f32: bool) -> Result<QuantWeight> {
+    if let Some(prefix) = name.strip_suffix(".weight") {
+        if let Some(hw) = tllm_core::hfquant::HfQuant::default().load_linear(st, prefix).ok().flatten() {
+            return QuantWeight::from_host_weight(&hw.without_out_scale()?, s);
+        }
+    }
     let tv = st.tensor(name)?;
     ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
     let (n_out, n_in) = (tv.shape[0], tv.shape[1]);

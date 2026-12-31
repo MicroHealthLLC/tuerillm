@@ -969,6 +969,13 @@ impl Src {
                 })
             }
             Src::Hf(b) => {
+                // Quantized HF checkpoints (FP8 / INT8 / GPTQ / AWQ / compressed-tensors / NVFP4 / MXFP4): shared loader.
+                if let Some(prefix) = name.strip_suffix(".weight") {
+                    if let Some(hw) = tllm_core::hfquant::HfQuant::default().load_linear(b, prefix)? {
+                        let hw = hw.without_out_scale()?;
+                        return Ok(Raw2D { ty: hw.ty, bytes: Cow::Owned(hw.bytes), n_in: hw.n_in, n_out: hw.n_out });
+                    }
+                }
                 let tv = b.tensor(name)?;
                 ensure!(tv.shape.len() == 2, "{name}: expected 2-D, got {:?}", tv.shape);
                 let ty = match tv.dtype {
