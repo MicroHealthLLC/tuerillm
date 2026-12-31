@@ -30,6 +30,9 @@ mod kernels {
     /// Native `dp4a` decode GEMV (`mmvq_<type>_m{1,2,4,8}`, `mmvq_ids_<type>`) for the non-Q4_K-family GGUF types.
     mod mmvq;
 
+    /// Whole-matrix IQ/K -> bf16 dequant for the large-`m` `gemm_pipe` path (`dequant_iq_bf16_f32`).
+    mod dequant_iq;
+
     /// Coalesced 16-byte-load `Q8_0` GEMV for `m <= 8` (`gemv_q8_0_v4_m{1,2,4,8}`).
     mod gemv_v4;
 

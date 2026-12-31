@@ -262,6 +262,12 @@ const GEMM_PIPE_SMEM: u32 = 3 * 256 * 80;
 /// Dynamic shared memory of `gemm_bf16_pipe256_f32`: 3 stages x (128 + 256) rows x 80 B.
 const GEMM_PIPE256_SMEM: u32 = 3 * 384 * 80;
 
+/// Types the generic `dequant_iq_bf16_f32` kernel decodes (`n_in % 256 == 0`).
+fn pipe_iq_type(ty: tllm_gguf::GgmlType) -> bool {
+    use tllm_gguf::GgmlType::*;
+    matches!(ty, IQ1S | IQ1M | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | IQ3S | IQ4XS | Q2K | Q3K)
+}
+
 /// Kernels of the large-`m` dequantize-to-bf16 + tensor-core GEMM path (`gemm_pipe.rs`).
 struct GemmPipeFns {
     gemm: CudaFunction,
@@ -270,6 +276,8 @@ struct GemmPipeFns {
     cvt: CudaFunction,
     deq_q4k: CudaFunction,
     deq_q6k: CudaFunction,
+    /// Generic IQ/K dequant-to-bf16 (`dequant_iq.rs`); `None` when the PTX predates it.
+    deq_iq: Option<CudaFunction>,
     min_m: u32,
 }
 
@@ -587,6 +595,7 @@ impl Kernels {
                     cvt: m.load_function("cvt_f32_bf16_f32").ok()?,
                     deq_q4k: m.load_function("dequant_q4_k_bf16_f32").ok()?,
                     deq_q6k: m.load_function("dequant_q6_k_bf16_f32").ok()?,
+                    deq_iq: m.load_function("dequant_iq_bf16_f32").ok(),
                     min_m: std::env::var("TLLM_GEMM_PIPE_MIN_M").ok().and_then(|v| v.parse().ok()).unwrap_or(33),
                 })
             })
@@ -3076,7 +3085,7 @@ impl Kernels {
         use tllm_gguf::GgmlType::*;
         let (Some(p), Some((ws, xs))) = (&self.gemm_pipe, self.gemm_pipe_scratch.get()) else { return false };
         m >= p.min_m
-            && matches!(ty, Q4K | Q6K)
+            && (matches!(ty, Q4K | Q6K) || (p.deq_iq.is_some() && pipe_iq_type(ty)))
             && n_in.is_multiple_of(256)
             && n_out.is_multiple_of(8)
             && (n_in as usize) * (n_out as usize) <= ws.len()
@@ -3100,9 +3109,18 @@ impl Kernels {
             anyhow::bail!("gemm_pipe: not available")
         };
         let n_w8 = (n_in as u64 * n_out as u64 / 8).div_ceil(256) as u32;
-        let deq = if ty == tllm_gguf::GgmlType::Q4K { &p.deq_q4k } else { &p.deq_q6k };
+        let tid = ty as u32;
+        let deq = match (ty, &p.deq_iq) {
+            (tllm_gguf::GgmlType::Q4K, _) => &p.deq_q4k,
+            (tllm_gguf::GgmlType::Q6K, _) => &p.deq_q6k,
+            (_, Some(f)) => f,
+            _ => anyhow::bail!("gemm_pipe: no dequant kernel for {ty:?}"),
+        };
         let mut lb = self.stream.launch_builder(deq);
         lb.arg(ws).arg(w).arg(&n_in).arg(&n_out);
+        if !matches!(ty, tllm_gguf::GgmlType::Q4K | tllm_gguf::GgmlType::Q6K) {
+            lb.arg(&tid);
+        }
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
         unsafe { lb.launch(LaunchConfig { grid_dim: (n_w8, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         let n_x = m * n_in;

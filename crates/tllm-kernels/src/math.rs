@@ -213,12 +213,190 @@ pub fn gguf_row_bytes(n_in: usize, ggml_type: u32) -> usize {
         14 => n_in / 256 * 210,   // Q6_K
         15 => n_in / 256 * 292,   // Q8_K
         23 => n_in / 256 * 136,   // IQ4_XS
+        16 => n_in / 256 * 66,    // IQ2_XXS
+        17 => n_in / 256 * 74,    // IQ2_XS
+        18 => n_in / 256 * 98,    // IQ3_XXS
+        19 => n_in / 256 * 50,    // IQ1_S
+        21 => n_in / 256 * 110,   // IQ3_S
+        22 => n_in / 256 * 82,    // IQ2_S
+        29 => n_in / 256 * 56,    // IQ1_M
         34 => n_in / 256 * 54,    // TQ1_0
         35 => n_in / 256 * 66,    // TQ2_0
         39 => n_in / 32 * 17,     // MXFP4
         42 => n_in / 64 * 18,     // Q2_0
         44 => n_in / 64 * 36,     // NVFP4
         _ => 0,
+    }
+}
+
+// ---- IQ-type grouped decode (shared by `gemm_pipe` bf16 dequant and the per-element reference) ----
+#[path = "../../tllm-core/src/iq_grids.rs"]
+mod iq_grids;
+
+static IQ2XXS_GRID: [u32; 512] = iq_grids::IQ2XXS_GRID;
+static IQ2XS_GRID: [u32; 1024] = iq_grids::IQ2XS_GRID;
+static IQ2S_GRID: [u32; 2048] = iq_grids::IQ2S_GRID;
+static IQ3XXS_GRID: [u32; 256] = iq_grids::IQ3XXS_GRID;
+static IQ3S_GRID: [u32; 512] = iq_grids::IQ3S_GRID;
+static IQ1_GRID: [u32; 1024] = iq_grids::IQ1_GRID;
+static KSIGNS: [u32; 32] = iq_grids::KSIGNS_IQ2XS;
+
+#[inline(always)]
+pub(crate) unsafe fn b(p: *const u8, o: usize) -> u32 {
+    *p.add(o) as u32
+}
+#[inline(always)]
+unsafe fn ld16(p: *const u8, o: usize) -> u32 {
+    b(p, o) | (b(p, o + 1) << 8)
+}
+#[inline(always)]
+unsafe fn ld32(p: *const u8, o: usize) -> u32 {
+    ld16(p, o) | (ld16(p, o + 2) << 16)
+}
+#[inline(always)]
+unsafe fn f16at(p: *const u8, o: usize) -> f32 {
+    f16_to_f32(*p.add(o), *p.add(o + 1))
+}
+#[inline(always)]
+unsafe fn ksign(i: u32) -> u32 {
+    (KSIGNS[(i >> 2) as usize] >> ((i & 3) * 8)) & 0xff
+}
+#[inline(always)]
+unsafe fn tbl(t: &'static [u32], i: u32) -> u32 {
+    *t.as_ptr().add(i as usize)
+}
+
+/// 8 grid bytes (`g_lo` elements 0..4, `g_hi` elements 4..8) scaled by `db`, negated where `signs` has the bit set.
+#[inline(always)]
+fn emit(g_lo: u32, g_hi: u32, signs: u32, db: f32) -> [f32; 8] {
+    let mut o = [0f32; 8];
+    for j in 0..4 {
+        let v1 = ((g_lo >> (8 * j)) & 0xff) as f32 * db;
+        let v2 = ((g_hi >> (8 * j)) & 0xff) as f32 * db;
+        o[j] = if (signs >> j) & 1 != 0 { -v1 } else { v1 };
+        o[4 + j] = if (signs >> (4 + j)) & 1 != 0 { -v2 } else { v2 };
+    }
+    o
+}
+
+#[inline(always)]
+unsafe fn iq1_val(idx: u32, j: u32) -> f32 {
+    let bit_pos = idx * 8 + j;
+    let gw = tbl(&IQ1_GRID, bit_pos >> 4);
+    let c = (gw >> ((bit_pos & 15) * 2)) & 3;
+    (((c << 30) as i32) >> 30) as f32
+}
+
+#[inline(always)]
+unsafe fn iq1_emit(idx: u32, dl: f32, delta: f32) -> [f32; 8] {
+    let mut o = [0f32; 8];
+    for j in 0..8 {
+        o[j as usize] = dl * (iq1_val(idx, j) + delta);
+    }
+    o
+}
+
+/// Decode 8 elements starting at element `e` (a multiple of 8) of an IQ-type row (`ty` in 16..=22, 29).
+#[inline(always)]
+pub unsafe fn dequant_iq8(row: *const u8, e: u32, ty: u32) -> [f32; 8] {
+    let r = e & 255;
+    let l = (r >> 3) & 3;
+    match ty {
+        16 => {
+            let p = row.add((e >> 8) as usize * 66);
+            let ib32 = r >> 5;
+            let off = 2 + ib32 as usize * 8;
+            let aux1 = ld32(p, off + 4);
+            let db = f16at(p, 0) * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            let gi = b(p, off + l as usize);
+            emit(
+                tbl(&IQ2XXS_GRID, gi * 2),
+                tbl(&IQ2XXS_GRID, gi * 2 + 1),
+                ksign((aux1 >> (7 * l)) & 127),
+                db,
+            )
+        }
+        17 => {
+            let p = row.add((e >> 8) as usize * 74);
+            let ib32 = r >> 5;
+            let q = ld16(p, 2 + (4 * ib32 + l) as usize * 2);
+            let sc = b(p, 66 + ib32 as usize);
+            let nib = if l < 2 { sc & 15 } else { sc >> 4 };
+            let db = f16at(p, 0) * (0.5 + nib as f32) * 0.25;
+            let gi = q & 511;
+            emit(tbl(&IQ2XS_GRID, gi * 2), tbl(&IQ2XS_GRID, gi * 2 + 1), ksign(q >> 9), db)
+        }
+        22 => {
+            let p = row.add((e >> 8) as usize * 82);
+            let ib32 = (r >> 5) as usize;
+            let sc = b(p, 74 + ib32);
+            let nib = if l < 2 { sc & 15 } else { sc >> 4 };
+            let db = f16at(p, 0) * (0.5 + nib as f32) * 0.25;
+            let qh = b(p, 66 + ib32);
+            let qs = b(p, 2 + ib32 * 4 + l as usize);
+            let signs = b(p, 34 + ib32 * 4 + l as usize);
+            let gi = qs | ((qh << (8 - 2 * l)) & 0x300);
+            emit(tbl(&IQ2S_GRID, gi * 2), tbl(&IQ2S_GRID, gi * 2 + 1), signs, db)
+        }
+        18 => {
+            let p = row.add((e >> 8) as usize * 98);
+            let ib32 = (r >> 5) as usize;
+            let aux = ld32(p, 66 + 4 * ib32);
+            let db = f16at(p, 0) * (0.5 + (aux >> 28) as f32) * 0.5;
+            let g1 = tbl(&IQ3XXS_GRID, b(p, 2 + ib32 * 8 + 2 * l as usize));
+            let g2 = tbl(&IQ3XXS_GRID, b(p, 2 + ib32 * 8 + 2 * l as usize + 1));
+            emit(g1, g2, ksign((aux >> (7 * l)) & 127), db)
+        }
+        21 => {
+            let p = row.add((e >> 8) as usize * 110);
+            let ib = (r >> 6) as usize;
+            let sub = (r >> 5) & 1;
+            let ib32 = ib * 2 + sub as usize;
+            let sc = b(p, 106 + ib);
+            let db = f16at(p, 0) * (1 + 2 * if sub == 0 { sc & 15 } else { sc >> 4 }) as f32;
+            let qh = b(p, 66 + ib32);
+            let qs0 = b(p, 2 + ib32 * 8 + 2 * l as usize);
+            let qs1 = b(p, 2 + ib32 * 8 + 2 * l as usize + 1);
+            let signs = b(p, 74 + ib32 * 4 + l as usize);
+            let g1 = tbl(&IQ3S_GRID, qs0 | ((qh << (8 - 2 * l)) & 256));
+            let g2 = tbl(&IQ3S_GRID, qs1 | ((qh << (7 - 2 * l)) & 256));
+            emit(g1, g2, signs, db)
+        }
+        19 => {
+            let p = row.add((e >> 8) as usize * 50);
+            let ib = (r >> 5) as usize;
+            let qh = ld16(p, 34 + ib * 2);
+            let dl = f16at(p, 0) * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
+            let idx = b(p, 2 + ib * 4 + l as usize) | (((qh >> (3 * l)) & 7) << 8);
+            iq1_emit(idx, dl, delta)
+        }
+        29 => {
+            let p = row.add((e >> 8) as usize * 56);
+            let ib = (r >> 5) as usize;
+            let s0 = ld16(p, 48);
+            let s1 = ld16(p, 50);
+            let s2 = ld16(p, 52);
+            let s3 = ld16(p, 54);
+            let sb = (s0 >> 12) | ((s1 >> 8) & 0x00f0) | ((s2 >> 4) & 0x0f00) | (s3 & 0xf000);
+            let d = f16_to_f32((sb & 0xff) as u8, (sb >> 8) as u8);
+            let sc = match ib >> 1 {
+                0 => s0,
+                1 => s1,
+                2 => s2,
+                _ => s3,
+            };
+            let sh = 6 * (ib as u32 & 1) + if l >= 2 { 3 } else { 0 };
+            let dl = d * (2 * ((sc >> sh) & 7) + 1) as f32;
+            let qh = b(p, 32 + ib * 2 + (l as usize >> 1));
+            let (idx, neg) = if l & 1 == 0 {
+                (b(p, ib * 4 + l as usize) | ((qh << 8) & 0x700), qh & 0x08)
+            } else {
+                (b(p, ib * 4 + l as usize) | ((qh << 4) & 0x700), qh & 0x80)
+            };
+            iq1_emit(idx, dl, if neg != 0 { -0.125 } else { 0.125 })
+        }
+        _ => [0f32; 8],
     }
 }
 
@@ -285,6 +463,9 @@ pub unsafe fn dequant_gguf_elem(w: *const u8, e: usize, ggml_type: u32) -> f32 {
             let ql = if j < 16 { qb & 0x0f } else { qb >> 4 };
             let hb = (((qh >> j) & 1) as u8) << 4;
             d * ((ql | hb) as f32) + m
+        }
+        16 | 17 | 18 | 19 | 21 | 22 | 29 => {
+            dequant_iq8(w, (e as u32) & !7, ggml_type)[e & 7]
         }
         8 => {
             // Q8_0: 32 elems / 34 B
