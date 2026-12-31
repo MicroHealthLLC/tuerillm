@@ -99,6 +99,19 @@ impl Value {
     }
 }
 
+/// Worker threads of [`Gguf::populate_ahead`]; dropping it joins them.
+pub struct PopulateHandle {
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PopulateHandle {
+    fn drop(&mut self) {
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 /// One tensor's location inside a (possibly split) GGUF.
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -295,6 +308,80 @@ impl Gguf {
         let end = t.offset + t.n_bytes();
         let mmap = self.shards.get(t.shard).and_then(|s| s.mmap.as_ref()).ok_or(GgufError::Truncated(end))?;
         mmap.get(t.offset..end).ok_or(GgufError::Truncated(end))
+    }
+
+    /// Fault the given file ranges `(tensor, start, len)` into the page cache on `threads` worker threads
+    /// (`MADV_POPULATE_READ`), in order and never more than `ahead` bytes in front of `consumed` (the cumulative
+    /// bytes of `ranges` the caller has finished with; `usize::MAX` releases everything). A mapped file read
+    /// one 16 KiB fault at a time is single-threaded and slow on filesystems without good fault-around (ZFS,
+    /// network); populated ahead of the sequential upload it costs one parallel pass. Linux only (no-op
+    /// elsewhere); the returned handle joins the workers.
+    pub fn populate_ahead(
+        self: &std::sync::Arc<Self>,
+        ranges: &[(usize, usize, usize)],
+        threads: usize,
+        ahead: usize,
+        consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> PopulateHandle {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PIECE: usize = 64 << 20;
+        // (shard, offset, len, bytes of `ranges` before this piece)
+        let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut cum = 0usize;
+        for &(ti, start, len) in ranges {
+            let t = &self.tensors[ti];
+            let mut done = 0usize;
+            while done < len {
+                let n = PIECE.min(len - done);
+                pieces.push((t.shard, t.offset + start + done, n, cum + done));
+                done += n;
+            }
+            cum += len;
+        }
+        let pieces = std::sync::Arc::new(pieces);
+        let next = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        #[cfg(target_os = "linux")]
+        for _ in 0..threads.max(1) {
+            let (g, pieces, next, consumed) = (self.clone(), pieces.clone(), next.clone(), consumed.clone());
+            workers.push(std::thread::spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(shard, off, len, before)) = pieces.get(i) else { break };
+                while before > consumed.load(Ordering::Relaxed).saturating_add(ahead) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let Some(mmap) = g.shards.get(shard).and_then(|s| s.mmap.as_ref()) else { continue };
+                if g.shards[shard].owned || off + len > mmap.len() {
+                    continue;
+                }
+                let page = 4096;
+                let lo = off / page * page;
+                let _ = mmap.advise_range(memmap2::Advice::PopulateRead, lo, (off + len - lo).min(mmap.len() - lo));
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (threads, ahead, &consumed, &next);
+        PopulateHandle { workers }
+    }
+
+    /// Copy `dst.len()` bytes at byte `start` of tensor `t` into `dst` with a positioned read of the file, bypassing
+    /// the mapping (large sequential reads are far faster than page faults on a cold cache or a copy-on-write
+    /// filesystem, and they do not populate a second, mapped copy of the pages). Falls back to the mapping.
+    pub fn read_into(&self, t: &TensorInfo, start: usize, dst: &mut [u8]) -> Result<()> {
+        let end = t.offset + start + dst.len();
+        let shard = self.shards.get(t.shard).ok_or(GgufError::Truncated(end))?;
+        #[cfg(unix)]
+        if !shard.owned {
+            use std::os::unix::fs::FileExt;
+            if let Ok(f) = std::fs::File::open(&shard.path) {
+                if f.read_exact_at(dst, (t.offset + start) as u64).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let mmap = shard.mmap.as_ref().ok_or(GgufError::Truncated(end))?;
+        dst.copy_from_slice(mmap.get(t.offset + start..end).ok_or(GgufError::Truncated(end))?);
+        Ok(())
     }
 
     /// The whole mmap of shard `i` (tensor `offset`s are relative to its start). The GPU backend wraps ranges

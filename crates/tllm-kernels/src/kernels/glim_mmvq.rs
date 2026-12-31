@@ -1575,11 +1575,13 @@ pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
     }
     let sm: u32;
     core::arch::asm!(
-        ".shared .align 16 .b8 glim_pnapn_smem[32];",
+        ".shared .align 16 .b8 glim_pnapn_smem[128];",
         "mov.u32 {0}, glim_pnapn_smem;",
         out(reg32) sm,
     );
     let tid = _thread_idx_x() as usize;
+    let bd = _block_dim_x() as usize;
+    let nw = bd >> 5;
     let wid = tid >> 5;
     let lane = tid & 31;
     let d = dim as usize;
@@ -1592,14 +1594,14 @@ pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
     while j4 < d4 {
         let rv = ld_global_nc_v4_f32(r.add(base + j4 * 4));
         ss_post += rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2] + rv[3] * rv[3];
-        j4 += 256;
+        j4 += bd;
     }
     let ws = warp_sum(ss_post);
     if lane == 0 {
         st_shared_f32(sm + (wid * 4) as u32, ws);
     }
     _syncthreads();
-    let tot_post = warp_sum(if lane < 8 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+    let tot_post = warp_sum(if lane < nw { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
     let sc_post = gm_rms_scale(tot_post, dim as f32, post_eps);
 
     // Pass 2: `x[row] += r[row] * sc_post * post_w`, accumulating `ss_pre` for next norm.
@@ -1618,7 +1620,7 @@ pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
         ];
         st_global_v4_f32(x.add(base + off), xn);
         ss_pre += xn[0] * xn[0] + xn[1] * xn[1] + xn[2] * xn[2] + xn[3] * xn[3];
-        j4 += 256;
+        j4 += bd;
     }
     if out_act.is_null() || pre_w.is_null() {
         return;
@@ -1628,7 +1630,7 @@ pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
         st_shared_f32(sm + (wid * 4) as u32, ws2);
     }
     _syncthreads();
-    let tot_pre = warp_sum(if lane < 8 { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
+    let tot_pre = warp_sum(if lane < nw { ld_shared_f32(sm + (lane * 4) as u32) } else { 0.0 });
     let sc_pre = gm_rms_scale(tot_pre, dim as f32, pre_eps);
 
     // Pass 3: warp-quantize `x[row] * sc_pre * pre_w` into `out_act[row]` (x is hot in L1).
@@ -1638,7 +1640,7 @@ pub unsafe extern "ptx-kernel" fn glim_post_norm_add_pre_norm_quant_q8(
         let col = blk * 32 + lane;
         let nv = *x.add(base + col) * sc_pre * *pre_w.add(col);
         gm_warp_quantize_q8_store(out_act.add((row * n_blk_row + blk) * 40), lane as u32, nv);
-        blk += 8;
+        blk += nw;
     }
 }
 
