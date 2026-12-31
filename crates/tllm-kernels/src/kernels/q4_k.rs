@@ -2214,3 +2214,102 @@ pub unsafe extern "ptx-kernel" fn q4_moe_sum_f32(out: *mut f32, po: *const f32, 
     }
     *out.add(tok * h as usize + i) = s;
 }
+
+// Grouped (expert-sorted) gate + up for `Q2_K` experts: the `moe_mmvq_up_*_gate_l32` contract of `moe_grouped.rs`
+// (`ActQ8` input / output, local-expert pointer tables, `exp_offs` null = 64-slot decode buckets) for MiMo-V2.
+// ------------------------------------------------------------------------------------------------
+
+/// `inter_act[pair, row / 32] = ActQ8(silu(gate_e . x) * (up_e . x))` for the pairs of every active local expert, `TP = 4`
+/// pairs per weight pass. Launch: grid `(n_ff / 32, rows_y)`, block 512 (16 warps x 2 rows).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn moe_mmvq_up_q2k_gate(
+    inter_act: *mut u8,
+    z_act: *const u8,
+    up_ptrs: *const u64,
+    gate_ptrs: *const u64,
+    exp_counts: *const u32,
+    exp_pairs: *const u32,
+    exp_offs: *const u32,
+    active: *const u32,
+    n_active: *const u32,
+    top_k: u32,
+    n_in: u32,
+    n_ff: u32,
+    _act_kind: u32,
+    _clamp: f32,
+) {
+    let sm = smem_f32();
+    let t = _thread_idx_x() as u32;
+    let lane = t & 31;
+    let warp = (t >> 5) as usize;
+    let h = (lane >> 3) & 1;
+    let part = lane & 7;
+    let nsb = n_in >> 8;
+    let nblk = (n_in >> 5) as usize;
+    let nblk_ff = (n_ff >> 5) as usize;
+    let rb = nsb as usize * 84;
+    let bx = _block_idx_x() as usize;
+    let i0 = bx * 32 + warp * 2;
+    let na = *n_active as usize;
+    let gy = _grid_dim_y() as usize;
+    let mut yi = _block_idx_y() as usize;
+    while yi < na {
+        let le = *active.add(yi) as usize;
+        yi += gy;
+        let cnt = *exp_counts.add(le) as usize;
+        let gb = *gate_ptrs.add(le) as *const u8;
+        let ub = *up_ptrs.add(le) as *const u8;
+        let pairs = if exp_offs.is_null() { exp_pairs.add(le * 64) } else { exp_pairs.add(*exp_offs.add(le) as usize) };
+        let rows = [gb.add(i0 * rb), ub.add(i0 * rb), gb.add((i0 + 1) * rb), ub.add((i0 + 1) * rb)];
+        let mut p0 = 0usize;
+        while p0 < cnt {
+            let tc = if cnt - p0 < 4 { cnt - p0 } else { 4 };
+            let mut prs = [0u32; 4];
+            let mut xs = [core::ptr::null::<u8>(); 4];
+            un!(j < 4 => {
+                if j < tc {
+                    prs[j] = *pairs.add(p0 + j);
+                    xs[j] = z_act.add((prs[j] / top_k) as usize * nblk * 40);
+                }
+            });
+            let mut acc = [[0.0f32; 4]; 4];
+            let mut b = lane >> 4;
+            while b < nsb {
+                un!(r < 4 => {
+                    let blk = rows[r].add(b as usize * 84);
+                    un!(j < 4 => {
+                        if j < tc {
+                            acc[r][j] += q2k_blk(blk, xs[j].add(b as usize * 8 * 40), h, part);
+                        }
+                    });
+                });
+                b += 2;
+            }
+            un!(j < 4 => {
+                if j < tc {
+                    let g0 = warp_sum(acc[0][j]);
+                    let u0 = warp_sum(acc[1][j]);
+                    let g1 = warp_sum(acc[2][j]);
+                    let u1 = warp_sum(acc[3][j]);
+                    if lane == 0 {
+                        *sm.add(j * 32 + warp * 2) = math::silu_one(g0) * u0;
+                        *sm.add(j * 32 + warp * 2 + 1) = math::silu_one(g1) * u1;
+                    }
+                }
+            });
+            _syncthreads();
+            if warp < tc {
+                let v = *sm.add(warp * 32 + lane as usize);
+                let pr = match warp {
+                    0 => prs[0],
+                    1 => prs[1],
+                    2 => prs[2],
+                    _ => prs[3],
+                };
+                quant_warp(inter_act.add((pr as usize * nblk_ff + bx) * 40), v, lane);
+            }
+            _syncthreads();
+            p0 += 4;
+        }
+    }
+}

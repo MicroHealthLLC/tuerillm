@@ -396,6 +396,26 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Mimo2 => {
+            let cfg = tllm_core::mimo2::Mimo2Config::from_gguf(req.gguf)?;
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let per_gpu_kv = req.plan.kv_bytes / ordinals.len().max(1) as u64;
+            let be = crate::mimo::MimoBackend::load(
+                req.path,
+                cfg,
+                crate::mimo::MimoLoadOpts {
+                    ordinals,
+                    cc,
+                    kv_bytes_budget: per_gpu_kv,
+                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                    kv_block_size: req.kv_block_size,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                    allreduce_strategy: req.allreduce_strategy.clone(),
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         a if a.uses_universal_backend() => {
             let cfg = crate::universal::UniversalConfig::from_gguf(req.gguf)?;
             let be = crate::universal::UniversalBackend::load(

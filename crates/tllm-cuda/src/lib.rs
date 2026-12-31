@@ -24,6 +24,7 @@ pub mod glimmer_tp;
 mod hf_quant_gpu_tests;
 pub mod inkling;
 pub mod media_st;
+pub mod mimo;
 pub mod moe;
 pub mod nemochonk;
 pub mod nemotron_h;
