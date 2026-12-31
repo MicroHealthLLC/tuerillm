@@ -57,6 +57,7 @@ fn main() -> Result<()> {
             kv_block_size: 16,
             max_context: max_ctx,
             max_rows: rows,
+            allreduce_strategy: flag("--ar").unwrap_or_default(),
         },
     )?;
     eprintln!("[mimo_run] loaded in {:.1}s", t0.elapsed().as_secs_f64());

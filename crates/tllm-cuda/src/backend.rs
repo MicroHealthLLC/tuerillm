@@ -411,6 +411,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     kv_block_size: req.kv_block_size,
                     max_context: req.plan.context as usize,
                     max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                    allreduce_strategy: req.allreduce_strategy.clone(),
                 },
             )?;
             Ok(Box::new(be))

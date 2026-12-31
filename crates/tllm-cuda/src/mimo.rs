@@ -43,6 +43,9 @@ pub struct MimoLoadOpts {
     pub max_context: usize,
     /// Tokens per forward batch (prefill chunk).
     pub max_rows: usize,
+    /// All-reduce wire format (`f32`, `1stage_bf16`, `2stage`, `auto`; empty = `f32`). The bf16 / int8 low-latency
+    /// collectives shift the logits of a 48-layer trunk noticeably, so MiMo defaults to exact f32 sums.
+    pub allreduce_strategy: String,
 }
 
 struct MimoKernels {
@@ -434,6 +437,8 @@ impl MimoBackend {
         );
         ensure!(cfg.n_experts.is_multiple_of(w), "{} experts do not split over {w} GPUs", cfg.n_experts);
         let tp = TpGroup::new(&opts.ordinals)?;
+        let ars = opts.allreduce_strategy.trim();
+        tp.events.set_strategy(if ars.is_empty() || ars.eq_ignore_ascii_case("auto") { "f32" } else { ars });
         let g = Arc::new(Gguf::open(&path)?);
         ensure!(g.architecture() == Some("mimo2"), "not a mimo2 GGUF");
         let t0 = std::time::Instant::now();
