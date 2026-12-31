@@ -5459,6 +5459,61 @@ mod iq_gpu_tests {
         }
     }
 
+    /// Desktop (GPU-only) coverage contract: every GGUF type of 8 bits and below (plus MXFP4 / NVFP4 / FP8) has a
+    /// decode matvec, a prefill GEMM, a grouped `MUL_MAT_ID` kernel and passes the resident-graph alignment gate,
+    /// in both the tree and the subgroup flavour. A type missing here would push a model off the GPU graph.
+    #[test]
+    fn every_desktop_quant_has_matvec_gemm_and_mul_mat_id() {
+        let Some((device, _queue)) = test_device() else {
+            return;
+        };
+        let has_sg = device.features().contains(wgpu::Features::SUBGROUP);
+        let in_scope = [
+            GgmlType::Q8_0,
+            GgmlType::Q8K,
+            GgmlType::Q6K,
+            GgmlType::Q5K,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q4K,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::IQ4XS,
+            GgmlType::IQ4NL,
+            GgmlType::Q3K,
+            GgmlType::IQ3S,
+            GgmlType::IQ3XXS,
+            GgmlType::Q2K,
+            GgmlType::IQ2S,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+            GgmlType::Q1_0,
+            GgmlType::Q2_0,
+            GgmlType::MXFP4,
+            GgmlType::NVFP4,
+            GgmlType::FP8E4M3,
+        ];
+        for use_sg in [false, true] {
+            if use_sg && !has_sg {
+                continue;
+            }
+            let pl = WgpuComputePipelines::compile_with(&device, use_sg);
+            for ty in in_scope {
+                let n_in = 768;
+                assert!(has_wgsl_matvec_for(ty, n_in), "{ty:?}: matvec gate");
+                assert!(crate::gpu_decode::check_kquant_align(ty, n_in), "{ty:?}: resident-graph align gate");
+                assert!(pl.matvec_pipeline_for(ty, n_in).is_some(), "{ty:?} sg={use_sg}: matvec pipeline");
+                assert!(pl.gemm_pipeline(ty, n_in).is_some(), "{ty:?} sg={use_sg}: GEMM pipeline");
+                assert!(crate::moe_shaders::has_wgsl_mul_mat_id(ty), "{ty:?}: mul_mat_id gate");
+                assert!(pl.moe.mul_mat_id_pipeline_for(ty, n_in).is_some(), "{ty:?} sg={use_sg}: mul_mat_id pipeline");
+            }
+        }
+    }
+
     #[test]
     fn matvec_alignment_gate_rejects_partial_blocks() {
         assert!(has_wgsl_matvec_for(GgmlType::IQ2XXS, 512));
