@@ -75,6 +75,9 @@ pub enum Family {
     /// (partial NEOX RoPE), per-head attention sinks, sliding-window (RoPE base `freq_base_swa`) / global layer mix,
     /// attention-output value scale, dense layer 0 and sigmoid-routed (biased, normalized) SwiGLU MoE.
     Mimo2,
+    /// Mistral 5 NemoChonk (`nemochonk`): 3 residual hyper-connection streams, Gated DeltaProduct (3 Householder steps) and
+    /// NoPE MQA attention (QSA indexer past `top_k`), dense squared-ReLU MLPs and a 512-expert latent MoE.
+    NemoChonk,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -151,6 +154,7 @@ impl Family {
             "dory2" => Self::Dory2,
             "qwen4exp" => Self::Qwen4,
             "mimo2" => Self::Mimo2,
+            "nemochonk" => Self::NemoChonk,
             _ => Self::Generic,
         }
     }
@@ -183,6 +187,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "dory2"
             | "qwen4exp"
             | "mimo2"
+            | "nemochonk"
     )
 }
 
@@ -387,7 +392,7 @@ impl DesktopModelConfig {
         let is_recurrent: Vec<bool> = match family {
             Family::Dory2 => dory.as_ref().map_or_else(Vec::new, |d| d.pattern.iter().map(|&c| c == 'M').collect()),
             Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
-            Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
+            Family::Lfm2 | Family::NemoChonk => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
             Family::Qwen4 => match g.arch_key("attention.recurrent_layers") {
                 Some(Value::Array(a)) if a.len() >= n_layers => {
                     a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
@@ -414,7 +419,7 @@ impl DesktopModelConfig {
             Family::Lfm2 | Family::Qwen35 | Family::Qwen4 | Family::Mimo2 => RopeKind::Neox,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
-            Family::Inkling2 | Family::NemotronH | Family::Dory2 => RopeKind::None,
+            Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => RopeKind::None,
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -527,7 +532,7 @@ impl DesktopModelConfig {
             Family::MuseGlimmer => is_swa.clone(),
             // Only the sliding layers rotate; the global layers are NoPE (`attention.rope_pattern` == SWA pattern).
             Family::Ripple => is_swa.clone(),
-            Family::Inkling2 | Family::NemotronH | Family::Dory2 => vec![false; n_layers],
+            Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => vec![false; n_layers],
             _ => vec![rope_dim > 0; n_layers],
         };
 
@@ -658,7 +663,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk.",
                 self.arch_raw
             );
         }
