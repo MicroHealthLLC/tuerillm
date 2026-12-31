@@ -1645,6 +1645,114 @@ fn main(
     )
 }
 
+/// Decode-specialized NVFP4 `MUL_MAT_ID` (one activation row per job, subgroup reduction; `n_in % 64 == 0`).
+///
+/// The generic grouped kernel is ALU bound on the A5000 (a branchy select-LUT per nibble and four activation
+/// rows of accumulators: ~90 us for 24 MB where the bandwidth floor is ~31 us). Here an E2M1 nibble is turned
+/// into a float by bit placement alone: `(n & 7) << 9 | (n & 8) << 12` is exactly the fp16 pattern of the code
+/// point times `2^-14` (the e=0 denormal case lands on the fp16 denormal `0.5 * 2^-14`), so one
+/// `unpack2x16float` converts two nibbles and the constant `2^15` (code points are doubled integers) is folded
+/// into the sub-block scale. Two output rows per subgroup share the activation loads; the weights stream
+/// through plain 32-bit loads that are contiguous across the lanes.
+pub(crate) fn nvfp4_decode_mul_mat_id_wgsl() -> String {
+    r#"
+struct Params {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> jobs: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+fn e2m1x4(w: u32) -> vec4<f32> {
+    let ta = w & 0x000f000fu;
+    let tb = (w >> 8u) & 0x000f000fu;
+    let ha = ((ta & 0x00070007u) << 9u) | ((ta & 0x00080008u) << 12u);
+    let hb = ((tb & 0x00070007u) << 9u) | ((tb & 0x00080008u) << 12u);
+    let a = unpack2x16float(ha);
+    let b = unpack2x16float(hb);
+    return vec4<f32>(a.x, b.x, a.y, b.y);
+}
+
+fn ue4m3_half(x: u32) -> f32 {
+    let e = (x >> 3u) & 0xfu;
+    let man = x & 7u;
+    let normal = bitcast<f32>(((e + 120u) << 23u) | (man << 20u)) * 0.5;
+    let sub = f32(man) * (0.5 / 512.0);
+    let v = select(normal, sub, e == 0u);
+    return select(v, 0.0, x == 0u || x == 0x7fu);
+}
+
+fn item(bw: u32, j: u32, xb: u32) -> f32 {
+    let d = ue4m3_half((w_u32[bw] >> (j * 8u)) & 0xffu) * 32768.0;
+    let q0 = w_u32[bw + 1u + j * 2u];
+    let q1 = w_u32[bw + 2u + j * 2u];
+    let s = dot(e2m1x4(q0), x4[xb]) + dot(e2m1x4(q1), x4[xb + 1u])
+        + dot(e2m1x4(q0 >> 4u), x4[xb + 2u]) + dot(e2m1x4(q1 >> 4u), x4[xb + 3u]);
+    return d * s;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let o_lin = (wg.y * params.out_tile_x + wg.x) * 4u;
+    let g = wg.z;
+    if (o_lin >= params.n_out || g >= params.n_groups) {
+        return;
+    }
+    let jb = g * 10u;
+    let exp_off = jobs[jb] * params.exp_stride_bytes;
+    let xo = jobs[jb + 2u] * (params.n_in / 4u);
+    let ob = jobs[jb + 6u] * params.n_out;
+    let n_blk = params.n_in / 64u;
+    let esc = bitcast<f32>(w_u32[(exp_off + params.n_out * n_blk * 36u) >> 2u]);
+    let lanes = min(sg_size, 64u);
+    let sgi = lidx / lanes;
+    let nsg = 64u / lanes;
+    let total = n_blk * 4u;
+    for (var pr = sgi; pr < 2u; pr = pr + nsg) {
+        let o = o_lin + pr * 2u;
+        if (o < params.n_out) {
+            let o1 = min(o + 1u, params.n_out - 1u);
+            let r0 = (exp_off + o * n_blk * 36u) >> 2u;
+            let r1 = (exp_off + o1 * n_blk * 36u) >> 2u;
+            var a0: f32 = 0.0;
+            var a1: f32 = 0.0;
+            for (var it = lane; it < total; it = it + lanes) {
+                let sb = it >> 2u;
+                let j = it & 3u;
+                let xb = xo + sb * 16u + j * 4u;
+                a0 = a0 + item(r0 + sb * 9u, j, xb);
+                a1 = a1 + item(r1 + sb * 9u, j, xb);
+            }
+            let s0 = subgroupAdd(a0);
+            let s1 = subgroupAdd(a1);
+            if (lane == 0u) {
+                out[ob + o] = s0 * esc;
+                if (o + 1u < params.n_out) {
+                    out[ob + o + 1u] = s1 * esc;
+                }
+            }
+        }
+    }
+}
+"#
+    .to_string()
+}
+
 /// Byte stride between consecutive experts of a bank: the experts' rows padded to 4 bytes, and for
 /// `NVFP4` plus a 4-byte tail holding the expert's F32 `.scale` multiplier (read by the grouped kernel,
 /// 1.0 when the GGUF has no `.scale` tensor).
@@ -1774,6 +1882,8 @@ pub(crate) struct MoePipelines {
     pub(crate) mul_mat_id_q2_k: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_q3_k: wgpu::ComputePipeline,
     pub(crate) mul_mat_id_nvfp4: wgpu::ComputePipeline,
+    /// Decode (one row per job) NVFP4 kernel, subgroup devices only.
+    pub(crate) nvfp4_decode: Option<wgpu::ComputePipeline>,
     /// Subgroup-reduction variants (device opened with `Features::SUBGROUP`), preferred when present.
     pub(crate) sg: Option<SubgroupMulMatId>,
     /// Grouped kernels for [`crate::shaders::XQ_TYPES`] (subgroup flavour iff `sg` is `Some`).
@@ -1921,6 +2031,8 @@ impl MoePipelines {
                     (t, make("mul_mat_id_xq", &matvec_wgsl(k, Layout::Moe, red), layout_ro3_rw))
                 })
                 .collect(),
+            nvfp4_decode: use_subgroups
+                .then(|| make("mul_mat_id_nvfp4_dec", &nvfp4_decode_mul_mat_id_wgsl(), layout_ro3_rw)),
             sg: use_subgroups.then(|| {
                 let sg = |k| make("mul_mat_id_sg", &matvec_wgsl(k, Layout::Moe, Reduce::Subgroup), layout_ro3_rw);
                 let iq_sg = |k| make("mul_mat_id_iq_sg", &crate::shaders::iq_kernel_sg_wgsl(k, true), layout_ro3_rw);
@@ -2073,6 +2185,17 @@ impl MoePipelines {
         self.sg_pipeline(ty)
     }
 
+    /// Faster single-row-per-job kernel for decode (`None` when the type has none or the shape does not fit);
+    /// same workgroup grid as [`Self::mul_mat_id_groups_for`].
+    pub(crate) fn mul_mat_id_decode_pipeline(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_NVFP4_DECODE").is_some());
+        if ty == GgmlType::NVFP4 && n_in.is_multiple_of(64) && !off {
+            return self.nvfp4_decode.as_ref();
+        }
+        None
+    }
+
     pub(crate) fn mul_mat_id_pipeline_for(&self, ty: GgmlType, n_in: usize) -> Option<&wgpu::ComputePipeline> {
         if let Some(p) = self.sg_pipeline_for(ty, n_in) {
             return Some(p);
@@ -2216,6 +2339,22 @@ mod iq_moe_gpu_tests {
         seed: &mut u64,
         n_in: usize,
     ) -> f32 {
+        run_case_full(device, queue, pipes, ty, assigns, n_x_rows, seed, n_in, false)
+    }
+
+    /// `decode`: one job per assignment (`nr == 1`) through the decode-specialized pipeline.
+    #[allow(clippy::too_many_arguments)]
+    fn run_case_full(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipes: &WgpuComputePipelines,
+        ty: GgmlType,
+        assigns: &[(usize, usize, usize)],
+        n_x_rows: usize,
+        seed: &mut u64,
+        n_in: usize,
+        decode: bool,
+    ) -> f32 {
         let n_out = 9usize;
         let row_bytes = ty.bytes_for(n_in as u64);
         let exp_bytes = row_bytes * n_out;
@@ -2239,8 +2378,20 @@ mod iq_moe_gpu_tests {
         let x: Vec<f32> = (0..n_x_rows * n_in).map(|_| rnd(seed) * 2.0).collect();
         let n_slots = assigns.iter().map(|a| a.2).max().unwrap() + 1;
 
-        let (jobs, n_groups) = pack_grouped_moe_jobs(assigns);
-        let pipe = pipes.moe.mul_mat_id_pipeline_for(ty, n_in).expect("mul_mat_id pipeline");
+        let (jobs, n_groups) = if decode {
+            let mut j = Vec::new();
+            for &(e, xr, slot) in assigns {
+                j.extend_from_slice(&[e as u32, 1, xr as u32, 0, 0, 0, slot as u32, 0, 0, 0]);
+            }
+            (j, assigns.len())
+        } else {
+            pack_grouped_moe_jobs(assigns)
+        };
+        let pipe = if decode {
+            pipes.moe.mul_mat_id_decode_pipeline(ty, n_in).expect("decode pipeline")
+        } else {
+            pipes.moe.mul_mat_id_pipeline_for(ty, n_in).expect("mul_mat_id pipeline")
+        };
         let (gx, gy) = pipes.moe.mul_mat_id_groups_for(ty, n_out, n_in, pipes.max_workgroups_per_dim);
         let prm = MulMatIdParams {
             n_in: n_in as u32,
@@ -2388,6 +2539,122 @@ mod iq_moe_gpu_tests {
                 let grouped = run_case(&device, &queue, &pipes, ty, &mixed, 7, &mut seed);
                 eprintln!(
                     "kquant mul_mat_id {ty:?} sg={use_sg}: max rel err n1={one:e} n3={three:e} grouped={grouped:e}"
+                );
+            }
+        }
+    }
+
+    /// The decode-specialized NVFP4 kernel (fp16-bit-trick decode, 2 rows per subgroup) against the CPU
+    /// dequant, with per-expert tail scales, odd `n_out` and several `n_in`.
+    #[test]
+    fn nvfp4_decode_mul_mat_id_matches_cpu() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        if !device.features().contains(wgpu::Features::SUBGROUP) {
+            eprintln!("no SUBGROUP: decode kernel not built");
+            return;
+        }
+        let pipes = WgpuComputePipelines::compile_with(&device, true);
+        let mut seed = 0x1234_5678u64;
+        for n_in in [64usize, 576, 2304] {
+            let a = [(1, 0, 0), (0, 1, 1), (0, 2, 2), (1, 3, 3), (0, 0, 4)];
+            let e = run_case_full(&device, &queue, &pipes, GgmlType::NVFP4, &a, 4, &mut seed, n_in, true);
+            eprintln!("nvfp4 decode n_in={n_in}: max rel err {e:e}");
+        }
+    }
+
+    /// Throughput bench of the decode `MUL_MAT_ID` kernels on a real GPU (`--ignored`): 8 random experts of a
+    /// 64-expert NVFP4 bank, 2304 x 2304 (gate/up) and 1152 -> 2304 (down).
+    #[test]
+    #[ignore]
+    fn bench_nvfp4_decode_mul_mat_id() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let pipes = WgpuComputePipelines::compile_with(&device, device.features().contains(wgpu::Features::SUBGROUP));
+        let mut seed = 77u64;
+        for (n_in, n_out) in [(2304usize, 2304usize), (1152, 2304)] {
+            let ty = GgmlType::NVFP4;
+            let exp_bytes = ty.bytes_for(n_in as u64) * n_out;
+            let stride = moe_expert_stride(ty, exp_bytes);
+            let n_exp = 64usize;
+            let mut bank = vec![0u8; stride * n_exp];
+            for b in bank.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (seed >> 40) as u8;
+            }
+            for e in 0..n_exp {
+                bank[e * stride + exp_bytes..e * stride + exp_bytes + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            }
+            let w_buf = crate::shaders::iq_test_util::upload_at_offset(&device, "bank", &bank, 256);
+            let x: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.37).sin()).collect();
+            let mut jobs = Vec::new();
+            for s in 0..8u32 {
+                jobs.extend_from_slice(&[(s * 7 + 3) % n_exp as u32, 1, 0, 0, 0, 0, s, 0, 0, 0]);
+            }
+            let (gx, gy) = pipes.moe.mul_mat_id_groups_for(ty, n_out, n_in, pipes.max_workgroups_per_dim);
+            let prm = MulMatIdParams {
+                n_in: n_in as u32,
+                n_out: n_out as u32,
+                n_groups: 8,
+                out_tile_x: gx,
+                exp_stride_bytes: stride as u32,
+                w_off: w_buf.w_off(),
+                _p2: 0,
+                _p3: 0,
+            };
+            use wgpu::util::DeviceExt;
+            let mk = |label, contents: &[u8], usage| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+            };
+            let p_buf = mk("p", bytemuck::bytes_of(&prm), wgpu::BufferUsages::UNIFORM);
+            let x_buf = mk("x", bytemuck::cast_slice(&x), wgpu::BufferUsages::STORAGE);
+            let j_buf = mk("j", bytemuck::cast_slice(&jobs), wgpu::BufferUsages::STORAGE);
+            let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("out"),
+                size: (8 * n_out * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipes.layout_ro3_rw,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: w_buf.binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: j_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: out_buf.as_entire_binding() },
+                ],
+            });
+            let cands: Vec<(&str, Option<&wgpu::ComputePipeline>)> = vec![
+                ("generic", pipes.moe.mul_mat_id_pipeline_for(ty, n_in)),
+                ("decode", pipes.moe.mul_mat_id_decode_pipeline(ty, n_in)),
+            ];
+            for (name, pipe) in cands {
+                let Some(pipe) = pipe else { continue };
+                let run = |iters: usize| {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &bg, &[]);
+                        for _ in 0..iters {
+                            pass.dispatch_workgroups(gx, gy, 8);
+                        }
+                    }
+                    queue.submit(Some(enc.finish()));
+                    device.poll(wgpu::Maintain::Wait);
+                };
+                run(4);
+                let t = std::time::Instant::now();
+                run(200);
+                let us = t.elapsed().as_secs_f64() * 1e6 / 200.0;
+                let gb = (8 * exp_bytes) as f64 / 1e9;
+                eprintln!(
+                    "BENCH nvfp4 mul_mat_id {name} n_in={n_in} n_out={n_out}: {us:.1} us  {:.0} GB/s",
+                    gb / us * 1e6
                 );
             }
         }
