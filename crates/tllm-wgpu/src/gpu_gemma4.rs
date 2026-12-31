@@ -22,7 +22,7 @@ use tllm_core::device_sample::SampleCandidates;
 use tllm_core::kv::SeqId;
 
 use crate::backend::WgpuAccel;
-use crate::cpu::{CpuGgufBackend, Gemma4Desc, InkWRef};
+use crate::cpu::{CpuGgufBackend, G4PleDesc, Gemma4Desc, InkWRef};
 use crate::gpu_decode::fused::{FusedPipes, GluAct};
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, Pipes, Rec, ScaleParams, PARAM_SLOT, PARAM_SLOTS,
@@ -37,7 +37,7 @@ use crate::shaders::{
 const MAX_LOGIT_ROWS: usize = 32;
 /// Split-KV partitions of one decode attention and the shortest attended span that is split.
 const MAX_SPLITS: usize = 16;
-const SPLIT_MIN_LEN: usize = 512;
+const SPLIT_MIN_LEN: usize = 256;
 
 macro_rules! gdbg {
     ($($t:tt)*) => {{
@@ -102,6 +102,19 @@ struct PleGateParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PleInParams {
+    n_rows: u32,
+    dim: u32,
+    n_ple: u32,
+    eps: f32,
+    w_off: u32,
+    ple_row: u32,
+    ple_off: u32,
+    _p: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct AddRmsParams {
     n_rows: u32,
     dim: u32,
@@ -119,6 +132,9 @@ struct G4Pipes {
     attn_combine: wgpu::ComputePipeline,
     ple_gate: wgpu::ComputePipeline,
     add_rms: wgpu::ComputePipeline,
+    add_rms4: wgpu::ComputePipeline,
+    ple_in: wgpu::ComputePipeline,
+    add_rms2: wgpu::ComputePipeline,
     /// Tiled prefill attention for head sizes above 256 (only built when a layer needs it).
     prefill512: Option<wgpu::ComputePipeline>,
     l_qkv: wgpu::BindGroupLayout,
@@ -126,6 +142,8 @@ struct G4Pipes {
     l_attn_combine: wgpu::BindGroupLayout,
     l_ple_gate: wgpu::BindGroupLayout,
     l_add_rms: wgpu::BindGroupLayout,
+    l_ple_in: wgpu::BindGroupLayout,
+    l_add_rms2: wgpu::BindGroupLayout,
 }
 
 impl G4Pipes {
@@ -181,6 +199,8 @@ impl G4Pipes {
         let l_attn_combine = layout("g4-attn-combine", &[t, f]);
         let l_ple_gate = layout("g4-ple-gate", &[t, t, f]);
         let l_add_rms = layout("g4-add-rms", &[f, t, t, t, f]);
+        let l_ple_in = layout("g4-ple-in", &[t, t, t, t, t, f]);
+        let l_add_rms2 = layout("g4-add-rms2", &[f, t, t, t, t, t, f]);
         // The 512-wide prefill kernel shares the (q, k, v ro; out rw) layout of the stock prefill attention.
         let l_p512 = layout("g4-prefill512", &[t, t, t, f]);
         Self {
@@ -189,12 +209,17 @@ impl G4Pipes {
             attn_combine: make("g4-attn-combine", G4_ATTN_COMBINE_WGSL, &l_attn_combine),
             ple_gate: make("g4-ple-gate", G4_PLE_GATE_WGSL, &l_ple_gate),
             add_rms: make("g4-add-rms", G4_ADD_RMS_WGSL, &l_add_rms),
+            add_rms4: make("g4-add-rms4", G4_ADD_RMS4_WGSL, &l_add_rms),
+            ple_in: make("g4-ple-in", G4_PLE_IN_WGSL, &l_ple_in),
+            add_rms2: make("g4-add-rms2", G4_ADD_RMS2_WGSL, &l_add_rms2),
             prefill512: need_512.then(|| make("g4-prefill512", &g4_attn_prefill_512_wgsl(), &l_p512)),
             l_qkv,
             l_attn_split,
             l_attn_combine,
             l_ple_gate,
             l_add_rms,
+            l_ple_in,
+            l_add_rms2,
         }
     }
 }
@@ -274,6 +299,8 @@ pub(crate) struct Gemma4GpuDecoder {
     dummy: wgpu::Buffer,
     dummy_rw: wgpu::Buffer,
     attn_part: wgpu::Buffer,
+    /// Fused gate/up GeGLU matvec (`TLLM_G4_GLU=1`); the separate matvecs are faster for Q8_0 on the A5000.
+    use_glu: bool,
     s: Scratch,
     params: wgpu::Buffer,
     seqs: HashMap<SeqId, GpuSeq>,
@@ -551,6 +578,7 @@ impl Gemma4GpuDecoder {
             dummy: fb("g4_dummy", &[0.0; 4]),
             dummy_rw: scratch_buf(device, "g4_dummy_rw", 4),
             attn_part: scratch_buf(device, "g4_attn_part", max_nh * MAX_SPLITS * (max_hd + 2)),
+            use_glu: std::env::var("TLLM_G4_GLU").is_ok_and(|v| v == "1"),
             s,
             params,
             seqs: HashMap::new(),
@@ -595,6 +623,30 @@ impl Gemma4GpuDecoder {
         if let Some(gs) = self.seqs.get_mut(&seq) {
             gs.len = gs.len.min(new_len);
         }
+    }
+
+    fn kernel_names(&self, accel: &WgpuAccel) -> HashMap<usize, String> {
+        let mut out = HashMap::new();
+        self.base.names(&mut out);
+        crate::gpu_decode::base_kernel_names(&accel.pipelines, &mut out);
+        self.fused.names(&mut out);
+        let gp = &self.gp;
+        for (p, n) in [
+            (&gp.qkv, "g4/qkv"),
+            (&gp.attn_split, "g4/attn_split"),
+            (&gp.attn_combine, "g4/attn_combine"),
+            (&gp.ple_gate, "g4/ple_gate"),
+            (&gp.add_rms, "g4/add_rms"),
+            (&gp.add_rms4, "g4/add_rms4"),
+            (&gp.ple_in, "g4/ple_in"),
+            (&gp.add_rms2, "g4/add_rms2"),
+        ] {
+            out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
+        }
+        if let Some(p) = &gp.prefill512 {
+            out.insert(p as *const wgpu::ComputePipeline as usize, "g4/prefill512".to_owned());
+        }
+        out
     }
 
     fn ensure_scratch(&mut self, accel: &WgpuAccel, m: usize) -> Result<()> {
@@ -710,6 +762,7 @@ impl Gemma4GpuDecoder {
         let m = tokens.len();
         let sample_req =
             if need_logits && !all_rows && m == 1 && self.sampler.is_some() { self.sample_req.take() } else { None };
+        let t_start = std::time::Instant::now();
         let book = crate::profile::scope(crate::profile::Bucket::Bookkeep);
         let (emb, ple_raw) = inner.gemma4_prepare(tokens, overrides)?;
         self.ensure_scratch(accel, m)?;
@@ -743,6 +796,7 @@ impl Gemma4GpuDecoder {
         queue.write_buffer(&self.s.cos_g, 0, bytemuck::cast_slice(&cg));
         queue.write_buffer(&self.s.sin_g, 0, bytemuck::cast_slice(&sg));
         drop(book);
+        let t_prep = t_start.elapsed();
 
         let vocab = desc.vocab;
         let max_wg = accel.pipelines.max_workgroups_per_dim;
@@ -755,17 +809,30 @@ impl Gemma4GpuDecoder {
         };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("g4_forward") });
         let gs = self.seqs.remove(&seq).unwrap();
+        let mut timer = if crate::profile::kernels_enabled() {
+            crate::profile::GpuTimer::new(device, queue, self.kernel_names(accel))
+        } else {
+            None
+        };
         let slot_used = {
             let _rec = crate::profile::scope(crate::profile::Bucket::Record);
             let pass = enc
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("g4_graph"), timestamp_writes: None })
                 .forget_lifetime();
-            let r =
+            let mut r =
                 Rec { device, queue, params: &self.params, pass: Some(pass), slot: 0, max_wg, enc: None, timer: None };
+            // The recorder owns the encoder so it can submit finished layers while the rest is still recorded.
+            let fresh = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("g4_idle") });
+            r.enc = Some(std::mem::replace(&mut enc, fresh));
+            r.timer = timer.take();
             let mut gb = Gb { d: self, accel, r, m, pos0: start_pos };
             let run = gb.run(&gs, n_rows);
             let slot = gb.r.slot;
             gb.r.pass = None;
+            if let Some(e) = gb.r.enc.take() {
+                enc = e;
+            }
+            timer = gb.r.timer.take();
             if let Err(e) = run {
                 self.seqs.insert(seq, gs);
                 return Err(e);
@@ -815,6 +882,8 @@ impl Gemma4GpuDecoder {
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             sampler.copy_out(&mut enc);
         }
+        let prof_buf = timer.as_ref().and_then(|t| t.resolve(device, &mut enc));
+        let t_rec = t_start.elapsed();
         crate::profile::submit(queue, enc.finish());
         let (stx, srx) = std::sync::mpsc::channel();
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
@@ -835,11 +904,22 @@ impl Gemma4GpuDecoder {
         } else {
             None
         };
+        if let (Some(t), Some(buf)) = (timer.take(), prof_buf) {
+            t.collect(device, &buf);
+        }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
             // Nothing else read back this step: drive the map callback.
             device.poll(wgpu::Maintain::Wait);
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
+        }
+        if std::env::var_os("TLLM_G4_TIMING").is_some() {
+            eprintln!(
+                "[g4] m={m} prep {:.2}ms record-end {:.2}ms done {:.2}ms",
+                t_prep.as_secs_f64() * 1e3,
+                t_rec.as_secs_f64() * 1e3,
+                t_start.elapsed().as_secs_f64() * 1e3
+            );
         }
         self.seqs.insert(seq, gs);
         let vu = desc.vocab_unpadded;
@@ -919,7 +999,8 @@ impl Gb<'_, '_> {
             _p: 0,
         };
         let (wn, xn) = next.unwrap_or((&d.dummy, &d.dummy_rw));
-        self.r.dispatch(&d.gp.add_rms, &d.gp.l_add_rms, &[x, o, w_post, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
+        let pipe = if dim.is_multiple_of(4) && dim <= 8192 { &d.gp.add_rms4 } else { &d.gp.add_rms };
+        self.r.dispatch(pipe, &d.gp.l_add_rms, &[x, o, w_post, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     fn matmul(&mut self, w: &InkWRef, x: &wgpu::Buffer, out: &wgpu::Buffer, rows: usize) -> Result<()> {
@@ -1018,7 +1099,9 @@ impl Gb<'_, '_> {
             self.accel.weights.get(&gate.name).context("resident weight missing")?,
             self.accel.weights.get(&up.name).context("resident weight missing")?,
         );
-        if d.fused.glu(&mut self.r, pl, (gw, uw), &s.xn, &s.dmid, (gate.n_in, gate.n_out, m), GluAct::Gelu)? {
+        if d.use_glu
+            && d.fused.glu(&mut self.r, pl, (gw, uw), &s.xn, &s.dmid, (gate.n_in, gate.n_out, m), GluAct::Gelu)?
+        {
             return Ok(());
         }
         self.matmul(gate, &s.xn, &s.dg, m)?;
@@ -1136,6 +1219,74 @@ impl Gb<'_, '_> {
         self.r.dispatch(pipe, &pl.layout_ro3_rw, &[&s.q, kc, vc, &s.attn], bytemuck::bytes_of(&prm), groups)
     }
 
+    /// Decode-time PLE tail of a layer in three dispatches instead of five (`false` = not applicable, nothing
+    /// recorded): the gate kernel recomputes the post-FFN residual itself and the closing kernel applies both
+    /// sandwich norms, the per-layer scale and the next layer's input norm.
+    fn ple_fused(
+        &mut self,
+        il: usize,
+        p: &G4PleDesc,
+        post: &wgpu::Buffer,
+        post_ffn: &wgpu::Buffer,
+        out_scale: f32,
+        next: Option<(&wgpu::Buffer, &wgpu::Buffer)>,
+    ) -> Result<bool> {
+        let d = self.d;
+        let s = &d.s;
+        let dm = &d.dims;
+        let (n, m, n_ple) = (dm.n, self.m, dm.n_ple);
+        let gw = self.accel.weights.get(&p.inp_gate.name).context("resident weight missing")?;
+        if m >= GEMM_MIN_ROWS
+            || std::env::var_os("TLLM_G4_NO_PLE_FUSE").is_some()
+            || gw.ty != tllm_gguf::GgmlType::F32
+            || gw.chunks.len() != 1
+            || !n_ple.is_multiple_of(4)
+            || !n.is_multiple_of(4)
+            || n > 8192
+        {
+            return Ok(false);
+        }
+        let prm = PleInParams {
+            n_rows: m as u32,
+            dim: n as u32,
+            n_ple: n_ple as u32,
+            eps: d.desc.eps,
+            w_off: gw.chunks[0].buf.w_off(),
+            ple_row: (dm.n_layers * n_ple) as u32,
+            ple_off: (il * n_ple) as u32,
+            _p: 0,
+        };
+        self.r.dispatch(
+            &d.gp.ple_in,
+            &d.gp.l_ple_in,
+            &[&s.x, &s.f, post_ffn, &gw.chunks[0].buf, &s.ple_in, &s.pg],
+            bytemuck::bytes_of(&prm),
+            ((n_ple / 4) as u32, m as u32, 1),
+        )?;
+        self.matmul(&p.proj, &s.pg, &s.pj, m)?;
+        let (gx, gy) = tiled_workgroups(m as u32, self.r.max_wg);
+        let eps = d.desc.eps;
+        let prm = AddRmsParams {
+            n_rows: m as u32,
+            dim: n as u32,
+            eps,
+            post_eps: eps,
+            scale: out_scale,
+            has_next: u32::from(next.is_some()),
+            wg_x: gx,
+            _p: 0,
+        };
+        let (wn, xn) = next.unwrap_or((&d.dummy, &d.dummy_rw));
+        self.r.dispatch(
+            &d.gp.add_rms2,
+            &d.gp.l_add_rms2,
+            &[&s.x, &s.f, post_ffn, &s.pj, post, wn, xn],
+            bytemuck::bytes_of(&prm),
+            (gx, gy, 1),
+        )?;
+        Ok(true)
+    }
+
     fn run(&mut self, gs: &GpuSeq, n_rows: usize) -> Result<()> {
         let d = self.d;
         let s = &d.s;
@@ -1171,16 +1322,28 @@ impl Gb<'_, '_> {
             } else {
                 self.qkv(il, gs, &s.k, cos, sin)?;
             }
-            self.attention(il, gs)?;
+            let skip = std::env::var("TLLM_G4_SKIP").unwrap_or_default();
+            if !skip.contains("attn") {
+                self.attention(il, gs)?;
+            }
             self.matmul(&l.wo, &s.attn, &s.o, m)?;
             self.add_rms(&s.x, &s.o, &lb.post_attn, 1.0, Some((&lb.ffn_norm, &s.xn)))?;
-            self.ffn_act(&l.gate, &l.up)?;
-            self.matmul(&l.down, &s.dmid, &s.f, m)?;
+            if !skip.contains("ffn") {
+                self.ffn_act(&l.gate, &l.up)?;
+                self.matmul(&l.down, &s.dmid, &s.f, m)?;
+            }
             let next = Some(match d.layers.get(il + 1) {
                 Some(nb) => (&nb.attn_norm, &s.xn),
                 None => (&d.out_norm, &s.xn),
             });
-            if let (Some(p), Some(post)) = (&l.ple, &lb.ple_post) {
+            if let (Some(p), Some(post), false) = (&l.ple, &lb.ple_post, skip.contains("ple")) {
+                if self.ple_fused(il, p, post, &lb.post_ffn, l.out_scale, next)? {
+                    let every = crate::gpu_decode::submit_every();
+                    if m == 1 && every > 0 && (il + 1) % every == 0 && il + 1 < n_layers {
+                        self.r.flush_submit();
+                    }
+                    continue;
+                }
                 self.add_rms(&s.x, &s.f, &lb.post_ffn, 1.0, None)?;
                 self.matmul(&p.inp_gate, &s.x, &s.pgt, m)?;
                 let len = m * n_ple;
@@ -1206,6 +1369,10 @@ impl Gb<'_, '_> {
                 self.add_rms(&s.x, &s.pj, post, l.out_scale, next)?;
             } else {
                 self.add_rms(&s.x, &s.f, &lb.post_ffn, l.out_scale, next)?;
+            }
+            let every = crate::gpu_decode::submit_every();
+            if m == 1 && every > 0 && (il + 1) % every == 0 && il + 1 < n_layers {
+                self.r.flush_submit();
             }
         }
         // `xn` now holds the output-normed rows.

@@ -217,7 +217,27 @@ fn main(
         for (var c: u32 = 0u; c < 4u; c = c + 1u) {
             acc[c] = acc[c] * corr;
         }
-        for (var j: u32 = 0u; j < n; j = j + 1u) {
+        // Four positions per step: the V loads are independent, so their latency overlaps.
+        var j: u32 = 0u;
+        for (; j + 4u <= n; j = j + 4u) {
+            let p0 = pr[j];
+            let p1 = pr[j + 1u];
+            let p2 = pr[j + 2u];
+            let p3 = pr[j + 3u];
+            l = l + (p0 + p1) + (p2 + p3);
+            let vb = (start + j) * kvd + kvh * hd;
+            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                let d = t + 128u * c;
+                if (d < hd) {
+                    let v0 = vc[vb + d];
+                    let v1 = vc[vb + kvd + d];
+                    let v2 = vc[vb + 2u * kvd + d];
+                    let v3 = vc[vb + 3u * kvd + d];
+                    acc[c] = acc[c] + (p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3);
+                }
+            }
+        }
+        for (; j < n; j = j + 1u) {
             let pj = pr[j];
             l = l + pj;
             let vb = (start + j) * kvd + kvh * hd;
@@ -404,6 +424,278 @@ fn main(
         // Every thread re-reads only the elements it wrote itself, so no barrier is needed before this pass.
         for (var i: u32 = tid; i < dim; i = i + 256u) {
             xn[base + i] = x[base + i] * inv * w_next[i];
+        }
+    }
+}
+"#;
+
+/// [`G4_ADD_RMS_WGSL`] for `dim % 4 == 0 && dim <= 8192`: every thread issues all of its `vec4` loads up front and keeps
+/// the new residual in registers for the normalisation pass (a decode row is one workgroup, so latency dominates).
+pub(crate) const G4_ADD_RMS4_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    eps: f32,
+    post_eps: f32,
+    scale: f32,
+    has_next: u32,
+    wg_x: u32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> o: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> w_post: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> w_next: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> xn: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 256>;
+
+fn wg_sum(tid: u32, v: f32) -> f32 {
+    smem[tid] = v;
+    workgroupBarrier();
+    var s: u32 = 128u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let r = smem[0];
+    workgroupBarrier();
+    return r;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * params.wg_x + wg.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let d4 = params.dim / 4u;
+    let b4 = row * d4;
+    var xv: array<vec4<f32>, 8>;
+    var ov: array<vec4<f32>, 8>;
+    var ss: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            xv[k] = x[b4 + idx];
+            ov[k] = o[b4 + idx];
+            ss = ss + dot(ov[k], ov[k]);
+        } else {
+            xv[k] = vec4<f32>(0.0);
+            ov[k] = vec4<f32>(0.0);
+        }
+    }
+    let inv_o = inverseSqrt(wg_sum(tid, ss) / f32(params.dim) + params.post_eps);
+    var ssx: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            let nx = (xv[k] + ov[k] * inv_o * w_post[idx]) * params.scale;
+            xv[k] = nx;
+            x[b4 + idx] = nx;
+            ssx = ssx + dot(nx, nx);
+        }
+    }
+    if (params.has_next != 0u) {
+        let inv = inverseSqrt(wg_sum(tid, ssx) / f32(params.dim) + params.eps);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let idx = tid + k * 256u;
+            if (idx < d4) {
+                xn[b4 + idx] = xv[k] * inv * w_next[idx];
+            }
+        }
+    }
+}
+"#;
+
+/// Decode-time per-layer-embedding gate (`rows < 8`): recomputes the post-FFN residual `x1 = x + rms(f) * w1` in every
+/// workgroup (the residual itself is written by [`G4_ADD_RMS2_WGSL`]) and evaluates four rows of the F32 `inp_gate`
+/// weight against it: `out[t][j] = gelu_tanh(x1 . gate[j]) * ple[t][off + j]`. Dispatch `(n_ple / 4, rows)`.
+pub(crate) const G4_PLE_IN_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    n_ple: u32,
+    eps: f32,
+    w_off: u32,
+    ple_row: u32,
+    ple_off: u32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> f: array<f32>;
+@group(0) @binding(3) var<storage, read> w1: array<f32>;
+@group(0) @binding(4) var<storage, read> w: array<f32>;
+@group(0) @binding(5) var<storage, read> ple: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+
+var<workgroup> red: array<f32, 128>;
+var<workgroup> part: array<f32, 512>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let t = wg.y;
+    let j0 = wg.x * 4u;
+    let tid = lid.x;
+    let dim = params.dim;
+    let base = t * dim;
+    var ss: f32 = 0.0;
+    for (var i: u32 = tid; i < dim; i = i + 128u) {
+        let v = f[base + i];
+        ss = ss + v * v;
+    }
+    red[tid] = ss;
+    workgroupBarrier();
+    var s: u32 = 64u;
+    while (s > 0u) {
+        if (tid < s) {
+            red[tid] = red[tid] + red[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let inv = inverseSqrt(red[0] / f32(dim) + params.eps);
+    var a0: f32 = 0.0;
+    var a1: f32 = 0.0;
+    var a2: f32 = 0.0;
+    var a3: f32 = 0.0;
+    for (var i: u32 = tid; i < dim; i = i + 128u) {
+        let x1 = x[base + i] + f[base + i] * inv * w1[i];
+        a0 = a0 + w[params.w_off + (j0 + 0u) * dim + i] * x1;
+        a1 = a1 + w[params.w_off + (j0 + 1u) * dim + i] * x1;
+        a2 = a2 + w[params.w_off + (j0 + 2u) * dim + i] * x1;
+        a3 = a3 + w[params.w_off + (j0 + 3u) * dim + i] * x1;
+    }
+    part[tid] = a0;
+    part[128u + tid] = a1;
+    part[256u + tid] = a2;
+    part[384u + tid] = a3;
+    workgroupBarrier();
+    s = 64u;
+    while (s > 0u) {
+        if (tid < s) {
+            for (var o: u32 = 0u; o < 4u; o = o + 1u) {
+                part[o * 128u + tid] = part[o * 128u + tid] + part[o * 128u + tid + s];
+            }
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (tid < 4u) {
+        let g = part[tid * 128u];
+        let inner = 0.7978846 * (g + 0.044715 * g * g * g);
+        let gelu = 0.5 * g * (1.0 + tanh(inner));
+        out[t * params.n_ple + j0 + tid] = gelu * ple[t * params.ple_row + params.ple_off + j0 + tid];
+    }
+}
+"#;
+
+/// Two-sandwich residual of a layer with per-layer embeddings (`dim % 4 == 0`, `dim <= 8192`):
+/// `x1 = x + rms(f) * w1; x = (x1 + rms(p) * w2) * scale`, then `xn = rms(x) * w_next` when `has_next != 0`.
+pub(crate) const G4_ADD_RMS2_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    eps: f32,
+    post_eps: f32,
+    scale: f32,
+    has_next: u32,
+    wg_x: u32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> f: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> w1: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> p: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> w2: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> w_next: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> xn: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 256>;
+
+fn wg_sum(tid: u32, v: f32) -> f32 {
+    smem[tid] = v;
+    workgroupBarrier();
+    var s: u32 = 128u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let r = smem[0];
+    workgroupBarrier();
+    return r;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * params.wg_x + wg.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let d4 = params.dim / 4u;
+    let b4 = row * d4;
+    var xv: array<vec4<f32>, 8>;
+    var fv: array<vec4<f32>, 8>;
+    var pv: array<vec4<f32>, 8>;
+    var ssf: f32 = 0.0;
+    var ssp: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            xv[k] = x[b4 + idx];
+            fv[k] = f[b4 + idx];
+            pv[k] = p[b4 + idx];
+            ssf = ssf + dot(fv[k], fv[k]);
+            ssp = ssp + dot(pv[k], pv[k]);
+        } else {
+            xv[k] = vec4<f32>(0.0);
+            fv[k] = vec4<f32>(0.0);
+            pv[k] = vec4<f32>(0.0);
+        }
+    }
+    let inv_f = inverseSqrt(wg_sum(tid, ssf) / f32(params.dim) + params.post_eps);
+    let inv_p = inverseSqrt(wg_sum(tid, ssp) / f32(params.dim) + params.post_eps);
+    var ssx: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            let x1 = xv[k] + fv[k] * inv_f * w1[idx];
+            let nx = (x1 + pv[k] * inv_p * w2[idx]) * params.scale;
+            xv[k] = nx;
+            x[b4 + idx] = nx;
+            ssx = ssx + dot(nx, nx);
+        }
+    }
+    if (params.has_next != 0u) {
+        let inv = inverseSqrt(wg_sum(tid, ssx) / f32(params.dim) + params.eps);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let idx = tid + k * 256u;
+            if (idx < d4) {
+                xn[b4 + idx] = xv[k] * inv * w_next[idx];
+            }
         }
     }
 }
