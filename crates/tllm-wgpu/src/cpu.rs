@@ -21,6 +21,9 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
+mod ling;
+#[cfg(test)]
+pub(crate) mod ling_test;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
@@ -1257,6 +1260,8 @@ pub struct CpuGgufBackend {
     inkling2: Option<inkling2::Inkling2Model>,
     /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
     qwen4: Option<qwen4::Qwen4Model>,
+    /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention + absorbed MLA + group-limited MoE.
+    ling: Option<ling::LingModel>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1348,8 +1353,22 @@ impl CpuGgufBackend {
             qwen4_model = Some(m);
         }
 
+        let mut ling_model = None;
+        if cfg.family == Family::Ling {
+            let m = ling::LingModel::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = m.initial.clone();
+            has_recurrent = true;
+            snapshot_bytes = m.snapshot_bytes;
+            ling_model = Some(m);
+        }
+
         for i in
-            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() { 0 } else { cfg.n_layers }
+            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() || ling_model.is_some() {
+                0
+            } else {
+                cfg.n_layers
+            }
         {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
@@ -1544,7 +1563,7 @@ impl CpuGgufBackend {
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.bias"))?);
                     (None, None, ffn_nw, ffn_nb)
                 }
-                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 => (
+                Family::Lfm2 | Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::Qwen4 | Family::Ling => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1637,7 +1656,8 @@ impl CpuGgufBackend {
                 | Family::Inkling2
                 | Family::NemotronH
                 | Family::Dory2
-                | Family::Qwen4 => (None, None),
+                | Family::Qwen4
+                | Family::Ling => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1698,6 +1718,7 @@ impl CpuGgufBackend {
             layers,
             inkling2: inkling2_model,
             qwen4: qwen4_model,
+            ling: ling_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -2426,14 +2447,26 @@ impl CpuGgufBackend {
                     std::collections::BTreeMap::new();
 
                 for r in 0..m {
-                    let selected = route_experts(
-                        &r_logits[r * n_exp..(r + 1) * n_exp],
-                        router_bias.as_deref(),
-                        top_k,
-                        self.cfg.moe_gating == MoeGating::Sigmoid,
-                        self.cfg.moe_norm_weights,
-                        self.cfg.expert_weights_scale,
-                    );
+                    let selected = if self.cfg.expert_groups > 1 {
+                        ling::route_experts_grouped(
+                            &r_logits[r * n_exp..(r + 1) * n_exp],
+                            router_bias.as_deref(),
+                            top_k,
+                            self.cfg.expert_groups,
+                            self.cfg.expert_groups_used,
+                            self.cfg.moe_norm_weights,
+                            self.cfg.expert_weights_scale,
+                        )
+                    } else {
+                        route_experts(
+                            &r_logits[r * n_exp..(r + 1) * n_exp],
+                            router_bias.as_deref(),
+                            top_k,
+                            self.cfg.moe_gating == MoeGating::Sigmoid,
+                            self.cfg.moe_norm_weights,
+                            self.cfg.expert_weights_scale,
+                        )
+                    };
                     for (exp_id, weight) in selected {
                         let on_gpu = can_gpu_batch
                             && gate_exps.as_ref().is_some_and(|ge| accel.has_gpu_expert(&ge.name, exp_id))
@@ -2604,6 +2637,9 @@ impl CpuGgufBackend {
         }
         if self.qwen4.is_some() {
             return self.forward_qwen4(it, accel, all_logits);
+        }
+        if self.ling.is_some() {
+            return self.forward_ling(it, accel, all_logits);
         }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;

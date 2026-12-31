@@ -71,6 +71,9 @@ pub enum Family {
     /// Qwen4-35B-A3B (`qwen4exp`): 4-stream hyper-connections around every mixer / MoE, Gated DeltaNet (3 of 4 layers)
     /// and sparse (QSA, indexer-selected) gated attention, 256-expert MoE + shared expert, and one n-gram PLE layer.
     Qwen4,
+    /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention (per-channel gated delta rule) layers interleaved with
+    /// absorbed-MLA layers (sigmoid head gate), DeepSeek-V3 group-limited sigmoid MoE + shared expert.
+    Ling,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -146,6 +149,7 @@ impl Family {
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             "dory2" => Self::Dory2,
             "qwen4exp" => Self::Qwen4,
+            "bailingmoe3" => Self::Ling,
             _ => Self::Generic,
         }
     }
@@ -176,6 +180,7 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemotron_h_moe"
             | "dory2"
             | "qwen4exp"
+            | "bailingmoe3"
     )
 }
 
@@ -266,6 +271,9 @@ pub struct DesktopModelConfig {
     pub loop_gate_rank: usize,
     pub n_q_heads_per_layer: Vec<usize>,
     pub n_experts_used_per_layer: Vec<usize>,
+    /// DeepSeek-V3 style group-limited routing (`expert_group_count` / `expert_group_used_count`); `1` = off.
+    pub expert_groups: usize,
+    pub expert_groups_used: usize,
 }
 
 fn u64_or_first_nonzero(v: &Value) -> Option<u64> {
@@ -378,7 +386,7 @@ impl DesktopModelConfig {
         let is_recurrent: Vec<bool> = match family {
             Family::Dory2 => dory.as_ref().map_or_else(Vec::new, |d| d.pattern.iter().map(|&c| c == 'M').collect()),
             Family::NemotronH => nemotron_layers.iter().map(|&k| k == NemotronLayer::Mamba).collect(),
-            Family::Lfm2 => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
+            Family::Lfm2 | Family::Ling => n_kv_heads_per_layer.iter().map(|&k| k == 0).collect(),
             Family::Qwen4 => match g.arch_key("attention.recurrent_layers") {
                 Some(Value::Array(a)) if a.len() >= n_layers => {
                     a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
@@ -403,6 +411,7 @@ impl DesktopModelConfig {
 
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 | Family::Qwen4 => RopeKind::Neox,
+            Family::Ling => RopeKind::Norm,
             Family::MuseGlimmer => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 => RopeKind::None,
@@ -534,7 +543,7 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "bailingmoe3" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
@@ -639,6 +648,8 @@ impl DesktopModelConfig {
             loop_gate_rank,
             n_q_heads_per_layer,
             n_experts_used_per_layer,
+            expert_groups: u("expert_group_count").unwrap_or(1).max(1) as usize,
+            expert_groups_used: u("expert_group_used_count").unwrap_or(1).max(1) as usize,
         })
     }
 
@@ -647,7 +658,7 @@ impl DesktopModelConfig {
         if !is_supported_architecture(&self.arch_raw) {
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen4exp, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen4exp, bailingmoe3, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2.",
                 self.arch_raw
             );
         }
