@@ -92,7 +92,10 @@ pub(crate) fn build_synthetic_qwen4_gguf_opts(tag: &str, bf16: bool, mtp: bool) 
             "qwen4exp.attention.compress_ratios",
             Value::Array((0..n_blocks).map(|i| Value::U32(if rec_of(i) { 0 } else { KPOOL as u32 })).collect()),
         )
-        .kv("qwen4exp.attention.recurrent_layers", Value::Array((0..n_blocks).map(|i| Value::Bool(rec_of(i))).collect()))
+        .kv(
+            "qwen4exp.attention.recurrent_layers",
+            Value::Array((0..n_blocks).map(|i| Value::Bool(rec_of(i))).collect()),
+        )
         .kv("qwen4exp.ple.layers", Value::Array(vec![Value::U32(PLE_LAYER as u32)]))
         .kv("qwen4exp.ple.ngram_size", Value::U32(PLE_NGRAM as u32))
         .kv("qwen4exp.ple.heads_per_ngram", Value::U32(PLE_PER_GRAM as u32))
