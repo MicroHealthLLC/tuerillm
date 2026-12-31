@@ -20,6 +20,8 @@ pub(crate) mod gemm_shaders;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_dsv4;
 mod gpu_dsv4_shaders;
+pub(crate) mod gpu_gemma4;
+mod gpu_gemma4_shaders;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_ling;
 mod gpu_ling_shaders;
@@ -29,6 +31,8 @@ mod gpu_qwen4_bench;
 mod gpu_qwen4_rec;
 mod gpu_qwen4_shaders;
 pub(crate) mod gpu_sample;
+#[doc(hidden)]
+pub mod host_import;
 pub(crate) mod host_tier;
 pub(crate) mod kquant_shaders;
 pub mod metal_mem;
@@ -52,8 +56,8 @@ use tllm_core::engine::Backend;
 pub use backend::WgpuBackend;
 pub use config::{is_supported_architecture, ActKind, DesktopModelConfig, Family, MoeGating, NormKind, RopeKind};
 pub use cpu::{
-    build_synthetic_inkling2_loop_gguf, plan_tiered_placement, CpuGgufBackend, ExpertCacheKey, ExpertCacheStats,
-    ExpertLruCache, MoeTraceRec, TensorPlacement, Tier, TieredBudget, TieredPlan,
+    build_synthetic_deepseek41_gguf, build_synthetic_inkling2_loop_gguf, plan_tiered_placement, CpuGgufBackend,
+    ExpertCacheKey, ExpertCacheStats, ExpertLruCache, MoeTraceRec, TensorPlacement, Tier, TieredBudget, TieredPlan,
 };
 pub use device::{
     apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, open_bench_device, probe_adapters,

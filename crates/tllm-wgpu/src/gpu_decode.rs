@@ -35,7 +35,7 @@ use fused::{FusedPipes, GluAct};
 use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
-mod fused;
+pub(crate) mod fused;
 mod mimo;
 mod nemh;
 mod nemo;
@@ -51,7 +51,7 @@ pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
 /// Layers recorded between intermediate submits of a single-token decode graph (`TLLM_WGPU_SUBMIT_EVERY`, 0 = one
 /// submit per token). Overlaps host recording with GPU execution.
-fn submit_every() -> usize {
+pub(crate) fn submit_every() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("TLLM_WGPU_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
 }
@@ -1487,7 +1487,7 @@ impl<'a> Rec<'a> {
     /// layers while the host records the rest (record time is otherwise dead GPU time before the single submit).
     /// Parameter slots are distinct per dispatch and `write_buffer`s apply in queue order, so later writes cannot touch
     /// in-flight work. No-op while kernel timing (one timestamped pass per dispatch) is active.
-    fn flush_submit(&mut self) {
+    pub(crate) fn flush_submit(&mut self) {
         if self.timer.is_some() || self.pass.is_none() || self.enc.is_none() {
             return;
         }

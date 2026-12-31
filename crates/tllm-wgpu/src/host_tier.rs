@@ -29,27 +29,52 @@ const JOB_WORDS: u32 = 10;
 pub(crate) const MAX_TOP_K: usize = 64;
 /// Bytes between the four job tables inside the shared job buffer (a binding offset must be 256-aligned).
 pub(crate) const TABLE_BYTES: u64 = 4096;
+/// `TLLM_TIER_TRACE=1`: print `label` with the seconds since the first mark (load-phase timing).
+pub(crate) fn mark(label: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t0 = *START.get_or_init(std::time::Instant::now);
+    if std::env::var_os("TLLM_TIER_TRACE").is_some() {
+        eprintln!("load phase: {label} at {:.1}s", t0.elapsed().as_secs_f32());
+    }
+}
+
 /// `TLLM_HOST_TIER=0` turns the host tier off (old per-layer readback path).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("TLLM_HOST_TIER").is_ok_and(|v| v == "0"))
 }
 
-/// One expert bank mirrored in host-visible memory: expert `e` at byte `e * stride`.
+/// One expert bank mirrored in host memory: expert `e` at byte `e * stride`.
+///
+/// Preferred form: anonymous (cached, pageable-looking) RAM that the driver imports as a storage buffer
+/// ([`crate::host_import`]). It is filled with large parallel `pread`s straight from the model file, so the load
+/// costs about one pass over the data. The fallback is a `MAP_WRITE` storage buffer filled by `memcpy`, which on
+/// NVIDIA lands in pinned write-combined memory and costs minutes of system time.
 pub(crate) struct HostBank {
     pub(crate) buf: wgpu::Buffer,
     pub(crate) stride: usize,
-    /// The whole buffer as a kernel weight binding ( 0).
+    /// The whole buffer as a kernel weight binding (offset 0).
     pub(crate) view: crate::wview::WeightView,
+    /// The imported pages; declared after `buf` so the buffer goes first.
+    _mem: Option<memmap2::MmapMut>,
 }
 
+/// Bytes per positioned read while filling a bank.
+const FILL_CHUNK: usize = 32 << 20;
+
 impl HostBank {
-    /// Mirror the whole bank `full` (`n_experts` experts of `exp_bytes`, GGUF layout) packed like the arena slots.
+    /// The bank is imported anonymous memory (the fast path).
+    pub(crate) fn imported(&self) -> bool {
+        self._mem.is_some()
+    }
+
+    /// Mirror the whole bank (`n_experts` experts of the GGUF tensor `t`) packed like the arena slots.
     /// `None` when the adapter cannot map storage buffers or the bank exceeds a binding.
     pub(crate) fn build(
         device: &wgpu::Device,
         bank: &GpuExpertBank,
-        full: &[u8],
+        gguf: &tllm_gguf::Gguf,
+        t: &tllm_gguf::TensorInfo,
         n_experts: usize,
         max_binding: u64,
     ) -> Option<Self> {
@@ -58,9 +83,13 @@ impl HostBank {
         }
         let exp_bytes = bank.ty.bytes_for(bank.n_in as u64) * bank.n_out;
         let size = (n_experts * bank.exp_stride_bytes) as u64;
-        if size == 0 || size > max_binding || full.len() < n_experts * exp_bytes {
+        if size == 0 || size > max_binding || t.n_bytes() < n_experts * exp_bytes {
             return None;
         }
+        if let Some(b) = Self::import(device, bank, gguf, t, n_experts, exp_bytes) {
+            return Some(b);
+        }
+        let full = gguf.tensor_bytes(t).ok()?;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("host-expert-bank"),
             size,
@@ -76,7 +105,46 @@ impl HostBank {
             }
         }
         buf.unmap();
-        Some(Self { view: crate::wview::WeightView::whole(buf.clone()), buf, stride: bank.exp_stride_bytes })
+        Some(Self {
+            view: crate::wview::WeightView::whole(buf.clone()),
+            buf,
+            stride: bank.exp_stride_bytes,
+            _mem: None,
+        })
+    }
+
+    /// Anonymous memory filled from the file and imported into the device, see the type docs.
+    fn import(
+        device: &wgpu::Device,
+        bank: &GpuExpertBank,
+        gguf: &tllm_gguf::Gguf,
+        t: &tllm_gguf::TensorInfo,
+        n_experts: usize,
+        exp_bytes: usize,
+    ) -> Option<Self> {
+        let align = crate::host_import::align(device)?;
+        let stride = bank.exp_stride_bytes;
+        let size = (n_experts * stride).div_ceil(align) * align;
+        if size as u64 > device.limits().max_buffer_size {
+            return None;
+        }
+        let mut mem = memmap2::MmapMut::map_anon(size).ok()?;
+        let per = (FILL_CHUNK / exp_bytes).max(1);
+        let mut scratch = if stride == exp_bytes { Vec::new() } else { vec![0u8; per * exp_bytes] };
+        for e0 in (0..n_experts).step_by(per) {
+            let n = per.min(n_experts - e0);
+            if stride == exp_bytes {
+                gguf.read_into(t, e0 * exp_bytes, &mut mem[e0 * stride..(e0 + n) * stride]).ok()?;
+            } else {
+                gguf.read_into(t, e0 * exp_bytes, &mut scratch[..n * exp_bytes]).ok()?;
+                for i in 0..n {
+                    let src = &scratch[i * exp_bytes..(i + 1) * exp_bytes];
+                    mem[(e0 + i) * stride..(e0 + i + 1) * stride].copy_from_slice(&bank.pack_expert(e0 + i, src));
+                }
+            }
+        }
+        let buf = crate::host_import::import(device, mem.as_ptr(), size)?;
+        Some(Self { view: crate::wview::WeightView::whole(buf.clone()), buf, stride, _mem: Some(mem) })
     }
 }
 
@@ -251,31 +319,49 @@ impl TierState {
         }
         let device = &accel.device;
         let max_bind = accel.max_single_buf;
-        let mut layers: Vec<Option<TierLayer>> = Vec::new();
-        let mut ord = 0usize;
-        let mut log_stride = 1usize;
+        mark("tier build start");
+        let t_build = std::time::Instant::now();
+        // Layers that qualify, built in parallel: every bank is a large file read plus a driver import.
+        struct Job<'a> {
+            il: usize,
+            n_experts: usize,
+            top_k: usize,
+            names: [&'a String; 3],
+        }
+        let mut jobs: Vec<Job> = Vec::new();
         for (il, l) in desc.layers.iter().enumerate() {
-            let mut built = None;
             if let DecodeFfn::Moe { n_experts, top_k, gate_exps, up_exps, down_exps, .. } = &l.ffn {
                 let hot = moe_hot[il];
                 if hot != usize::MAX && hot > 0 && *top_k <= MAX_TOP_K && !gate_exps.is_empty() {
-                    built = Self::build_layer(
-                        inner,
-                        accel,
-                        device,
-                        max_bind,
-                        ord,
-                        *n_experts,
-                        *top_k,
-                        [gate_exps, up_exps, down_exps],
-                    );
-                    if built.is_some() {
-                        ord += 1;
-                        log_stride = log_stride.max(*top_k);
-                    }
+                    jobs.push(Job { il, n_experts: *n_experts, top_k: *top_k, names: [gate_exps, up_exps, down_exps] });
                 }
             }
-            layers.push(built);
+        }
+        let gguf = &inner.gguf;
+        let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12).min(jobs.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let built: std::sync::Mutex<Vec<Option<TierLayer>>> =
+            std::sync::Mutex::new((0..jobs.len()).map(|_| None).collect());
+        std::thread::scope(|sc| {
+            for _ in 0..n_threads {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(j) = jobs.get(i) else { break };
+                    let layer = Self::build_layer(gguf, accel, device, max_bind, j.n_experts, j.top_k, j.names);
+                    built.lock().unwrap_or_else(|e| e.into_inner())[i] = layer;
+                });
+            }
+        });
+        let mut layers: Vec<Option<TierLayer>> = desc.layers.iter().map(|_| None).collect();
+        let mut ord = 0usize;
+        let mut log_stride = 1usize;
+        for (j, layer) in jobs.iter().zip(built.into_inner().unwrap_or_else(|e| e.into_inner())) {
+            if let Some(mut tl) = layer {
+                tl.ord = ord;
+                ord += 1;
+                log_stride = log_stride.max(j.top_k);
+                layers[j.il] = Some(tl);
+            }
         }
         if ord == 0 {
             return None;
@@ -308,7 +394,20 @@ impl TierState {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let n_import = layers
+            .iter()
+            .flatten()
+            .map(|l| [&l.gate, &l.up, &l.down].iter().filter(|b| b.imported()).count())
+            .sum::<usize>();
         tracing::info!(layers = ord, "host expert tier: GPU-side slot translation, misses read over PCIe");
+        if std::env::var_os("TLLM_TIER_TRACE").is_some() {
+            eprintln!(
+                "tier build: {ord} layers, {n_import}/{} banks imported as host memory, {:.1}s",
+                ord * 3,
+                t_build.elapsed().as_secs_f32()
+            );
+        }
+        mark("tier build end");
         Some(Self {
             pipes: TierPipes::new(device),
             layers,
@@ -324,11 +423,10 @@ impl TierState {
 
     #[allow(clippy::too_many_arguments)]
     fn build_layer(
-        inner: &crate::cpu::CpuGgufBackend,
+        gguf: &tllm_gguf::Gguf,
         accel: &crate::backend::WgpuAccel,
         device: &wgpu::Device,
         max_bind: u64,
-        ord: usize,
         n_experts: usize,
         top_k: usize,
         names: [&String; 3],
@@ -336,9 +434,8 @@ impl TierState {
         let mut banks = Vec::with_capacity(3);
         for name in names {
             let bank = accel.expert_banks.get(name.as_str())?;
-            let t = inner.gguf.tensor(name).ok()?;
-            let full = inner.gguf.tensor_bytes(t).ok()?;
-            banks.push(HostBank::build(device, bank, full, n_experts, max_bind)?);
+            let t = gguf.tensor(name).ok()?;
+            banks.push(HostBank::build(device, bank, gguf, t, n_experts, max_bind)?);
         }
         let (g, u) = (accel.expert_banks.get(names[0].as_str())?, accel.expert_banks.get(names[1].as_str())?);
         if g.ty != u.ty || g.n_in != u.n_in || g.n_out != u.n_out {
@@ -354,7 +451,8 @@ impl TierState {
             mapped_at_creation: false,
         });
         Some(TierLayer {
-            ord,
+            // Position among the tiered layers, assigned by the caller once all layers are built.
+            ord: 0,
             top_k,
             gate,
             up,

@@ -187,6 +187,7 @@ impl MuseGlimmerBackend {
         cfg: GlimmerConfig,
         isq: IsqMode,
     ) -> Result<MuseGlimmerBackend> {
+        crate::ptx::prefer_native_q5k();
         let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
         let k = Kernels::load(&ctx)?;
         let s = ctx.default_stream();
