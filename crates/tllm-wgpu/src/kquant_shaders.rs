@@ -1321,7 +1321,10 @@ fn helpers_for(kind: QKind) -> &'static str {
 
 /// Generate a dense `matvec` or grouped `mul_mat_id` kernel (entry point `main`).
 pub(crate) fn matvec_wgsl(kind: QKind, layout: Layout, reduce: Reduce) -> String {
-    crate::shaders::inject_table_init(dev_override(&format!("{kind:?}_{layout:?}_{reduce:?}"), matvec_wgsl_gen(kind, layout, reduce)))
+    crate::shaders::inject_table_init(dev_override(
+        &format!("{kind:?}_{layout:?}_{reduce:?}"),
+        matvec_wgsl_gen(kind, layout, reduce),
+    ))
 }
 
 /// Kernel-tuning hook: `TLLM_WGSL_DUMP_DIR` writes every generated kernel as `<name>.wgsl`; `TLLM_WGSL_OVERRIDE_DIR`
