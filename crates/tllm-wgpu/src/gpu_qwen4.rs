@@ -1178,6 +1178,11 @@ impl Qwen4GpuDecoder {
             t.collect(device, &buf);
         }
         if let (Some(_), Some(sampler)) = (&sample_req, &self.sampler) {
+            if reads.is_empty() {
+                // On-GPU sampling reads no logits, so nothing has polled the device: without this the map
+                // callback never fires and `recv` blocks forever.
+                crate::profile::wait(device);
+            }
             srx.recv().context("wgpu map channel closed")?.context("mapping sample record")?;
             self.sample_out = Some(sampler.finish_read());
         }
@@ -1942,5 +1947,48 @@ mod tests {
     #[test]
     fn qwen4_bf16_resident_graph_matches_cpu_prefill_decode_verify_truncate() {
         qwen4_graph_parity(build_synthetic_qwen4_gguf("gpu-bf16", true));
+    }
+
+    /// `forward_step` with on-GPU greedy sampling reads no logits; it once blocked forever on the map callback.
+    #[test]
+    fn qwen4_forward_step_greedy_matches_cpu() {
+        use tllm_core::engine::StepLogits;
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..1500 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if d2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+            }
+            eprintln!("qwen4 forward_step greedy hung (>300 s)");
+            std::process::abort();
+        });
+        let path = build_synthetic_qwen4_gguf("greedy_step", false);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = crate::cpu::CpuGgufBackend::load(&path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.qwen4_decode_active());
+        let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let prompt = vec![1u32, 3, 5, 7, 2, 4];
+        let c = cpu.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let mut want = am(&c[0]);
+        gpu.forward(&[item(1, prompt.clone(), 0)]).unwrap();
+        let mut got = want;
+        for (i, pos) in (prompt.len()..).take(4).enumerate() {
+            let c = cpu.forward(&[item(1, vec![want], pos)]).unwrap();
+            want = am(&c[0]);
+            let StepLogits::GreedyToken(t) = gpu.forward_step(&[item(1, vec![got], pos)], &[true]).unwrap()[0] else {
+                panic!("expected a greedy token")
+            };
+            got = t;
+            assert_eq!(got, want, "decode step {i}");
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

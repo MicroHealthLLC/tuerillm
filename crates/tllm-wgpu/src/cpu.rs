@@ -24,6 +24,13 @@ mod dory2;
 #[cfg(test)]
 pub(crate) mod dory2_test;
 mod inkling2;
+pub(crate) mod mimo2;
+#[cfg(test)]
+pub(crate) mod mimo2_test;
+mod nemo_desc;
+mod nemochonk;
+#[cfg(test)]
+pub(crate) mod nemochonk_test;
 pub(crate) mod nemotron_h;
 #[cfg(test)]
 pub(crate) mod nemotron_h_test;
@@ -36,6 +43,7 @@ pub(crate) use dory2::Dory2Model;
 #[doc(hidden)]
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
+pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoIdxDesc, NemoMixDesc, NemoMoeDesc, HC_FLOATS};
 pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Mix, Q4Ple};
 
 pub use crate::config::{
@@ -1107,6 +1115,8 @@ struct AttentionMixer {
     /// Ripple value residual: V is projected from `lerp(x0, attn_norm(x), blend)` instead of `attn_norm(x)`,
     /// where `x0` is the (scaled) token embedding and `blend = sigmoid(attn_vres_lambda)`.
     vres_blend: Option<f32>,
+    /// MiMo-V2 attention extras (sinks, `v_dim != head_dim`, output scale); `None` for every other family.
+    mimo: Option<mimo2::MimoAttn>,
 }
 
 struct ShortConvMixer {
@@ -1263,6 +1273,8 @@ pub struct CpuGgufBackend {
     /// Qwen4-35B-A3B (`qwen4exp`): hyper-connections + Gated DeltaNet + QSA attention + PLE + MoE.
     qwen4: Option<qwen4::Qwen4Model>,
     dsv41: Option<deepseek41::Dsv41Model>,
+    /// NemoChonk hyper-connection / latent-MoE extras (`nemochonk`).
+    nemochonk: Option<nemochonk::NemoModel>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1361,13 +1373,27 @@ impl CpuGgufBackend {
             dsv41_model = Some(m);
         }
 
-        for i in
-            0..if inkling2_model.is_some() || dory2_model.is_some() || qwen4_model.is_some() || dsv41_model.is_some() {
-                0
-            } else {
-                cfg.n_layers
-            }
+        let mut nemo_model = None;
+        if cfg.family == Family::NemoChonk {
+            let (l, m, kvd, init, snap) = nemochonk::load(&gguf, &cfg, &plan, &mut next_bank_id)?;
+            layers = l;
+            kv_dims = kvd;
+            initial_recurrent = init;
+            snapshot_bytes = snap;
+            has_recurrent = true;
+            nemo_model = Some(m);
+        }
+
+        for i in 0..if inkling2_model.is_some()
+            || dory2_model.is_some()
+            || qwen4_model.is_some()
+            || dsv41_model.is_some()
+            || nemo_model.is_some()
         {
+            0
+        } else {
+            cfg.n_layers
+        } {
             if cfg.family == Family::NemotronH {
                 let (layer, kv_dim, rec, snap) = nemotron_h::load_layer(&gguf, &cfg, &plan, i, &mut next_bank_id)?;
                 has_recurrent |= rec.is_some();
@@ -1533,6 +1559,7 @@ impl CpuGgufBackend {
                     _ => cfg.vres_blend.get(i).copied().filter(|&b| b >= 0.0),
                 };
                 has_vres |= vres_blend.is_some();
+                let mimo = mimo2::MimoAttn::load(&gguf, &cfg, &p)?;
                 (
                     MixerProj::Attention(AttentionMixer {
                         n_kv_heads: n_kv,
@@ -1543,6 +1570,7 @@ impl CpuGgufBackend {
                         wo,
                         bo,
                         vres_blend,
+                        mimo,
                     }),
                     n_kv * cfg.head_dim,
                     None,
@@ -1566,13 +1594,14 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::DeepSeek41 => (
+                | Family::DeepSeek41
+                | Family::NemoChonk => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.bias"))?,
                 ),
-                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
+                Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let pan_w = load_opt_f32_vec(&gguf, &format!("{p}.post_attention_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.attn_output_norm.weight"))?);
@@ -1660,8 +1689,9 @@ impl CpuGgufBackend {
                 | Family::NemotronH
                 | Family::Dory2
                 | Family::Qwen4
-                | Family::DeepSeek41 => (None, None),
-                Family::MuseGlimmer | Family::Ripple | Family::Generic => {
+                | Family::DeepSeek41
+                | Family::NemoChonk => (None, None),
+                Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.layer_output_norm.weight"))?);
@@ -1722,6 +1752,7 @@ impl CpuGgufBackend {
             inkling2: inkling2_model,
             qwen4: qwen4_model,
             dsv41: dsv41_model,
+            nemochonk: nemo_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -1827,6 +1858,9 @@ impl CpuGgufBackend {
         }
         if let Some(q) = self.dsv41.as_mut() {
             q.free_seq(seq);
+        }
+        if let Some(n) = self.nemochonk.as_ref() {
+            n.idx_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&seq);
         }
     }
 
@@ -2097,6 +2131,27 @@ impl CpuGgufBackend {
                     add_bias_rows(&mut v, b, m, kv_dim);
                 }
                 (q, gate_opt, k, v)
+            }
+            QkvProj::Fused { wqkv, bqkv } if attn.mimo.is_some() => {
+                // MiMo-V2: `[q (hd) | k (hd) | v (v_dim)]`; V is zero-padded to `hd` per head so the KV cache keeps one width.
+                let vd = attn.mimo.as_ref().map_or(hd, |m| m.v_dim);
+                let v_raw = attn.n_kv_heads * vd;
+                let stride = q_dim + kv_dim + v_raw;
+                let qkv = wqkv.matmul(&self.gguf, accel, inp, m, self.n_threads)?;
+                anyhow::ensure!(bqkv.is_none(), "MiMo fused QKV bias is not supported");
+                let mut q = vec![0.0f32; m * q_dim];
+                let mut k = vec![0.0f32; m * kv_dim];
+                let mut v = vec![0.0f32; m * kv_dim];
+                for r in 0..m {
+                    let base = r * stride;
+                    q[r * q_dim..(r + 1) * q_dim].copy_from_slice(&qkv[base..base + q_dim]);
+                    k[r * kv_dim..(r + 1) * kv_dim].copy_from_slice(&qkv[base + q_dim..base + q_dim + kv_dim]);
+                    for h in 0..attn.n_kv_heads {
+                        let src = base + q_dim + kv_dim + h * vd;
+                        v[r * kv_dim + h * hd..r * kv_dim + h * hd + vd].copy_from_slice(&qkv[src..src + vd]);
+                    }
+                }
+                (q, None, k, v)
             }
             QkvProj::Fused { wqkv, bqkv } => {
                 let stride = q_dim + 2 * kv_dim;
@@ -2640,6 +2695,9 @@ impl CpuGgufBackend {
         if self.dsv41.is_some() {
             return self.forward_deepseek41(it, accel, all_logits);
         }
+        if self.nemochonk.is_some() {
+            return self.forward_nemochonk(it, accel, all_logits);
+        }
         let t_n = it.tokens.len();
         let h = self.cfg.hidden;
         let hd = self.cfg.head_dim;
@@ -2757,18 +2815,22 @@ impl CpuGgufBackend {
                     let k_hist = &cache.k[il];
                     let v_hist = &cache.v[il];
                     let window = if swa && self.cfg.sliding_window > 0 { Some(self.cfg.sliding_window) } else { None };
-                    let mut attn_out = Self::causal_attention(
-                        &self.cfg,
-                        accel,
-                        &q,
-                        k_hist,
-                        v_hist,
-                        t_n,
-                        it.start_pos,
-                        n_qh,
-                        n_kvh,
-                        window,
-                    )?;
+                    let mut attn_out = if let Some(mx) = &attn.mimo {
+                        mx.attention(&self.cfg, &q, k_hist, v_hist, t_n, it.start_pos, n_qh, n_kvh, window)
+                    } else {
+                        Self::causal_attention(
+                            &self.cfg,
+                            accel,
+                            &q,
+                            k_hist,
+                            v_hist,
+                            t_n,
+                            it.start_pos,
+                            n_qh,
+                            n_kvh,
+                            window,
+                        )?
+                    };
 
                     if let Some(gate) = gate_opt {
                         for (a, &g) in attn_out.iter_mut().zip(&gate) {
@@ -2776,9 +2838,15 @@ impl CpuGgufBackend {
                         }
                     }
 
+                    if let Some(mx) = &attn.mimo {
+                        attn_out = mx.compact(&attn_out, t_n, n_qh, hd);
+                    }
                     let mut proj = attn.wo.matmul(&self.gguf, accel, &attn_out, t_n, self.n_threads)?;
                     if let Some(bo) = &attn.bo {
                         add_bias_rows(&mut proj, bo, t_n, h);
+                    }
+                    if let Some(mx) = &attn.mimo {
+                        proj.iter_mut().for_each(|x| *x *= mx.value_scale);
                     }
                     proj
                 }
@@ -3189,7 +3257,6 @@ fn add_assign(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-#[cfg(test)]
 fn route_experts(
     logits: &[f32],
     bias: Option<&[f32]>,
@@ -3702,7 +3769,7 @@ pub(crate) mod tests {
         assert!(msg.contains("is_supported_architecture"), "error should mention is_supported_architecture: {msg}");
         assert!(msg.contains("mystery_arch"), "error should name offending arch: {msg}");
         assert!(!is_supported_architecture("mystery_arch"));
-        assert!(!is_supported_architecture("nemochonk"));
+        assert!(!is_supported_architecture("bert"));
 
         std::fs::remove_dir_all(dir).ok();
     }
@@ -4734,7 +4801,7 @@ pub(crate) mod tests {
         add_t("blk.0.ffn_gate_inp.weight", &[hidden, n_experts], GgmlType::F32);
         add_t("blk.0.ffn_gate_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q4K);
         add_t("blk.0.ffn_up_exps.weight", &[hidden, n_ff, n_experts], GgmlType::Q5K);
-        add_t("blk.0.ffn_down_exps.weight", &[n_ff, hidden, n_experts], GgmlType::TQ1_0); // unsupported exotic quant!
+        add_t("blk.0.ffn_down_exps.weight", &[n_ff, hidden, n_experts], GgmlType::Q8_1); // unsupported exotic quant!
         while o.len() % 32 != 0 {
             o.push(0);
         }

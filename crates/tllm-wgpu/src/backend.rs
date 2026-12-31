@@ -19,6 +19,7 @@ use crate::cpu::{
 use crate::device::{open_device, WgpuAdapterInfo};
 use crate::file_views::FileViews;
 use crate::gpu_decode::GpuDecoder;
+use crate::gpu_decode::NemoGpuDecoder;
 use crate::gpu_dsv4::DsGpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
@@ -931,6 +932,8 @@ pub struct WgpuBackend {
     pub(crate) q4_decoder: Option<Qwen4GpuDecoder>,
     /// GPU graph for DeepSeek-V4.1-Flash (`deepseek41`), with expert streaming for split MoE layers.
     pub(crate) ds_decoder: Option<DsGpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for NemoChonk (`nemochonk`).
+    pub(crate) nemo_decoder: Option<NemoGpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
     /// Dory2.0 self-speculation (`loop_draft`): per sequence, how many tokens the 1-loop draft sequence has consumed.
@@ -974,7 +977,7 @@ impl WgpuBackend {
         };
         if let Some(d) = &self.ds_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
-        } else if self.q4_decoder.is_some() {
+        } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
@@ -1004,6 +1007,12 @@ impl WgpuBackend {
         });
         let dec = dec
             .or_else(|| self.ds_decoder.as_ref().map(|d| (d.expert_arena_stats(), d.split_layers(), d.arena_slots())));
+        let dec = dec.or_else(|| {
+            self.nemo_decoder.as_ref().map(|d| {
+                let (split, min_hot) = d.moe_split_stats();
+                (d.expert_arena_stats(), split, if split == 0 { 0 } else { min_hot })
+            })
+        });
         let (a, split, slots) = dec.unwrap_or_default();
         let ring_layers = self.accel.stream.as_ref().map_or(0, |r| r.len());
         let st = self.accel.stream.as_ref().map(|r| r.stats()).unwrap_or_default();
@@ -1181,6 +1190,7 @@ impl WgpuBackend {
                     .map(|d| d.expert_arena_stats())
                     .or_else(|| self.decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .or_else(|| self.ds_decoder.as_ref().map(|d| d.expert_arena_stats()))
+                    .or_else(|| self.nemo_decoder.as_ref().map(|d| d.expert_arena_stats()))
                     .map(|a| {
                     serde_json::json!({
                         "hits": a.hits, "loads": a.loads, "cpu": a.cpu, "bytes_loaded": a.bytes_loaded,
@@ -1396,6 +1406,20 @@ impl WgpuBackend {
                 && t.dims.len() >= 2
                 && has_wgsl_matvec_for(t.ty, t.dims[0] as usize)
             {
+                if cfg.family == crate::config::Family::Mimo2 && t.name.ends_with(".attn_qkv.weight") {
+                    // MiMo-V2 fused QKV: registered as `#q` / `#k` / `#v` row-range weights for the resident graph.
+                    gpu_bytes += t.n_bytes() as u64;
+                    crate::gpu_decode::upload_split_qkv(
+                        &device,
+                        &gguf,
+                        t,
+                        &cfg,
+                        layer_of_tensor(&t.name),
+                        file_views.as_ref(),
+                        &mut weights,
+                    )?;
+                    continue;
+                }
                 let bytes = gguf.tensor_bytes(t)?;
                 let n_out = t.dims[1] as usize;
                 gpu_bytes += bytes.len() as u64;
@@ -1503,6 +1527,10 @@ impl WgpuBackend {
                 "DeepSeek-V4.1 GPU graph enabled (decode, prefill, verify)"
             );
         }
+        let nemo_decoder = NemoGpuDecoder::new(&inner, &accel);
+        if nemo_decoder.is_some() {
+            tracing::info!("NemoChonk GPU-resident graph enabled (decode, prefill, verify)");
+        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1510,6 +1538,7 @@ impl WgpuBackend {
             && (!views_on || model_bytes < (2u64 << 30))
             && q4_decoder.is_none()
             && ds_decoder.is_none()
+            && nemo_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
         }
@@ -1517,6 +1546,7 @@ impl WgpuBackend {
             && ink_decoder.is_none()
             && q4_decoder.is_none()
             && ds_decoder.is_none()
+            && nemo_decoder.is_none()
             && gpu_note.is_empty()
         {
             let why = crate::gpu_decode::reject_reason();
@@ -1536,6 +1566,7 @@ impl WgpuBackend {
             ink_decoder,
             q4_decoder,
             ds_decoder,
+            nemo_decoder,
             drafter: None,
             loop_draft: None,
             report_key,
@@ -1640,7 +1671,11 @@ impl WgpuBackend {
 
     /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
-        self.decoder.is_some() || self.ink_decoder.is_some() || self.q4_decoder.is_some() || self.ds_decoder.is_some()
+        self.decoder.is_some()
+            || self.ink_decoder.is_some()
+            || self.q4_decoder.is_some()
+            || self.ds_decoder.is_some()
+            || self.nemo_decoder.is_some()
     }
 
     /// Whether decode steps may reduce the logits on the GPU (`TLLM_WGPU_GPU_SAMPLE=0` disables).
@@ -1650,12 +1685,15 @@ impl WgpuBackend {
             && self.drafter.is_none()
             && (self.decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.ink_decoder.as_ref().is_some_and(|d| d.can_sample())
-                || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample()))
+                || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample()))
     }
 
     /// Arm the active resident graph to reduce its next single-row logits row on the GPU.
     fn set_gpu_sample_request(&mut self, req: SampleReq) {
-        if let Some(d) = self.q4_decoder.as_mut() {
+        if let Some(d) = self.nemo_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.q4_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.ink_decoder.as_mut() {
             d.set_sample_request(Some(req));
@@ -1665,7 +1703,9 @@ impl WgpuBackend {
     }
 
     fn take_gpu_sample_result(&mut self) -> Option<tllm_core::device_sample::SampleCandidates> {
-        if let Some(d) = self.q4_decoder.as_mut() {
+        if let Some(d) = self.nemo_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.q4_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.ink_decoder.as_mut() {
             d.take_sample_result()
@@ -1676,7 +1716,9 @@ impl WgpuBackend {
 
     /// The last GPU-sampled step's full logits row (fallback when the candidates are not enough).
     fn read_gpu_logits_row(&self) -> Result<Vec<f32>> {
-        if let Some(d) = self.q4_decoder.as_ref() {
+        if let Some(d) = self.nemo_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.q4_decoder.as_ref() {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.ink_decoder.as_ref() {
             d.read_logits_row(&self.accel)
@@ -1693,6 +1735,11 @@ impl WgpuBackend {
     /// Whether the Qwen4 GPU-resident graph is active.
     pub fn qwen4_decode_active(&self) -> bool {
         self.q4_decoder.is_some()
+    }
+
+    /// Whether the NemoChonk GPU-resident graph is active.
+    pub fn nemochonk_decode_active(&self) -> bool {
+        self.nemo_decoder.is_some()
     }
 
     /// Whether the Inkling-2 GPU-resident graph is active.
@@ -1712,6 +1759,11 @@ impl WgpuBackend {
 
     pub fn adapter_info(&self) -> &WgpuAdapterInfo {
         &self.adapter
+    }
+
+    /// Why the GPU path is smaller than it could be (empty when everything is resident).
+    pub fn gpu_note(&self) -> &str {
+        &self.gpu_note
     }
 
     pub fn placement(&self) -> &TieredPlan {
@@ -1744,6 +1796,9 @@ impl WgpuBackend {
         if let Some(d) = self.ds_decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.nemo_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.release(seq);
         }
@@ -1760,6 +1815,21 @@ impl WgpuBackend {
 
         if let Some(dec) = self.ds_decoder.as_mut() {
             if !it.tokens.is_empty() {
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.nemo_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
                 return dec.forward_tokens(
                     &mut self.inner,
                     &self.accel,
@@ -1908,6 +1978,7 @@ impl Backend for WgpuBackend {
                 && it.embed_overrides.is_empty()
                 && (self.ink_decoder.is_some()
                     || self.q4_decoder.is_some()
+                    || self.nemo_decoder.is_some()
                     || self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos)));
             if !eligible {
                 if let Some(row) = self.run_item(it, false)?.pop() {
@@ -1997,6 +2068,9 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.ds_decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
+        if let Some(d) = self.nemo_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.truncate(seq, new_computed_len);
         }
@@ -2019,6 +2093,9 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.ds_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.nemo_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(dr) = self.drafter.as_mut() {

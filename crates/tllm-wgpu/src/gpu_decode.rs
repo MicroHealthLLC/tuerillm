@@ -36,11 +36,26 @@ use tllm_core::device_sample::SampleCandidates;
 
 mod dory;
 mod fused;
+mod mimo;
 mod nemh;
+mod nemo;
+pub(crate) use mimo::upload_split_qkv;
+pub(crate) use nemo::NemoGpuDecoder;
+#[cfg(test)]
+mod mimo_test;
+#[cfg(test)]
+mod nemo_test;
 mod ssm;
 
 pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
+/// Layers recorded between intermediate submits of a single-token decode graph (`TLLM_WGPU_SUBMIT_EVERY`, 0 = one
+/// submit per token). Overlaps host recording with GPU execution.
+fn submit_every() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("TLLM_WGPU_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
 const DEFAULT_PREFILL_CHUNK: usize = 128;
 
@@ -1203,6 +1218,8 @@ pub(crate) struct GpuDecoder {
     attn_part: wgpu::Buffer,
     /// Ripple value-residual scratch (`x0` and the lerped V input), grown with the batch.
     vres: Option<VresBufs>,
+    /// MiMo-V2 attention kernels (V pad, sink attention) and per-layer sink buffers.
+    mimo: mimo::MimoPipes,
     /// Nemotron-H Mamba-2 / squared-ReLU kernels.
     ssm: ssm::SsmPipes,
     /// Nemotron-H fusions (add+RMSNorm, fused router+jobs, expert-grouped jobs, relu2/combine fusions).
@@ -1332,6 +1349,7 @@ impl GpuDecoder {
         let mut out = HashMap::new();
         self.pipes.names(&mut out);
         self.fused.names(&mut out);
+        self.mimo.names(&mut out);
         self.ssm.names(&mut out);
         self.nemh.names(&mut out);
         self.dory.names(&mut out);
@@ -1359,7 +1377,6 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
             T::F32,
             T::F16,
             T::BF16,
-            T::Q1_0,
             T::Q2_0,
             T::Q4_0,
             T::Q4_1,
@@ -1397,6 +1414,25 @@ pub(crate) fn base_kernel_names(pl: &crate::shaders::WgpuComputePipelines, out: 
     }
 }
 
+/// One cached dispatch of the parameter ring (see [`Rec::dispatch_any`]).
+struct SlotCache {
+    layout: usize,
+    key: Vec<(wgpu::Buffer, u64, u64)>,
+    params: Vec<u8>,
+    bg: wgpu::BindGroup,
+}
+
+/// Bumped for every opened device: wgpu object ids are only unique per instance, so a bind group cached for a
+/// previous device could otherwise compare equal to a new device's buffers.
+pub(crate) static BG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static BG_CACHE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Per parameter ring, per slot: the last bind group and parameter bytes recorded there.
+    static BG_CACHE: std::cell::RefCell<HashMap<wgpu::Buffer, Vec<Option<SlotCache>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 enum Dispatch<'a> {
     Direct((u32, u32, u32)),
     Indirect(&'a wgpu::Buffer, u64),
@@ -1427,6 +1463,29 @@ impl<'a> Rec<'a> {
             })
             .forget_lifetime(),
         );
+    }
+
+    /// Submit everything recorded so far and keep recording into a fresh encoder / pass, so the GPU executes finished
+    /// layers while the host records the rest (record time is otherwise dead GPU time before the single submit).
+    /// Parameter slots are distinct per dispatch and `write_buffer`s apply in queue order, so later writes cannot touch
+    /// in-flight work. No-op while kernel timing (one timestamped pass per dispatch) is active.
+    fn flush_submit(&mut self) {
+        if self.timer.is_some() || self.pass.is_none() || self.enc.is_none() {
+            return;
+        }
+        self.pass = None;
+        let fresh = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_forward") });
+        let old = self.enc.replace(fresh).expect("checked above");
+        crate::profile::submit(self.queue, old.finish());
+        if let Some(enc) = self.enc.as_mut() {
+            self.pass = Some(
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gpu_forward"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime(),
+            );
+        }
     }
 
     pub(crate) fn dispatch(
@@ -1479,21 +1538,82 @@ impl<'a> Rec<'a> {
             bail!("decode graph exceeds the parameter ring ({PARAM_SLOTS} dispatches)");
         }
         let offset = self.slot as u64 * PARAM_SLOT;
+        let slot = self.slot;
         self.slot += 1;
-        self.queue.write_buffer(self.params, offset, param);
-        let mut entries = Vec::with_capacity(bufs.len() + 1);
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: self.params,
-                offset,
-                size: NonZeroU64::new(param.len() as u64),
-            }),
-        });
-        for (i, b) in bufs.into_iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
+        // Per-slot cache (keyed by the parameter ring, so every graph sharing `Rec` benefits): the same slot of the
+        // next token almost always binds the same buffers with the same parameters, so reuse its bind group and skip
+        // the parameter upload when the bytes did not change. Both are measurable host time at ~1000 dispatches/token.
+        let mut key: Vec<(wgpu::Buffer, u64, u64)> = Vec::with_capacity(bufs.len());
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut cacheable = *ON.get_or_init(|| std::env::var_os("TLLM_WGPU_NO_BG_CACHE").is_none());
+        for b in &bufs {
+            match b {
+                wgpu::BindingResource::Buffer(bb) => {
+                    key.push((bb.buffer.clone(), bb.offset, bb.size.map_or(0, |n| n.get())));
+                }
+                _ => cacheable = false,
+            }
         }
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+        let layout_id = layout as *const wgpu::BindGroupLayout as usize;
+        let ring_id = self.params.clone();
+        let generation = BG_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        if BG_CACHE_GEN.with(|g| g.replace(generation)) != generation {
+            BG_CACHE.with(|c| c.borrow_mut().clear());
+        }
+        let hit = cacheable
+            && BG_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let ring = c.entry(ring_id.clone()).or_default();
+                if ring.len() <= slot {
+                    ring.resize_with(slot + 1, || None);
+                }
+                match &mut ring[slot] {
+                    Some(e) if e.layout == layout_id && e.key == key => {
+                        if e.params != param {
+                            e.params.clear();
+                            e.params.extend_from_slice(param);
+                            self.queue.write_buffer(self.params, offset, param);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        if !hit {
+            self.queue.write_buffer(self.params, offset, param);
+        }
+        let make_bg = |bufs: Vec<wgpu::BindingResource<'_>>| {
+            let mut entries = Vec::with_capacity(bufs.len() + 1);
+            entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: self.params,
+                    offset,
+                    size: NonZeroU64::new(param.len() as u64),
+                }),
+            });
+            for (i, b) in bufs.into_iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b });
+            }
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+        };
+        let bg = if hit {
+            BG_CACHE.with(|c| c.borrow()[&ring_id][slot].as_ref().map(|e| e.bg.clone())).expect("cache hit")
+        } else {
+            let bg = make_bg(bufs);
+            if cacheable {
+                let entry = SlotCache { layout: layout_id, key, params: param.to_vec(), bg: bg.clone() };
+                BG_CACHE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    let ring = c.entry(ring_id.clone()).or_default();
+                    if ring.len() <= slot {
+                        ring.resize_with(slot + 1, || None);
+                    }
+                    ring[slot] = Some(entry);
+                });
+            }
+            bg
+        };
         if self.timer.is_some() {
             self.begin_timed_pass(pipeline);
         }
@@ -1526,8 +1646,11 @@ pub(crate) fn check_kquant_align(ty: GgmlType, n_in: usize) -> bool {
         | GgmlType::IQ2S
         | GgmlType::IQ1S
         | GgmlType::IQ1M
-        | GgmlType::IQ4XS => n_in.is_multiple_of(256),
-        GgmlType::IQ4NL => n_in.is_multiple_of(32),
+        | GgmlType::IQ4XS
+        | GgmlType::Q8K
+        | GgmlType::TQ1_0
+        | GgmlType::TQ2_0 => n_in.is_multiple_of(256),
+        GgmlType::IQ4NL | GgmlType::FP8E4M3 => n_in.is_multiple_of(32),
         GgmlType::Q1_0 => n_in.is_multiple_of(128),
         GgmlType::Q2_0 | GgmlType::NVFP4 => n_in.is_multiple_of(64),
         GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::MXFP4 => {
@@ -1614,8 +1737,11 @@ impl GpuDecoder {
         let device = &accel.device;
         let dense_names = dense_weight_names(&desc);
         for n in &dense_names {
+            // `<fused>#q|k|v` (MiMo split QKV) are row ranges of the fused tensor.
+            let full = *n;
+            let n = full.split('#').next().unwrap_or(full);
             let ty = inner.gguf.tensor(n).map(|t| format!("{:?}", t.ty)).unwrap_or_default();
-            let Some(w) = accel.gpu_weight(n) else {
+            let Some(w) = accel.gpu_weight(full) else {
                 let why = if inner
                     .gguf
                     .tensor(n)
@@ -1830,6 +1956,18 @@ impl GpuDecoder {
             })
             .collect();
         let attn_part = scratch_buf(device, "attn_part", desc.n_q_heads * fused::MAX_SPLITS * (desc.head_dim + 2));
+        let mimo = mimo::MimoPipes::new(
+            device,
+            desc.layers
+                .iter()
+                .map(|l| match &l.mixer {
+                    DecodeMixer::Attention { mimo: Some(mx), .. } => {
+                        mx.sinks.as_ref().map(|w| f32_buf(device, "mimo_sinks", w))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
         let ssm = ssm::SsmPipes::new(device, &pipes);
         let nemh = nemh::NemhPipes::new(device);
         let dory = dory::DoryPipes::new(device, &pipes);
@@ -1842,6 +1980,7 @@ impl GpuDecoder {
             fused_qkw,
             attn_part,
             vres: None,
+            mimo,
             ssm,
             nemh,
             last_dispatches: std::sync::atomic::AtomicUsize::new(0),
@@ -2794,6 +2933,12 @@ impl GpuDecoder {
             let mut attn_norm_done = false;
             let mut final_norm_done = false;
             let fuse_norms = !self.fused.no_fuse;
+            let flush_every = if m == 1 && d.dory.is_none() && self.moe_hot.iter().all(|&h| h == usize::MAX) {
+                submit_every()
+            } else {
+                0
+            };
+            let mut n_layers_done = 0usize;
             for (si, step) in steps.iter().enumerate() {
                 let xn_ready = std::mem::take(&mut attn_norm_done);
                 let (ph, il, cond) = match *step {
@@ -2945,9 +3090,12 @@ impl GpuDecoder {
                         swa,
                         window,
                         vres_blend,
+                        mimo,
                         ..
                     } => {
                         let kv_dim = *n_kv_heads * hd;
+                        // MiMo-V2: `attn_output` reads `n_q_heads * v_dim` (compact) attention output.
+                        let wo_in = mimo.as_ref().map_or(q_dim, |mx| n_qh * mx.v_dim);
                         if *gate_packed {
                             matmul(&mut r, wq, &s.xn, &s.q_packed, hidden, 2 * q_dim, m)?;
                             let len = m * q_dim;
@@ -2971,6 +3119,12 @@ impl GpuDecoder {
                                 matmul(&mut r, wv, &vr.vin, &s.v, hidden, kv_dim, m)?;
                             }
                             (Some(_), None) => bail!("value residual scratch missing"),
+                            _ if mimo.is_some() => {
+                                // V projects `v_dim` wide; zero-pad to `head_dim` per head into the cache-width scratch.
+                                let vd = mimo.as_ref().map_or(hd, |mx| mx.v_dim);
+                                matmul(&mut r, wv, &s.xn, &s.kn, hidden, *n_kv_heads * vd, m)?;
+                                self.mimo.pad_v(&mut r, &s.kn, &s.v, m * *n_kv_heads, vd, hd)?;
+                            }
                             _ => matmul(&mut r, wv, &s.xn, &s.v, hidden, kv_dim, m)?,
                         }
                         if let Some(wg) = w_attn_gate {
@@ -3052,7 +3206,18 @@ impl GpuDecoder {
                             }
                         }
 
-                        if m == 1 {
+                        if let Some(mx) = mimo {
+                            self.mimo.attention(
+                                &mut r,
+                                (cur_q, &gs.k[slot], &gs.v[slot]),
+                                self.mimo.sinks[ph].as_ref(),
+                                &self.dummy_bias,
+                                &s.attn,
+                                (n_qh, *n_kv_heads, hd, mx.v_dim),
+                                (m, pos, window.unwrap_or(0)),
+                                (d.attn_scale, mx.value_scale),
+                            )?;
+                        } else if m == 1 {
                             let len = pos + 1;
                             let k_start = window.map_or(0, |w| pos.saturating_sub(w.saturating_sub(1)));
                             if no_fuse {
@@ -3124,7 +3289,7 @@ impl GpuDecoder {
                             matmul_raw(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
                             o_scale = accel.gpu_weight(wo).map_or(1.0, |w| w.scale);
                         } else {
-                            matmul(&mut r, wo, &s.attn, &s.o, q_dim, hidden, m)?;
+                            matmul(&mut r, wo, &s.attn, &s.o, wo_in, hidden, m)?;
                         }
                     }
                     DecodeMixer::ShortConv { in_proj, out_proj, l_cache, .. } => {
@@ -3598,18 +3763,34 @@ impl GpuDecoder {
                                     mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fm, n_slots)?;
                                     self.ssm.relu2(r, p, &s.moe_fm, act_len)?;
                                 } else {
-                                    mul_mat_id(r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
-                                    mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
-                                    // 4. Fused gated activation over all n_slots * expert_inter elements
-                                    let g = r.elem_groups(act_len);
-                                    let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
-                                    r.dispatch(
-                                        pipe,
-                                        &pl.layout_ro_ro_rw,
-                                        &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
-                                        bytemuck::bytes_of(&aprm),
-                                        (g.0, g.1, 1),
-                                    )?;
+                                    let (gb, ub) = (accel.expert_banks.get(gate_exps), accel.expert_banks.get(up_exps));
+                                    let fused = match (gb, ub) {
+                                        (Some(gb), Some(ub)) => self.fused.glu_moe(
+                                            r,
+                                            pl,
+                                            (gb, ub),
+                                            &s.xn,
+                                            &s.moe_jobs,
+                                            &s.moe_fm,
+                                            n_slots,
+                                            if d.gelu { GluAct::Gelu } else { GluAct::Silu },
+                                        )?,
+                                        _ => false,
+                                    };
+                                    if !fused {
+                                        mul_mat_id(r, gate_exps, &s.xn, &s.moe_jobs, &s.moe_fg, n_slots)?;
+                                        mul_mat_id(r, up_exps, &s.xn, &s.moe_jobs, &s.moe_fu, n_slots)?;
+                                        // 4. Fused gated activation over all n_slots * expert_inter elements
+                                        let g = r.elem_groups(act_len);
+                                        let aprm = ElemParams { len: act_len as u32, wg_x: g.0, _p1: 0, _p2: 0 };
+                                        r.dispatch(
+                                            pipe,
+                                            &pl.layout_ro_ro_rw,
+                                            &[&s.moe_fg, &s.moe_fu, &s.moe_fm],
+                                            bytemuck::bytes_of(&aprm),
+                                            (g.0, g.1, 1),
+                                        )?;
+                                    }
                                 }
                                 // 5. Pack down job table & run single-dispatch MUL_MAT_ID for down
                                 let pj1 =
@@ -3933,6 +4114,10 @@ impl GpuDecoder {
                     res_pending = Some(&s.fo);
                 } else {
                     add(&mut r, &s.x, &s.fo, m * hidden)?;
+                }
+                n_layers_done += 1;
+                if flush_every > 0 && n_layers_done.is_multiple_of(flush_every) {
+                    r.flush_submit();
                 }
             }
 

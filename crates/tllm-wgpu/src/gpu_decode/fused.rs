@@ -20,7 +20,9 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
 use super::Rec;
-use crate::kquant_shaders::{glu_matvec_wgsl, QKind, Reduce, GLU_GELU, GLU_SILU, GLU_SILU_CLAMP, SG_OUT_PER_WG};
+use crate::kquant_shaders::{
+    glu_matvec_wgsl, glu_moe_wgsl, QKind, Reduce, GLU_GELU, GLU_SILU, GLU_SILU_CLAMP, SG_OUT_PER_WG,
+};
 use crate::shaders::{tiled_workgroups, WgpuComputePipelines};
 
 /// Maximum split-KV partitions of one decode attention.
@@ -102,6 +104,113 @@ fn main(
         let inv = inverseSqrt(wg_sum(tid, ssx) / f32(dim) + params.eps);
         for (var i: u32 = tid; i < dim; i = i + 256u) {
             xn[base + i] = x[base + i] * inv * w_next[i];
+        }
+    }
+}
+"#;
+
+/// [`ADD_RMS_WGSL`] for `dim % 4 == 0 && dim <= 8192`: every thread issues all of its `vec4` loads of `x` and `o` up
+/// front (independent, so they overlap) and keeps the new residual in registers for the normalisation pass.
+/// The scalar kernel walks `dim / 256` strided elements with a dependent load -> add -> store per iteration and then
+/// re-reads `x`; at m = 1 the whole thing is one workgroup, so it is latency-bound (27 us at dim 5120).
+pub const ADD_RMS4_WGSL: &str = r#"
+struct Params {
+    n_rows: u32,
+    dim: u32,
+    eps: f32,
+    post_eps: f32,
+    has_post: u32,
+    has_next: u32,
+    wg_x: u32,
+    _p: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> o: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> w_post: array<f32>;
+@group(0) @binding(4) var<storage, read> w_next: array<f32>;
+@group(0) @binding(5) var<storage, read_write> xn: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 256>;
+
+fn wg_sum(tid: u32, v: f32) -> f32 {
+    smem[tid] = v;
+    workgroupBarrier();
+    var s: u32 = 128u;
+    while (s > 0u) {
+        if (tid < s) {
+            smem[tid] = smem[tid] + smem[tid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let r = smem[0];
+    workgroupBarrier();
+    return r;
+}
+
+fn wvp(i: u32) -> vec4<f32> {
+    return vec4<f32>(w_post[i], w_post[i + 1u], w_post[i + 2u], w_post[i + 3u]);
+}
+
+fn wvn(i: u32) -> vec4<f32> {
+    return vec4<f32>(w_next[i], w_next[i + 1u], w_next[i + 2u], w_next[i + 3u]);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.y * params.wg_x + wg.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let tid = lid.x;
+    let d4 = params.dim / 4u;
+    let b4 = row * d4;
+    var xv: array<vec4<f32>, 8>;
+    var ov: array<vec4<f32>, 8>;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            xv[k] = x[b4 + idx];
+            ov[k] = o[b4 + idx];
+        } else {
+            xv[k] = vec4<f32>(0.0);
+            ov[k] = vec4<f32>(0.0);
+        }
+    }
+    var inv_o: f32 = 1.0;
+    if (params.has_post != 0u) {
+        var ss: f32 = 0.0;
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            ss = ss + dot(ov[k], ov[k]);
+        }
+        inv_o = inverseSqrt(wg_sum(tid, ss) / f32(params.dim) + params.post_eps);
+    }
+    var ssx: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let idx = tid + k * 256u;
+        if (idx < d4) {
+            var add = ov[k];
+            if (params.has_post != 0u) {
+                add = add * inv_o * wvp(idx * 4u);
+            }
+            let nx = xv[k] + add;
+            xv[k] = nx;
+            x[b4 + idx] = nx;
+            ssx = ssx + dot(nx, nx);
+        }
+    }
+    if (params.has_next != 0u) {
+        let inv = inverseSqrt(wg_sum(tid, ssx) / f32(params.dim) + params.eps);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let idx = tid + k * 256u;
+            if (idx < d4) {
+                xn[b4 + idx] = xv[k] * inv * wvn(idx * 4u);
+            }
         }
     }
 }
@@ -480,6 +589,23 @@ fn main(
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GluMoeParams {
+    n_in: u32,
+    n_out: u32,
+    n_groups: u32,
+    out_tile_x: u32,
+    exp_stride_bytes: u32,
+    w_off: u32,
+    w2_off: u32,
+    act: u32,
+    clamp_c: f32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct AddRmsParams {
     n_rows: u32,
     dim: u32,
@@ -578,6 +704,7 @@ pub(crate) fn split_plan(span: usize, min_len: usize) -> (usize, usize) {
 pub(crate) struct FusedPipes {
     device: wgpu::Device,
     add_rms: wgpu::ComputePipeline,
+    add_rms4: wgpu::ComputePipeline,
     qkv_post: wgpu::ComputePipeline,
     attn_split: wgpu::ComputePipeline,
     attn_combine: wgpu::ComputePipeline,
@@ -587,6 +714,9 @@ pub(crate) struct FusedPipes {
     l_qkv: wgpu::BindGroupLayout,
     l_attn: wgpu::BindGroupLayout,
     glu: Mutex<HashMap<QKind, wgpu::ComputePipeline>>,
+    /// Fused gate/up kernels over expert banks (`mul_mat_id` jobs), keyed by quant type.
+    glu_moe: Mutex<HashMap<QKind, wgpu::ComputePipeline>>,
+    l_glu_moe: wgpu::BindGroupLayout,
     /// `TLLM_WGPU_NO_GLU` / `TLLM_WGPU_NO_FUSE`: keep gate, up and the activation as separate dispatches.
     no_glu: bool,
     /// `TLLM_WGPU_NO_FUSE`: keep the unfused norm / residual / QKV-epilogue / attention-gate dispatches (A/B escape).
@@ -623,6 +753,8 @@ impl FusedPipes {
         let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
+        let l_glu_moe =
+            layout("fused-glu-moe", &[uni(0), sto(1, true), sto(2, true), sto(3, true), sto(4, true), sto(5, false)]);
         let l_add_rms =
             layout("fused-add-rms", &[uni(0), sto(1, false), sto(2, true), sto(3, true), sto(4, true), sto(5, false)]);
         let l_qkv = layout(
@@ -666,6 +798,7 @@ impl FusedPipes {
         Self {
             device: device.clone(),
             add_rms: make("fused-add-rms", ADD_RMS_WGSL, &l_add_rms),
+            add_rms4: make("fused-add-rms4", ADD_RMS4_WGSL, &l_add_rms),
             qkv_post: make("fused-qkv-post", QKV_POST_WGSL, &l_qkv),
             attn_split: make("fused-attn-split", ATTN_SPLIT_WGSL, &l_attn),
             attn_combine: make("fused-attn-combine", ATTN_COMBINE_WGSL, &pl.layout_ro_ro_rw),
@@ -675,6 +808,8 @@ impl FusedPipes {
             l_qkv,
             l_attn,
             glu: Mutex::new(HashMap::new()),
+            glu_moe: Mutex::new(HashMap::new()),
+            l_glu_moe,
             no_glu: no_fuse || env_on("TLLM_WGPU_NO_GLU"),
             no_fuse,
             split_min: std::env::var("TLLM_WGPU_ATTN_SPLIT_MIN")
@@ -695,6 +830,7 @@ impl FusedPipes {
             out.insert(p as *const wgpu::ComputePipeline as usize, n.to_owned());
         };
         add(&self.add_rms, "fused/add_rms");
+        add(&self.add_rms4, "fused/add_rms");
         add(&self.qkv_post, "fused/qkv_post");
         add(&self.attn_split, "attn/split_kv");
         add(&self.attn_combine, "attn/split_combine");
@@ -736,7 +872,8 @@ impl FusedPipes {
         };
         let wp = post.map_or(dummy, |p| p.0);
         let (wn, xn) = next.unwrap_or((dummy, dummy_rw));
-        r.dispatch(&self.add_rms, &self.l_add_rms, &[x, o, wp, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
+        let pipe = if dim.is_multiple_of(4) && dim <= 8192 { &self.add_rms4 } else { &self.add_rms };
+        r.dispatch(pipe, &self.l_add_rms, &[x, o, wp, wn, xn], bytemuck::bytes_of(&prm), (gx, gy, 1))
     }
 
     /// Fused Q/K norm + RoPE + KV-cache write for `m` tokens at cache position `pos`. `q` is updated in place.
@@ -877,6 +1014,89 @@ impl FusedPipes {
             bytemuck::bytes_of(&prm),
             (g.0, g.1, 1),
         )
+    }
+
+    /// Fused `act(gate(x)) * up(x)` over the expert banks for `n_groups` `mul_mat_id` jobs (one dispatch instead of
+    /// gate + up + activation). Returns `Ok(false)` (nothing recorded) when the pair cannot be fused: no subgroup
+    /// kernels, different types / shapes / strides, chunked banks, or `TLLM_WGPU_NO_GLU`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn glu_moe(
+        &self,
+        r: &mut Rec,
+        pl: &WgpuComputePipelines,
+        (gate, up): (&crate::backend::GpuExpertBank, &crate::backend::GpuExpertBank),
+        x: &wgpu::Buffer,
+        jobs: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        n_groups: usize,
+        act: GluAct,
+    ) -> Result<bool> {
+        if self.no_glu
+            || pl.sg.is_none()
+            || gate.ty != up.ty
+            || gate.n_in != up.n_in
+            || gate.n_out != up.n_out
+            || gate.exp_stride_bytes != up.exp_stride_bytes
+            || gate.chunks.len() != 1
+            || up.chunks.len() != 1
+            || gate.exp_stride_bytes % 16 != 0
+            || crate::kquant_shaders::QKind::from_ggml(gate.ty, gate.n_in).is_none_or(|k| k == QKind::NVFP4)
+        {
+            return Ok(false);
+        }
+        let Some(kind) = QKind::from_ggml(gate.ty, gate.n_in) else { return Ok(false) };
+        let pipe = {
+            let mut g = self.glu_moe.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry(kind)
+                .or_insert_with(|| {
+                    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("fused-glu-moe"),
+                        source: wgpu::ShaderSource::Wgsl(glu_moe_wgsl(kind).into()),
+                    });
+                    let pll = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("fused-glu-moe"),
+                        bind_group_layouts: &[&self.l_glu_moe],
+                        push_constant_ranges: &[],
+                    });
+                    self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("fused-glu-moe"),
+                        layout: Some(&pll),
+                        module: &module,
+                        entry_point: Some("main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    })
+                })
+                .clone()
+        };
+        let (gx, gy) = pl.moe.mul_mat_id_groups_for(gate.ty, gate.n_out, gate.n_in, r.max_wg);
+        let (code, c) = match act {
+            GluAct::Silu => (GLU_SILU, 0.0),
+            GluAct::Gelu => (GLU_GELU, 0.0),
+            GluAct::SiluClamp(c) => (GLU_SILU_CLAMP, c),
+        };
+        let prm = GluMoeParams {
+            n_in: gate.n_in as u32,
+            n_out: gate.n_out as u32,
+            n_groups: n_groups as u32,
+            out_tile_x: gx,
+            exp_stride_bytes: gate.exp_stride_bytes as u32,
+            w_off: gate.chunks[0].w_off(),
+            w2_off: up.chunks[0].w_off(),
+            act: code,
+            clamp_c: c,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+        };
+        r.dispatch(
+            &pipe,
+            &self.l_glu_moe,
+            &[x, &gate.chunks[0], &up.chunks[0], jobs, out],
+            bytemuck::bytes_of(&prm),
+            (gx, gy, n_groups as u32),
+        )?;
+        Ok(true)
     }
 
     /// Fused `act(gate(x)) * up(x)` for `rows < GEMM_MIN_ROWS` activation rows. Returns `Ok(false)` (nothing recorded)
@@ -1043,6 +1263,10 @@ mod tests {
             let pl = WgpuComputePipelines::compile_with(&device, use_sg);
             let fused = FusedPipes::new(&device, &pl);
             for ty in KQUANT_TYPES {
+                // i-quant / IQ4 types have no fused GLU kernel (they take two separate matvecs).
+                if crate::kquant_shaders::QKind::from_ggml(ty, n_in).is_none() {
+                    continue;
+                }
                 let row_bytes = ty.bytes_for(n_in as u64);
                 let mut ws = vec![];
                 for _ in 0..2 {

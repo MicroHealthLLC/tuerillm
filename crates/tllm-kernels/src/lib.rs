@@ -92,7 +92,12 @@ mod kernels {
     /// Qwen4-35B-A3B kernels (`q4_*`): hyper-connection mix / combine, n-gram PLE gate + dilated conv, Gated-DeltaNet
     /// conv / scan / gated norm, softmax top-k router, expert GEMVs, gated GQA attention with optional QSA key lists,
     /// QSA indexer (pooled keys, scoring, top-k selection).
+    #[macro_use]
     mod q4_k;
+
+    /// Qwen4 expert-grouped prefill MoE on int8 tensor cores (`mma.sync.m16n8k16`).
+    #[cfg(feature = "mma")]
+    mod q4_mma;
 
     /// Fused BF16 1-stage & 2-stage PCIe all-reduce, row deinterleavers, `[gate; up]` split+act,
     /// `argmax_rows_val_f32`, and on-GPU Gumbel-Max sampling.

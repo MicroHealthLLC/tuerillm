@@ -48,7 +48,9 @@ impl PreQuantizedHost {
     /// Prepare a host byte buffer from raw GGUF slice `raw`, applying `isq` once on CPU if applicable.
     pub fn from_raw_slice(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, isq: IsqMode) -> Result<Self> {
         if !ty.has_gpu_kernel() {
-            bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
+            // IQ2/IQ3/IQ1/Q1_0: no native dequant kernel yet; requantize to Q8_0 (near-lossless, fast kernels).
+            let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
+            return Ok(Self { ty: GgmlType::Q8_0, bytes: packed, n_in, n_out });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
             return Ok(Self { ty: target_ty, bytes: packed, n_in, n_out });
@@ -60,6 +62,25 @@ impl PreQuantizedHost {
     pub fn upload(&self, s: &Arc<CudaStream>) -> Result<QuantWeight> {
         Ok(QuantWeight { bytes: upload_padded(s, &self.bytes)?, ty: self.ty, n_in: self.n_in, n_out: self.n_out })
     }
+}
+
+/// Re-quantize `n_out` rows of `n_in` weights of a type without a GPU kernel (IQ1/IQ2/IQ3, `Q1_0`, `Q2_0`)
+/// to `Q8_0`. Costs ~8.5 bits/weight of VRAM (never BF16) and runs the tuned Q8_0 GEMV/GEMM/MoE kernels.
+pub fn requant_to_q8_0(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize) -> Result<Vec<u8>> {
+    if !n_in.is_multiple_of(32) {
+        bail!("cannot re-quantize {ty:?} with n_in {n_in} (not a multiple of 32)");
+    }
+    let row_src = ty.bytes_for(n_in as u64);
+    if raw.len() < row_src * n_out {
+        bail!("short tensor data for {ty:?} [{n_in}, {n_out}]");
+    }
+    let mut row = vec![0.0f32; n_in];
+    let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_in * n_out) as u64));
+    for r in 0..n_out {
+        ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row)?;
+        ops::quantize_q8_0(&row, &mut packed);
+    }
+    Ok(packed)
 }
 
 fn quantize_host_if_isq(
@@ -410,7 +431,8 @@ impl QuantWeight {
         isq: IsqMode,
     ) -> Result<Self> {
         if !ty.has_gpu_kernel() {
-            bail!("GGUF tensor type {:?} does not have a GPU kernel yet", ty);
+            let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
+            return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: GgmlType::Q8_0, n_in, n_out });
         }
         if let Some((target_ty, packed)) = quantize_host_if_isq(ty, raw, n_in, n_out, isq)? {
             return Ok(Self { bytes: upload_padded(stream, &packed)?, ty: target_ty, n_in, n_out });
@@ -588,6 +610,40 @@ mod tests {
             }
         }
         raw
+    }
+
+    /// Every GGUF type without a GPU kernel must requantize to Q8_0 within the Q8_0 rounding error of the
+    /// CPU dequant reference (so loading never errors and never expands to BF16/F32).
+    #[test]
+    fn no_kernel_types_requant_to_q8_0_matches_cpu_dequant() {
+        use GgmlType::*;
+        let (n_in, n_out) = (512usize, 3usize);
+        for ty in [IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1S, IQ1M, Q1_0, Q2_0] {
+            assert!(!ty.has_gpu_kernel(), "{ty:?} gained a GPU kernel; drop it from this list");
+            let raw = random_tensor(ty, n_in, n_out, 11 + ty as u64);
+            let packed = requant_to_q8_0(ty, &raw, n_in, n_out).unwrap();
+            assert_eq!(packed.len(), Q8_0.bytes_for((n_in * n_out) as u64), "{ty:?} size");
+            let (rb, qb) = (ty.bytes_for(n_in as u64), Q8_0.bytes_for(n_in as u64));
+            let (mut want, mut got) = (vec![0f32; n_in], vec![0f32; n_in]);
+            let mut checked = 0;
+            for r in 0..n_out {
+                ops::dequant_gguf_row(ty, &raw[r * rb..(r + 1) * rb], &mut want).unwrap();
+                ops::dequant_gguf_row(Q8_0, &packed[r * qb..(r + 1) * qb], &mut got).unwrap();
+                for (w, g) in want.chunks(32).zip(got.chunks(32)) {
+                    if w.iter().any(|v| !v.is_finite()) {
+                        continue;
+                    }
+                    let amax = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let tol = amax / 127.0 * 0.51 * 1.01 + 1e-6 + amax * 2e-3; // Q8_0 step/2 + f16 scale rounding
+                    for (a, b) in w.iter().zip(g) {
+                        assert!((a - b).abs() <= tol, "{ty:?}: {a} vs {b} (tol {tol})");
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "{ty:?}: no finite blocks sampled");
+        }
+        assert!(requant_to_q8_0(IQ2XXS, &[0u8; 66], 100, 1).is_err());
     }
 
     /// For every rank `g` of a `world`-way row split, the masked window shard dequantizes to the

@@ -353,6 +353,9 @@ pub struct InkKernels {
     moe_up_q: CudaFunction,
     moe_down_q: CudaFunction,
     moe_up_q8: CudaFunction,
+    /// `TLLM_INK_V1=1` selects the pre-round-4 kernels (attention merge, RMSNorm) for A/B runs.
+    v1: bool,
+    rms_norm2: CudaFunction,
     moe_down_q8: CudaFunction,
     moe_down_q_split: CudaFunction,
     moe_down_q8_split: CudaFunction,
@@ -367,6 +370,7 @@ pub struct InkKernels {
     /// Expert-grouped decode kernels (NVFP4): up+SiTU, down (per-pair rows), per-token sum.
     moe_up_g: CudaFunction,
     moe_down_g: CudaFunction,
+    moe_s: Option<(CudaFunction, CudaFunction)>,
     moe_sum: CudaFunction,
     gs: RefCell<GroupScratch>,
     attn_dec: CudaFunction,
@@ -448,6 +452,8 @@ impl InkKernels {
             moe_up_q: f("ink_moe_up_q_f32")?,
             moe_down_q: f("ink_moe_down_q_f32")?,
             moe_up_q8: f("ink_moe_up_q8_f32")?,
+            v1: std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1"),
+            rms_norm2: f("ink_rms_norm_f32")?,
             moe_down_q8: f("ink_moe_down_q8_f32")?,
             moe_down_q_split: f("ink_moe_down_q_split_f32")?,
             moe_down_q8_split: f("ink_moe_down_q8_split_f32")?,
@@ -459,9 +465,16 @@ impl InkKernels {
             qm: RefCell::new((s.alloc_zeros(16)?, s.alloc_zeros(1)?)),
             moe_up_g: f("ink_moe_up_g_f32")?,
             moe_down_g: f("ink_moe_down_g_f32")?,
+            moe_s: m80.as_ref().and_then(|m| {
+                Some((m.load_function("ink_moe_up_s_f32").ok()?, m.load_function("ink_moe_down_s_f32").ok()?))
+            }),
             moe_sum: f("ink_moe_sum_f32")?,
             attn_dec: f("ink_attn_dec_f32")?,
-            attn_merge: f("ink_attn_dec_merge_f32")?,
+            attn_merge: f(if std::env::var("TLLM_INK_V1").is_ok_and(|v| v == "1") {
+                "ink_attn_dec_merge_f32"
+            } else {
+                "ink_attn_dec_merge2_f32"
+            })?,
             attn_part: RefCell::new(s.alloc_zeros(1)?),
             no_dec: Cell::new(false),
             multi: (|| {
@@ -485,6 +498,27 @@ impl InkKernels {
                 y: s.alloc_zeros(1)?,
             }),
         })
+    }
+
+    /// RMSNorm over `n_rows` rows: single-barrier kernel, or the shared-memory-tree one under `TLLM_INK_V1=1`.
+    fn rms_norm(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        eps: f32,
+        n_rows: u32,
+        dim: u32,
+        k: &Kernels,
+    ) -> Result<()> {
+        if self.v1 {
+            return k.rms_norm(out, x, w, eps, n_rows, dim);
+        }
+        let mut lb = self.s.launch_builder(&self.rms_norm2);
+        lb.arg(out).arg(x).arg(w).arg(&eps).arg(&n_rows).arg(&dim);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(LaunchConfig { grid_dim: (n_rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        Ok(())
     }
 
     /// Depth-attention mix; `tab` = `n_q` output pointers then `n_blocks` block pointers.
@@ -747,6 +781,21 @@ impl InkKernels {
             && !std::env::var("TLLM_INK_NO_GROUP").is_ok_and(|v| v == "1")
     }
 
+    /// Whether the shared-memory staged grouped kernels apply (NVFP4 / Q8_0 experts; a 16-row tile must fit in 48 KB of
+    /// dynamic shared memory). Returns the tile bytes.
+    fn smem_tile(&self, ty: GgmlType, n_in: u32) -> Option<u32> {
+        let rb = match ty {
+            GgmlType::NVFP4 => n_in / 64 * 36,
+            GgmlType::Q8_0 => n_in / 32 * 34,
+            _ => return None,
+        };
+        (self.moe_s.is_some()
+            && n_in % 128 == 0
+            && rb * 16 <= 48 * 1024
+            && !std::env::var("TLLM_INK_NO_SMEM").is_ok_and(|v| v == "1"))
+        .then_some(rb * 16)
+    }
+
     /// Sort the `(token, expert)` pairs by expert (`moe_mmvq_align`) into the grouped scratch.
     fn group(&self, ids: &CudaSlice<u32>, pairs: u32, n_exp: u32) -> Result<()> {
         let mut g = self.gs.borrow_mut();
@@ -799,19 +848,34 @@ impl InkKernels {
             if self.grouped_ok(ex, n_in, pairs, top_k) {
                 self.group(ids, pairs, ex.w.len() as u32)?;
                 let g = self.gs.borrow();
-                let mut lb = self.s.launch_builder(&self.moe_up_g);
+                let smem_bytes = self.smem_tile(ex.ty(), n_in);
+                let smem = smem_bytes.is_some();
+                let mut lb = self.s.launch_builder(match &self.moe_s {
+                    Some(f) if smem => &f.0,
+                    _ => &self.moe_up_g,
+                });
                 lb.arg(mid).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
                 lb.arg(&g.n_active).arg(&ex.ptrs);
                 match &ex.scale_dev {
                     Some(sc) => lb.arg(sc),
                     None => lb.arg(&null),
                 };
-                lb.arg(&n_in).arg(&n_ff).arg(&top_k).arg(&ty).arg(&beta).arg(&lin_beta);
+                lb.arg(&n_in).arg(&n_ff);
+                lb.arg(&top_k).arg(&ty);
+                lb.arg(&beta).arg(&lin_beta);
                 let slots = pairs.min(ex.w.len() as u32);
-                let cfg = LaunchConfig {
-                    grid_dim: (n_ff.div_ceil(16), slots, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
+                let cfg = if smem {
+                    LaunchConfig {
+                        grid_dim: (n_ff.div_ceil(8), slots, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem_bytes.unwrap_or(0),
+                    }
+                } else {
+                    LaunchConfig {
+                        grid_dim: (n_ff.div_ceil(16), slots, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    }
                 };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
@@ -870,7 +934,12 @@ impl InkKernels {
                 self.group(ids, m * top_k, ex.w.len() as u32)?;
                 let mut g = self.gs.borrow_mut();
                 let g = &mut *g;
-                let mut lb = self.s.launch_builder(&self.moe_down_g);
+                let smem_bytes = self.smem_tile(ex.ty(), n_in);
+                let smem = smem_bytes.is_some();
+                let mut lb = self.s.launch_builder(match &self.moe_s {
+                    Some(f) if smem => &f.1,
+                    _ => &self.moe_down_g,
+                });
                 lb.arg(&mut g.y).arg(&q.0).arg(&q.1).arg(&g.sorted).arg(&g.offs).arg(&g.counts).arg(&g.active);
                 lb.arg(&g.n_active).arg(wts).arg(&ex.ptrs);
                 match &ex.scale_dev {
@@ -879,8 +948,15 @@ impl InkKernels {
                 };
                 lb.arg(&n_in).arg(&h).arg(&ty);
                 let slots = (m * top_k).min(ex.w.len() as u32);
-                let cfg =
-                    LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let cfg = if smem {
+                    LaunchConfig {
+                        grid_dim: (h.div_ceil(16), slots, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem_bytes.unwrap_or(0),
+                    }
+                } else {
+                    LaunchConfig { grid_dim: (h.div_ceil(32), slots, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
+                };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
                 unsafe { lb.launch(cfg) }?;
                 let mut lb = self.s.launch_builder(&self.moe_sum);
@@ -1279,19 +1355,7 @@ struct AttnDims {
 // Weights
 // ---------------------------------------------------------------------------------------------
 
-/// Re-quantize `n_out` rows of `n_in` weights of a type without a GPU kernel to `Q8_0`.
-pub fn requant_to_q8_0(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize) -> Result<Vec<u8>> {
-    ensure!(n_in.is_multiple_of(32), "cannot re-quantize {ty:?} with n_in {n_in} (not a multiple of 32)");
-    let row_src = ty.bytes_for(n_in as u64);
-    ensure!(raw.len() >= row_src * n_out, "short tensor data for {ty:?} [{n_in}, {n_out}]");
-    let mut row = vec![0.0f32; n_in];
-    let mut packed = Vec::with_capacity(GgmlType::Q8_0.bytes_for((n_in * n_out) as u64));
-    for r in 0..n_out {
-        ops::dequant_gguf_row(ty, &raw[r * row_src..(r + 1) * row_src], &mut row)?;
-        ops::quantize_q8_0(&row, &mut packed);
-    }
-    Ok(packed)
-}
+pub use crate::quant::requant_to_q8_0;
 
 fn qw_from_raw(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, s: &Arc<CudaStream>) -> Result<QuantWeight> {
     if ty.has_gpu_kernel() {
@@ -1299,6 +1363,37 @@ fn qw_from_raw(ty: GgmlType, raw: &[u8], n_in: usize, n_out: usize, s: &Arc<Cuda
     }
     let packed = requant_to_q8_0(ty, raw, n_in, n_out)?;
     QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
+}
+
+/// Re-quantize a device `Q8_0` weight to `Q4_K` (opt-in `TLLM_INK_DENSE_ISQ`); `None` when not applicable.
+fn q4k_from_q8(w: &QuantWeight, s: &Arc<CudaStream>) -> Result<Option<QuantWeight>> {
+    if w.ty != GgmlType::Q8_0 || !w.n_in.is_multiple_of(256) {
+        return Ok(None);
+    }
+    let row = (w.n_in / 32) * 34;
+    let host = s.clone_dtoh(&w.bytes)?;
+    ensure!(host.len() >= row * w.n_out, "short Q8_0 weight for Q4_K ISQ");
+    let mut vals = vec![0.0f32; w.n_in];
+    let mut packed = Vec::with_capacity(GgmlType::Q4K.bytes_for((w.n_in * w.n_out) as u64));
+    for r in 0..w.n_out {
+        ops::dequant_gguf_row(GgmlType::Q8_0, &host[r * row..(r + 1) * row], &mut vals)?;
+        ops::quantize_q4_k(&vals, &mut packed);
+    }
+    QuantWeight::from_raw_slice(GgmlType::Q4K, &packed, w.n_in, w.n_out, s, IsqMode::None).map(Some)
+}
+
+/// Small BF16 projections (attention sink / conv taps) as `Q8_0`, so they join the multi-segment decode GEMV
+/// instead of costing a generic-GEMV launch each (the HF loader already stores them this way).
+fn load_w_q8(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    let t = g.tensor(name)?;
+    let (n_in, n_out) = (t.dims[0] as usize, t.dims[1] as usize);
+    if t.ty == GgmlType::BF16 && n_in.is_multiple_of(32) && !std::env::var("TLLM_INK_SMALL_Q8").is_ok_and(|v| v == "0")
+    {
+        let packed = requant_to_q8_0(t.ty, g.tensor_bytes(t)?, n_in, n_out)?;
+        return QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
+            .with_context(|| format!("uploading {name}"));
+    }
+    load_w(g, s, name)
 }
 
 fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
@@ -1344,8 +1439,20 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> 
     if ty == t.ty {
         ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
     }
+    // Q5_K experts have no fast m=1 decode kernel (the grouped path is 2.5x slower than the direct Q8_0 one), and
+    // Q5_K -> Q8_0 is lossless in practice (finer grid): re-quantize them at load (`TLLM_INK_Q5K_Q8=0` keeps Q5_K).
+    let q5_to_q8 =
+        ty == GgmlType::Q5K && n_in.is_multiple_of(32) && !std::env::var("TLLM_INK_Q5K_Q8").is_ok_and(|v| v == "0");
     let w = (0..n_exp)
-        .map(|e| qw_from_raw(ty, &raw[e * per..(e + 1) * per], n_in, n_out, s))
+        .map(|e| {
+            let chunk = &raw[e * per..(e + 1) * per];
+            if q5_to_q8 {
+                let packed = requant_to_q8_0(ty, chunk, n_in, n_out)?;
+                QuantWeight::from_raw_slice(GgmlType::Q8_0, &packed, n_in, n_out, s, IsqMode::None)
+            } else {
+                qw_from_raw(ty, chunk, n_in, n_out, s)
+            }
+        })
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("uploading experts {name} ({ty:?})"))?;
     if let Some(sc) = &scale_host {
@@ -1897,10 +2004,14 @@ impl InklingBackend {
                 wv: w("attn_v.weight")?,
                 wo: w("attn_output.weight")?,
                 w_gate: w("attn_gate.weight")?,
-                sink_proj: w("attn_sink_proj.weight")?,
+                sink_proj: load_w_q8(&g, &s, &format!("{p}.attn_sink_proj.weight"))?,
                 rel: w("attn_rel.weight")?,
-                k_conv_proj: (!is_swa).then(|| w("attn_k_conv_proj.weight")).transpose()?,
-                v_conv_proj: (!is_swa).then(|| w("attn_v_conv_proj.weight")).transpose()?,
+                k_conv_proj: (!is_swa)
+                    .then(|| load_w_q8(&g, &s, &format!("{p}.attn_k_conv_proj.weight")))
+                    .transpose()?,
+                v_conv_proj: (!is_swa)
+                    .then(|| load_w_q8(&g, &s, &format!("{p}.attn_v_conv_proj.weight")))
+                    .transpose()?,
                 q_clip: v("attn_q_clip.weight")?,
                 rel_bias: v("attn_rel_bias.weight")?,
                 rel_clip: v("attn_rel_clip.weight")?,
@@ -2157,6 +2268,24 @@ impl InklingBackend {
         layers: Vec<InkLayer>,
         loops: Vec<InkLoop>,
     ) -> Result<Self> {
+        let (mut layers, mut lm_head) = (layers, lm_head);
+        // Opt-in lower-bit dense weights: `TLLM_INK_DENSE_ISQ=lm` -> lm_head as Q4_K, `all` -> also the attention
+        // projections (q/k/v/o/gate). Quality-affecting; off by default.
+        let isq = std::env::var("TLLM_INK_DENSE_ISQ").unwrap_or_default();
+        if isq == "lm" || isq == "all" {
+            if let Some(n) = lm_head.as_ref().map(|w| q4k_from_q8(w, &s)).transpose()?.flatten() {
+                lm_head = Some(n);
+            }
+        }
+        if isq == "all" {
+            for l in layers.iter_mut() {
+                for w in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate] {
+                    if let Some(n) = q4k_from_q8(w, &s)? {
+                        *w = n;
+                    }
+                }
+            }
+        }
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();
         let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
@@ -2571,14 +2700,35 @@ impl InklingBackend {
     fn norm(&self, b: &Batch, x: &CudaSlice<f32>, w: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let h = self.cfg.hidden;
         let mut out = self.buf(h)?;
-        self.k.rms_norm(&mut out, x, w, self.cfg.eps, b.m as u32, h as u32)?;
+        self.ik.rms_norm(&mut out, x, w, self.cfg.eps, b.m as u32, h as u32, &self.k)?;
         Ok(out)
     }
 
     fn proj(&self, b: &Batch, w: &QuantWeight, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
         let mut out = self.buf(w.n_out)?;
-        w.matmul(&self.k, &mut out, x, None, b.m as u32)?;
+        self.matmul_w(w, &mut out, x, b.m)?;
         Ok(out)
+    }
+
+    /// `y = W x`; single-row decode of K-quant weights (opt-in `TLLM_INK_DENSE_ISQ`) quantizes `x` to int8 once
+    /// and uses the `dp4a` mmvq kernel (the activation-less fallback is ~5x slower).
+    fn matmul_w(&self, w: &QuantWeight, y: &mut CudaSlice<f32>, x: &CudaSlice<f32>, m: usize) -> Result<()> {
+        if m == 1 && w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && w.n_in / 32 * 40 <= ACT_CAP {
+            let mut acts = self.ik.acts.borrow_mut();
+            let nb = (w.n_in / 32) as u32;
+            let mut lb = self.s.launch_builder(&self.ik.quant_act);
+            lb.arg(&mut acts[2]).arg(x).arg(&nb);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: (nb.div_ceil(8), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+            return w.matmul(&self.k, y, x, Some(&acts[2]), 1);
+        }
+        w.matmul(&self.k, y, x, None, m as u32)
     }
 
     /// Routed experts of one layer; returns `[m, hidden]` (before the FFN post-conv).
@@ -3157,7 +3307,7 @@ impl InklingBackend {
         let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
         self.k.rms_norm(&mut normed, &sel, &self.output_norm, self.cfg.eps, n as u32, h as u32)?;
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
-        self.lm_head.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, n)?;
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (n * v) as u32)?;
         }
@@ -3433,7 +3583,7 @@ impl InklingBackend {
         let mut normed = d.normed.borrow_mut();
         let mut logits = d.logits.borrow_mut();
         self.k.rms_norm(&mut normed, &mixed, &self.output_norm, self.cfg.eps, bucket as u32, h as u32)?;
-        self.lm_head.as_ref().unwrap_or(&self.token_embd).matmul(&self.k, &mut logits, &normed, None, bucket as u32)?;
+        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, bucket)?;
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (bucket * v) as u32)?;
         }
@@ -4280,8 +4430,8 @@ mod tests {
             let hp: Vec<u64> = w.iter().map(|q| q.bytes.device_ptr(&s).0).collect();
             ExpertSet { ptrs: s.clone_htod(&hp).unwrap(), scale_dev: None, scale_host: None, w }
         };
-        ik.reserve_q(16 * h, 16 * top_k * n_ff).unwrap();
-        ik.reserve_g(16 * top_k, h).unwrap();
+        ik.reserve_q(32 * h, 32 * top_k * n_ff).unwrap();
+        ik.reserve_g(32 * top_k, h).unwrap();
         let gu = mkset(2 * n_ff, h, &mut rnd);
         let dn = mkset(h, n_ff, &mut rnd);
         let timeit = |name: &str, bytes: f64, f: &mut dyn FnMut(usize)| {
@@ -4301,9 +4451,19 @@ mod tests {
             let us = e0.elapsed_ms(&e1).unwrap() as f64 * 1000.0 / n as f64;
             eprintln!("BENCH {name:<34} {us:8.1} us  {:6.0} GB/s", bytes / us / 1e3);
         };
-        for m in [1usize, 16] {
+        for m in [1usize, 4, 16, 32] {
             let pairs = m * top_k;
-            let ids_h: Vec<u32> = (0..pairs).map(|_| rnd() % n_exp as u32).collect();
+            let mut ids_h: Vec<u32> = Vec::with_capacity(pairs);
+            for _ in 0..m {
+                let mut row: Vec<u32> = Vec::new();
+                while row.len() < top_k {
+                    let e = rnd() % n_exp as u32;
+                    if !row.contains(&e) {
+                        row.push(e);
+                    }
+                }
+                ids_h.extend(row);
+            }
             let ids = s.clone_htod(&ids_h).unwrap();
             let wts = s.clone_htod(&vec![0.125f32; pairs]).unwrap();
             let x = s.clone_htod(&(0..m * h).map(|i| (i % 7) as f32 * 0.1).collect::<Vec<f32>>()).unwrap();

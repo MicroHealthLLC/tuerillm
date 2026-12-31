@@ -6,6 +6,7 @@
 
 mod arch_fix;
 pub mod backend;
+pub mod bench;
 pub mod config;
 pub mod cpu;
 pub mod device;
@@ -14,6 +15,7 @@ pub mod expert_arena;
 #[doc(hidden)]
 pub mod expert_predict;
 pub(crate) mod file_views;
+pub(crate) mod gemm_shaders;
 pub(crate) mod gpu_decode;
 pub(crate) mod gpu_dsv4;
 mod gpu_dsv4_shaders;
@@ -46,8 +48,8 @@ pub use cpu::{
     ExpertLruCache, MoeTraceRec, TensorPlacement, Tier, TieredBudget, TieredPlan,
 };
 pub use device::{
-    apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, probe_adapters, select_best_adapter,
-    GpuVendor, WgpuAdapterInfo, WgpuBackendKind, WgpuDeviceKind,
+    apple_silicon_bandwidth_gbs, estimate_bandwidth_gbs, estimate_vram_bytes, open_bench_device, probe_adapters,
+    select_best_adapter, GpuVendor, WgpuAdapterInfo, WgpuBackendKind, WgpuDeviceKind,
 };
 
 /// Load the best available Desktop Mode backend for a GGUF model:

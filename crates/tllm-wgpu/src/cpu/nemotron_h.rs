@@ -150,6 +150,7 @@ pub(super) fn load_layer(
                 wo: HostWeight::load(gguf, &format!("{p}.attn_output.weight"), plan)?,
                 bo: load_opt_f32_vec(gguf, &format!("{p}.attn_output.bias"))?,
                 vres_blend: None,
+                mimo: None,
             });
             Ok((layer, n_kv * cfg.head_dim, None, 0))
         }
