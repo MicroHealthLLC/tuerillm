@@ -429,7 +429,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 /// `qkv` is the conv output with the (L2-normalized) blocks at `q_off`, `k_off` (+ `s * nk * dk`) and `v_off`
 /// (+ `s * nv * dv`) of each `qkv_stride` row (Qwen3.5: `[q | k | v]`, `m = 1`; Dory2.0: `[v_0..v_{m-1} | k_0.. | q]`).
 /// `beta` rows are `beta_stride` apart with step `s` at `s * nv`. Value head `n` reads key head
-/// `min(n / (nv / nk), nk - 1)` (the CPU reference grouping). With `ck_on`, the state after token `t` is written to
+/// `min(n / (nv / nk), nk - 1)` (grouped; Dory2.0) or, with `ck_on` bit 1, `n % nk` (tiled; Qwen3.5/3.6, as llama.cpp). With `ck_on`, the state after token `t` is written to
 /// checkpoint slot `t + 1`.
 pub const DN_STEP_WGSL: &str = r#"
 struct Params {
@@ -471,7 +471,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lidv
     let rg = lid >> 5u;
     let j = (wg.x % tiles) * 32u + lc;
     let group = max(p.nv / p.nk, 1u);
-    let kh = min(n / group, p.nk - 1u);
+    let kh = select(min(n / group, p.nk - 1u), n % p.nk, (p.ck_on & 2u) != 0u);
     let rows = dk / 4u;
     let r0 = rg * rows;
     let sbase = n * dk * dv;
@@ -521,7 +521,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lidv
         if (rg == 0u) {
             o[t * p.nv * dv + n * dv + j] = ro[lc] + ro[32u + lc] + ro[64u + lc] + ro[96u + lc];
         }
-        if (p.ck_on != 0u) {
+        if ((p.ck_on & 1u) != 0u) {
             for (var i: u32 = 0u; i < rows; i = i + 1u) {
                 ck[(t + 1u) * total + sbase + (r0 + i) * dv + j] = st[i];
             }
@@ -3569,7 +3569,8 @@ impl GpuDecoder {
                                 nv: nv as u32,
                                 n_tok: m as u32,
                                 qkv_stride: qkv_dim as u32,
-                                ck_on: u32::from(ck_s.is_some()),
+                                // bit 0: write checkpoints; bit 1: tiled value-head order (Qwen3.5/3.6 GGUF), else grouped (Dory2.0).
+                                ck_on: u32::from(ck_s.is_some()) | if dp.is_none() { 2 } else { 0 },
                                 m: mh as u32,
                                 q_off: q_off as u32,
                                 k_off: k_off as u32,

@@ -2420,6 +2420,43 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// The resident graph pairs value heads with key heads tiled (`v % nk`), as llama.cpp's GGUF layout requires
+    /// (see `cpu::tests::qwen35_value_heads_pair_with_key_heads_tiled`): the GPU on a `nk = 2 < nv = 4` model must match
+    /// the CPU on the same model with key heads repeated to `nk == nv`, across prefill and decode.
+    #[test]
+    fn resident_qwen35_pairs_value_heads_with_key_heads_tiled() {
+        if crate::device::probe_adapters().is_empty() {
+            return;
+        }
+        let path = crate::cpu::tests::build_synthetic_qwen35_gguf_ex(32, "gpu-tiled", false);
+        let ref_path = crate::cpu::tests::build_synthetic_qwen35_gguf_ex(32, "gpu-tiled-ref", true);
+        let budget =
+            TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&ref_path, budget).unwrap();
+        let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
+        assert!(gpu.decoder.is_some(), "qwen35 must use the resident GPU graph");
+        let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
+            seq: 1,
+            tokens,
+            start_pos,
+            block_table: vec![0],
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        let c = cpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+        let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
+        let (cos, top) = logits_agree(&c[0], &g[0]);
+        assert!(cos >= 0.9999 && top, "prefill: cosine {cos}");
+        for (pos, tok) in (4usize..).zip([2u32, 9, 4]) {
+            let c = cpu.forward(&[item(vec![tok], pos)]).unwrap();
+            let g = gpu.forward(&[item(vec![tok], pos)]).unwrap();
+            let (cos, top) = logits_agree(&c[0], &g[0]);
+            assert!(cos >= 0.9999 && top, "decode pos {pos}: cosine {cos}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        std::fs::remove_dir_all(ref_path.parent().unwrap()).ok();
+    }
+
     /// Nemotron-H under shrinking VRAM budgets (experts spill to the CPU tier): every budget that still
     /// loads must match the CPU reference.
     #[test]
