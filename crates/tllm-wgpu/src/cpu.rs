@@ -385,7 +385,20 @@ pub fn plan_tiered_placement(
         let n_moe_layers = layer_ids.len() as u64;
         let rem_vram = budget.vram_bytes.saturating_sub(vram_used);
         let rem_ram = budget.ram_bytes.saturating_sub(ram_used);
-        let per_layer_vram = rem_vram / n_moe_layers.max(1);
+        // Every GPU-eligible expert byte of every layer: when that fits the remaining VRAM the even per-layer split
+        // below must not strand the headroom of light layers while a heavy mixed-quant layer (Q5_K/Q6_K down banks) is
+        // cut short and then streams through the arena (Qwen3.6-35B-A3B-UD-Q4_K_XL in 23 GiB lost half its decode speed).
+        let gpu_need: u64 = moe_layers
+            .values()
+            .flat_map(|ts| ts.iter())
+            .filter(|(_, bytes, ne, ty)| {
+                budget.vram_bytes > 0
+                    && crate::shaders::has_wgsl_matvec(*ty)
+                    && bytes / (*ne).max(1) as u64 <= max_single_gpu_buffer
+            })
+            .map(|(_, bytes, _, _)| *bytes)
+            .sum();
+        let per_layer_vram = if gpu_need <= rem_vram { u64::MAX } else { rem_vram / n_moe_layers.max(1) };
         let per_layer_ram = rem_ram / n_moe_layers.max(1);
 
         for lid in layer_ids {
