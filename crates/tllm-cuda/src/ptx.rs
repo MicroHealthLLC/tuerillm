@@ -2940,6 +2940,57 @@ impl Kernels {
         Ok(true)
     }
 
+    /// `y[m, n_out] = act[m, n_in] . W^T` for any `m >= 1` on a native-format weight with an `mmvq` kernel: the rows
+    /// run in groups of up to 8 columns, each group one weight pass (llama.cpp `mmvq` `ncols_dst`). Unlike
+    /// [`Self::gemv_mmvq`] this ignores the legacy-type opt-in: the caller asks for the int8-activation kernel by
+    /// name (batched concurrent decode, where the older per-row kernels read every weight `m` times).
+    /// `act` holds `m` rows of `n_in / 32` `ActQ8` blocks. `Ok(false)` when `(ty, n_in)` has no such kernel.
+    pub fn gemm_mmvq_rows(
+        &self,
+        y: &mut CudaSlice<f32>,
+        w: &CudaSlice<u8>,
+        act: &CudaSlice<u8>,
+        m: u32,
+        n_in: u32,
+        n_out: u32,
+        ty: tllm_gguf::GgmlType,
+    ) -> Result<bool> {
+        let Some(q) = self.mmvq.as_ref() else { return Ok(false) };
+        let Some(idx) = MMVQ_TYPES.iter().position(|(t, _, qk)| *t == ty && n_in.is_multiple_of(*qk)) else {
+            return Ok(false);
+        };
+        let row_act = n_in as usize / 32 * 40;
+        if m == 0 || act.len() < m as usize * row_act {
+            return Ok(false);
+        }
+        let aligned = {
+            let (p, _g) = cudarc::driver::DevicePtr::device_ptr(w, &self.stream);
+            p % 4 == 0
+        };
+        if !aligned {
+            return Ok(false);
+        }
+        let mut c0 = 0u32;
+        while c0 < m {
+            let cm = (m - c0).min(8);
+            let func = &q.dense[idx][match cm {
+                1 => 0,
+                2 => 1,
+                3 | 4 => 2,
+                _ => 3,
+            }];
+            let cfg = LaunchConfig { grid_dim: (n_out.max(1), 1, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 };
+            let mut yv = y.slice_mut(c0 as usize * n_out as usize..(c0 + cm) as usize * n_out as usize);
+            let av = act.slice(c0 as usize * row_act..(c0 + cm) as usize * row_act);
+            let mut lb = self.stream.launch_builder(func);
+            lb.arg(&mut yv).arg(w).arg(&av).arg(&cm).arg(&n_in).arg(&n_out);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI via cudarc (dims/buffers validated by caller)
+            unsafe { lb.launch(cfg) }?;
+            c0 += cm;
+        }
+        Ok(true)
+    }
+
     /// FP8 E4M3 GEMV for `1 <= m <= 4` f32 activation rows; `Ok(false)` when ineligible.
     pub fn gemv_fp8(
         &self,

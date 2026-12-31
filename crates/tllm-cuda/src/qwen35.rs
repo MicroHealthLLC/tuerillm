@@ -837,6 +837,9 @@ pub struct Qwen35Backend {
     pf_min: usize,
     /// smallest concurrent-decode batch served by one batched step (`TLLM_Q35_BATCH_MIN`; 0 = lanes only)
     batch_min: usize,
+    rs: Vec<Arc<CudaStream>>,
+    /// set while a batched decode step runs: every `ActQ8` buffer holds valid int8 rows for all `m` rows
+    batch_acts: std::cell::Cell<bool>,
     bb: std::cell::RefCell<Option<BatchBufs>>,
     group_min: usize,
     mma16_min: usize,
@@ -889,6 +892,7 @@ impl Qwen35Backend {
             Err(_) => ctx.default_stream(),
         };
         let s2 = ctx.new_stream()?;
+        let ctx_rs = ctx.clone();
         let mut k = Kernels::load(&ctx)?;
         k.set_stream(s.clone());
         let qk = Q35Kernels::load(&s)?;
@@ -934,6 +938,8 @@ impl Qwen35Backend {
             lanes: Vec::new(),
             next_lane: 0,
             batch_min: std::env::var("TLLM_Q35_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            rs: (0..8).map(|_| ctx_rs.new_stream()).collect::<std::result::Result<Vec<_>, _>>()?,
+            batch_acts: std::cell::Cell::new(false),
             bb: Default::default(),
             group_min: std::env::var("TLLM_Q35_GROUP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             mma16_min: std::env::var("TLLM_Q35_MMA16_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
@@ -1089,7 +1095,16 @@ impl Qwen35Backend {
         act: &CudaSlice<u8>,
         m: usize,
     ) -> Result<()> {
-        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        let a = if (m == 1 || self.batch_acts.get()) && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        // batched concurrent decode: K-quant weights through the multi-column int8 `mmvq` kernels (one weight pass per
+        // 8 rows) instead of the generic dequantizing GEMM
+        if m > 1 && self.batch_acts.get() && m <= 64 && w.out_scale == 1.0 {
+            if let Some(a) = a {
+                if self.k.gemm_mmvq_rows(y, &w.bytes, a, m as u32, w.n_in as u32, w.n_out as u32, w.ty)? {
+                    return Ok(());
+                }
+            }
+        }
         w.matmul(&self.k, y, x, a, m as u32)
     }
 
@@ -1305,8 +1320,8 @@ impl Qwen35Backend {
             // SAFETY: buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1((nff.div_ceil(256), m as u32), 256)) }?;
         }
-        if m == 1 {
-            self.quant(&mut sc.a_dm, &sc.dm, self.cfg.n_ff_dense)?;
+        if m == 1 || self.batch_acts.get() {
+            self.quant(&mut sc.a_dm, &sc.dm, m * self.cfg.n_ff_dense)?;
         }
         self.mm(&w.down, &mut sc.blk, &sc.dm, &sc.a_dm, m)?;
         self.mark("dense_ffn");
@@ -1424,10 +1439,7 @@ impl Qwen35Backend {
         }
         self.mark("k_route");
         let grp_ty = |t: GgmlType| {
-            matches!(
-                t,
-                GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
-            )
+            matches!(t, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
         };
         let grouped = m >= self.group_min
             && grp_ty(w.gate.ty)
@@ -1466,8 +1478,8 @@ impl Qwen35Backend {
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((nsh.div_ceil(256), m as u32), 256)) }?;
             }
-            if m == 1 {
-                self.quant(&mut sc.a_shm, &sc.shm, c.n_ff_shared)?;
+            if m == 1 || self.batch_acts.get() {
+                self.quant(&mut sc.a_shm, &sc.shm, m * c.n_ff_shared)?;
             }
             self.mm(&sh.down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
         }
@@ -2003,12 +2015,26 @@ impl Qwen35Backend {
         Ok(res.into_iter().map(|o| o.expect("decode result")).collect())
     }
 
-
     // -------------------------------------------------------------------------------------------------------------
     // Batched concurrent decode: one row per sequence. Everything that reads weights (projections, the grouped MoE,
     // the shared expert, the LM head) runs once over all rows; only the per-sequence state kernels (conv / GDN scan /
     // KV attention) run per row on row views of the shared scratch.
     // -------------------------------------------------------------------------------------------------------------
+
+    /// Side streams run the per-row state kernels of a batched step concurrently (tiny single-block launches).
+    fn fork_rows(&self) -> Result<()> {
+        for r in &self.rs {
+            r.join(&self.s)?;
+        }
+        Ok(())
+    }
+
+    fn join_rows(&self) -> Result<()> {
+        for r in &self.rs {
+            self.s.join(r)?;
+        }
+        Ok(())
+    }
 
     fn run_gdn_b(&self, sc: &mut Scratch, w: &GdnW, sts: &mut [SeqState], gi: usize, n: usize) -> Result<()> {
         let c = &self.cfg;
@@ -2023,12 +2049,14 @@ impl Qwen35Backend {
         let blocked = u32::from(c.blocked_heads);
         let (qkv_n, ba_n) = (w.qkv.n_out, w.ba.n_out);
         let av = vd / 32 * 40;
+        self.fork_rows()?;
         for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let sr = &self.rs[r % self.rs.len()];
             let gs = &mut st.gdn[gi];
             {
                 let mut co = sc.conv_out.slice_mut(r * cd as usize..(r + 1) * cd as usize);
                 let qv = sc.qkv.slice(r * qkv_n..(r + 1) * qkv_n);
-                let mut lb = self.s.launch_builder(&self.qk.gdn_conv);
+                let mut lb = sr.launch_builder(&self.qk.gdn_conv);
                 lb.arg(&mut co).arg(&qv).arg(&w.conv).arg(&mut gs.conv).arg(&cd).arg(&kk).arg(&cd).arg(&one);
                 // SAFETY: row views of buffers sized for `rows >= n`.
                 unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
@@ -2039,7 +2067,7 @@ impl Qwen35Backend {
                 let co = sc.conv_out.slice(r * cd as usize..(r + 1) * cd as usize);
                 let ba = sc.ba.slice(r * ba_n..(r + 1) * ba_n);
                 let z = sc.z.slice(r * vd..(r + 1) * vd);
-                let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
+                let mut lb = sr.launch_builder(&self.qk.gdn_scan);
                 lb.arg(&mut yn).arg(&mut a_v).arg(&co).arg(&ba).arg(&w.a_neg).arg(&w.dt);
                 lb.arg(&mut gs.s).arg(&z).arg(&w.norm);
                 lb.arg(&one).arg(&nk).arg(&nv).arg(&qs).arg(&bs).arg(&zs).arg(&zo).arg(&eps).arg(&blocked);
@@ -2047,6 +2075,7 @@ impl Qwen35Backend {
                 unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
             }
         }
+        self.join_rows()?;
         self.mark("b_gdn_core");
         self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, n)?;
         self.mark("b_gdn_out");
@@ -2059,12 +2088,14 @@ impl Qwen35Backend {
         let qn = w.in_proj.n_out;
         self.mm(&w.in_proj, &mut sc.qkv, &sc.xn, &sc.a_xn, n)?;
         let null = 0u64;
+        self.fork_rows()?;
         for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let sr = &self.rs[r % self.rs.len()];
             let gs = &mut st.gdn[gi];
             let qv = sc.qkv.slice(r * qn..(r + 1) * qn);
             {
                 let mut yn = sc.yn.slice_mut(r * c.hidden..(r + 1) * c.hidden);
-                let mut lb = self.s.launch_builder(&self.qk.l2_conv);
+                let mut lb = sr.launch_builder(&self.qk.l2_conv);
                 lb.arg(&mut yn).arg(&qv).arg(&w.conv);
                 match &w.bias {
                     Some(b) => lb.arg(b),
@@ -2075,12 +2106,14 @@ impl Qwen35Backend {
                 unsafe { lb.launch(cfg1((h.div_ceil(256), 1), 256)) }?;
             }
             {
-                let mut lb = self.s.launch_builder(&self.qk.l2_conv_state);
+                let mut lb = sr.launch_builder(&self.qk.l2_conv_state);
                 lb.arg(&mut gs.conv).arg(&qv).arg(&one).arg(&h).arg(&lc);
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((h.div_ceil(256), 1), 256)) }?;
             }
         }
+        self.join_rows()?;
+        self.quant(&mut sc.a_v, &sc.yn, n * c.hidden)?;
         self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, n)?;
         Ok(())
     }
@@ -2103,7 +2136,9 @@ impl Qwen35Backend {
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let (qf_n, kp_n, vp_n, qo_n) = (w.q.n_out, w.k.n_out, w.v.n_out, c.n_heads * c.head_dim);
         let (null, n_sel, row0) = (0u64, 0u32, 0u32);
+        self.fork_rows()?;
         for (r, st) in sts.iter_mut().enumerate().take(n) {
+            let sr = &self.rs[r % self.rs.len()];
             let kv = &mut st.kv[ai];
             let dp = bb.dpos.slice(r..r + 1);
             let mut qo = sc.qout.slice_mut(r * qo_n..(r + 1) * qo_n);
@@ -2112,7 +2147,7 @@ impl Qwen35Backend {
             let vp = sc.vproj.slice(r * vp_n..(r + 1) * vp_n);
             let cs = sc.cs.slice(r * c.rot..(r + 1) * c.rot);
             {
-                let mut lb = self.s.launch_builder(if c.plain { &self.qk.l2_attn_prep } else { &self.qk.attn_prep });
+                let mut lb = sr.launch_builder(if c.plain { &self.qk.l2_attn_prep } else { &self.qk.attn_prep });
                 lb.arg(&mut qo).arg(&mut kv.k).arg(&mut kv.v).arg(&qf).arg(&kp).arg(&vp);
                 lb.arg(&w.q_norm).arg(&w.k_norm).arg(&cs).arg(&dp).arg(&nh).arg(&nkv).arg(&hd).arg(&rotu).arg(&eps);
                 let blk = if c.plain { hd } else { 256 };
@@ -2121,18 +2156,19 @@ impl Qwen35Backend {
             }
             let mut ao = sc.aout.slice_mut(r * qo_n..(r + 1) * qo_n);
             if c.plain {
-                let mut lb = self.s.launch_builder(&self.qk.l2_attn);
+                let mut lb = sr.launch_builder(&self.qk.l2_attn);
                 lb.arg(&mut ao).arg(&mut qo).arg(&kv.k).arg(&kv.v).arg(&dp).arg(&nh).arg(&nkv).arg(&hd).arg(&scale);
                 // SAFETY: as above; one block per head.
                 unsafe { lb.launch(cfg1((1, nh), 128)) }?;
             } else {
-                let mut lb = self.s.launch_builder(&self.qk.attn);
+                let mut lb = sr.launch_builder(&self.qk.attn);
                 lb.arg(&mut ao).arg(&mut qo).arg(&qf).arg(&kv.k).arg(&kv.v).arg(&null).arg(&n_sel);
                 lb.arg(&dp).arg(&row0).arg(&nh).arg(&nkv).arg(&scale);
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((1, nh), 128)) }?;
             }
         }
+        self.join_rows()?;
         self.mark("b_attn_core");
         self.quant(&mut sc.a_v, &sc.aout, n * qo_n)?;
         self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, n)?;
@@ -2252,7 +2288,10 @@ impl Qwen35Backend {
             self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
             let pos: Vec<u32> = items.iter().map(|it| it.start_pos as u32).collect();
             self.s.memcpy_htod(&pos, &mut bb.dpos.slice_mut(0..n))?;
-            self.device_step_batch(&mut sc, bb, sts, n)?;
+            self.batch_acts.set(true);
+            let st = self.device_step_batch(&mut sc, bb, sts, n);
+            self.batch_acts.set(false);
+            st?;
             let v = c.vocab as u32;
             let any_greedy = wants.iter().any(|w| matches!(w, Want::Greedy));
             let any_sample = wants.iter().any(|w| matches!(w, Want::Sample(_))) && self.k.has_sample_candidates();
@@ -2600,6 +2639,7 @@ mod tests {
                 nexts[i] = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
             }
             let mut pos = 32;
+            be.prof_report();
             let mut t0 = std::time::Instant::now();
             let mut user0 = vec![];
             for step in 0..72 {
@@ -2620,6 +2660,7 @@ mod tests {
             // user 0 runs the same prompt as the single-stream pass above: its greedy tokens must be identical
             assert_eq!(&user0[..], &single_toks[..user0.len()], "concurrent decode diverged from single-stream decode");
             let el = t0.elapsed().as_secs_f64();
+            be.prof_report();
             eprintln!("BENCH {n}u aggregate {:.1} tok/s ({:.1} per user)", 64.0 * n as f64 / el, 64.0 / el);
             for sq in seqs {
                 be.release(sq);
