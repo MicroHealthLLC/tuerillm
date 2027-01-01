@@ -305,6 +305,10 @@ pub struct ModelSpec {
     pub weight_bytes: u64,
     /// Bytes of routed-expert weights (offloadable tier).
     pub routed_expert_bytes: u64,
+    /// Bytes of host-resident tables kept in RAM rather than VRAM (e.g. Qwen4's n-gram PLE table
+    /// and host-gathered token embeddings).
+    #[serde(default)]
+    pub host_table_bytes: u64,
     /// Bytes read from memory to produce one token (dense part + active experts).
     pub active_bytes_per_token: u64,
     /// Lowest-precision weight type present, e.g. "Q8_0".
@@ -365,7 +369,9 @@ impl ModelSpec {
                 None => vec![0; n],
             }
         };
-        let n_layers = u("block_count").unwrap_or(0) as usize;
+        let block_count = u("block_count").unwrap_or(0) as usize;
+        let nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = if arch == Arch::Qwen4 { block_count.saturating_sub(nextn) } else { block_count };
         let hidden = u("embedding_length").unwrap_or(0) as u32;
         let n_heads = match g.arch_key("attention.head_count") {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
@@ -437,6 +443,33 @@ impl ModelSpec {
             let conv_dim = 2 * n_k * ssm_state + ssm_inner;
             ssm_heads * ssm_state * head_v * 4 + (conv - 1) * conv_dim * 4
         };
+        // Gated DeltaNet (Qwen4): reads `ssm.group_count`, `ssm.time_step_rank`, `ssm.state_size`,
+        // `ssm.conv_kernel` directly (no `ssm.inner_size` required).
+        let qwen4_recurrent: Vec<bool> = if arch == Arch::Qwen4 {
+            match g.arch_key("attention.recurrent_layers") {
+                Some(Value::Array(a)) if a.len() >= n_layers => {
+                    a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
+                }
+                _ => (0..n_layers).map(|i| (i + 1) % qwen35_interval != 0).collect(),
+            }
+        } else {
+            vec![]
+        };
+        let qwen4_state = {
+            let n_k = u("ssm.group_count").unwrap_or(0);
+            let n_v = u("ssm.time_step_rank").unwrap_or(0);
+            let dk = u("ssm.state_size").unwrap_or(0);
+            let val_dim = n_v * dk;
+            let conv_dim = 2 * n_k * dk + val_dim;
+            n_v * dk * dk * 4 + conv.saturating_sub(1) * conv_dim * 4
+        };
+        let qwen4_idx_ratio = if arch == Arch::Qwen4 {
+            per_layer("attention.compress_ratios", n_layers).into_iter().find(|&r| r > 0).unwrap_or(4)
+        } else {
+            4
+        };
+        // Qwen4 stores raw indexer keys `[cap, idx_dim]` f32 and pooled `[cap/ratio, idx_dim]` f32.
+        let qwen4_idx_bytes = indexer_dim * 4 + (indexer_dim * 4) / qwen4_idx_ratio.max(1) as u32;
         // LFM2 gated short conv: f32 history `[l_cache-1, hidden]`.
         let lfm2_state = u("shortconv.l_cache").unwrap_or(3).saturating_sub(1) * hidden as u64 * 4;
         let mut layers = Vec::with_capacity(n_layers);
@@ -478,10 +511,14 @@ impl ModelSpec {
             let nemotron_h = arch == Arch::NemotronH;
             // Qwen3.5 / 3.6 / Next: every `full_attention_interval`-th layer is full attention, the rest Gated DeltaNet.
             let qwen35_linear = arch == Arch::Qwen35 && (i + 1) % qwen35_interval != 0;
+            // Qwen4: 3:1 Gated DeltaNet : QSA sparse attention, per `attention.recurrent_layers`.
+            let qwen4_linear = arch == Arch::Qwen4 && qwen4_recurrent.get(i).copied().unwrap_or(false);
             // LFM2: `head_count_kv == 0` marks a gated short-conv layer.
             let lfm2_conv = arch == Arch::Lfm2 && kv_heads[i] == 0;
             let mixer = if qwen35_linear {
                 Mixer::Linear { state_bytes: qwen35_state }
+            } else if qwen4_linear {
+                Mixer::Linear { state_bytes: qwen4_state }
             } else if lfm2_conv {
                 Mixer::Linear { state_bytes: lfm2_state }
             } else if nemotron_h && kv_heads[i] == 0 {
@@ -522,8 +559,14 @@ impl ModelSpec {
                         .max(1) as u32,
                     head_dim: if arch == Arch::Gemma4 && is_swa { head_dim_swa } else { head_dim },
                     window: if is_swa { window } else { None },
-                    sparse_topk: if arch == Arch::NemoChonk { topk } else { None },
-                    indexer_dim: if arch == Arch::NemoChonk { indexer_dim } else { 0 },
+                    sparse_topk: if matches!(arch, Arch::NemoChonk | Arch::Qwen4) { topk } else { None },
+                    indexer_dim: if arch == Arch::NemoChonk {
+                        indexer_dim
+                    } else if arch == Arch::Qwen4 {
+                        qwen4_idx_bytes
+                    } else {
+                        0
+                    },
                     shares_kv: arch == Arch::Gemma4 && i >= own_kv_layers,
                 }
             };
@@ -549,8 +592,11 @@ impl ModelSpec {
             shared: u("expert_shared_count").unwrap_or(0) as u32,
         });
 
+        let has_output_weight = g.has_tensor("output.weight");
+        let embd_on_host = matches!(arch, Arch::Qwen4 | Arch::Qwen35) && has_output_weight;
         let mut weight_bytes = 0u64;
         let mut routed = 0u64;
+        let mut host_table = 0u64;
         let mut embd = 0u64;
         let mut types = std::collections::BTreeSet::new();
         let mut low = std::collections::BTreeSet::new();
@@ -559,6 +605,10 @@ impl ModelSpec {
             weight_bytes += b;
             if t.name.contains("_exps") {
                 routed += b;
+            } else if (arch == Arch::Qwen4 && t.name == "per_layer_token_embd.weight")
+                || (embd_on_host && t.name == "token_embd.weight")
+            {
+                host_table += b;
             }
             if t.name == "token_embd.weight" {
                 embd = b;
@@ -575,7 +625,12 @@ impl ModelSpec {
             .unwrap_or(0) as u32;
         let active_experts = moe.as_ref().map_or(0.0, |m| m.used as f64 / m.experts.max(1) as f64);
         let embd_row = if vocab > 0 { embd / vocab as u64 } else { 0 };
-        let active = (weight_bytes - routed - embd + embd_row) as f64 + routed as f64 * active_experts;
+        let vram_dense = weight_bytes.saturating_sub(routed).saturating_sub(host_table);
+        let active = if embd_on_host {
+            vram_dense as f64 + embd_row as f64 + routed as f64 * active_experts
+        } else {
+            (vram_dense.saturating_sub(embd) + embd_row) as f64 + routed as f64 * active_experts
+        };
 
         let gname = g.get_str("general.name").unwrap_or(&arch_name).to_string();
         let lower_name = gname.to_ascii_lowercase();
@@ -606,6 +661,7 @@ impl ModelSpec {
             final_logit_softcap: g.arch_key("final_logit_softcapping").and_then(Value::as_f64).map(|v| v as f32),
             weight_bytes,
             routed_expert_bytes: routed,
+            host_table_bytes: host_table,
             active_bytes_per_token: active as u64,
             weight_types: types.into_iter().collect(),
             below_quality_floor: low.into_iter().collect(),
@@ -645,6 +701,7 @@ impl ModelSpec {
             final_logit_softcap: None,
             weight_bytes,
             routed_expert_bytes: 0,
+            host_table_bytes: 0,
             active_bytes_per_token: weight_bytes,
             weight_types: vec!["BF16".into()],
             below_quality_floor: vec![],
@@ -794,6 +851,7 @@ impl ModelSpec {
             final_logit_softcap: None,
             weight_bytes,
             routed_expert_bytes: 0,
+            host_table_bytes: 0,
             active_bytes_per_token: weight_bytes,
             weight_types: vec!["SAFETENSORS".into()],
             below_quality_floor: vec![],
@@ -1048,6 +1106,64 @@ mod tests {
         let p = dir.join("h.gguf");
         std::fs::write(&p, b.build()).unwrap();
         ModelSpec::from_gguf(&Gguf::open(&p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn qwen4_host_tables_and_hybrid_layers() {
+        let a = "qwen4exp";
+        let n_layers = 8usize;
+        let n_blocks = n_layers + 1; // +1 MTP/nextn block
+        let rec: Vec<Value> = (0..n_blocks).map(|i| Value::Bool(i < n_layers && (i + 1) % 4 != 0)).collect();
+        let ratios: Vec<Value> =
+            (0..n_blocks).map(|i| Value::U32(if i < n_layers && (i + 1) % 4 == 0 { 4 } else { 0 })).collect();
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(n_blocks as u32))
+                .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+                .kv(&format!("{a}.embedding_length"), Value::U32(256))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(16))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::U32(2))
+                .kv(&format!("{a}.attention.key_length"), Value::U32(256))
+                .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+                .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
+                .kv(&format!("{a}.attention.compress_ratios"), Value::Array(ratios))
+                .kv(&format!("{a}.attention.recurrent_layers"), Value::Array(rec))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(512))
+                .kv(&format!("{a}.expert_count"), Value::U32(256))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.ssm.conv_kernel"), Value::U32(4))
+                .kv(&format!("{a}.ssm.state_size"), Value::U32(128))
+                .kv(&format!("{a}.ssm.group_count"), Value::U32(16))
+                .kv(&format!("{a}.ssm.time_step_rank"), Value::U32(32))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[256, 64], GgmlType::BF16, vec![0; 256 * 64 * 2])
+                .tensor("output.weight", &[256, 64], GgmlType::Q8_0, vec![0; 256 * 64 / 32 * 34])
+                .tensor("per_layer_token_embd.weight", &[128, 1024], GgmlType::BF16, vec![0; 128 * 1024 * 2])
+                .tensor(
+                    "blk.0.ffn_gate_exps.weight",
+                    &[256, 512, 256],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(256 * 512 * 256)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::Qwen4);
+        assert_eq!(s.layers.len(), n_layers, "nextn block excluded from layers");
+        assert_eq!(s.n_attention_layers(), 2, "3:1 GDN:QSA over 8 layers");
+        for (i, l) in s.layers.iter().enumerate() {
+            assert_eq!(l.ffn, Ffn::Moe);
+            assert_eq!(matches!(l.mixer, Mixer::Attention { .. }), (i + 1) % 4 == 0, "layer {i}");
+        }
+        // GDN state works even without ssm.inner_size.
+        let want_state = 32 * 128 * 128 * 4 + 3 * (2 * 16 * 128 + 32 * 128) * 4;
+        assert!(matches!(s.layers[0].mixer, Mixer::Linear { state_bytes } if state_bytes == want_state));
+        // 2 QSA attention layers: K+V (2*2*256*2 = 2048) + raw+pooled indexer (128*4 + 128 = 640).
+        assert_eq!(s.kv_bytes_per_token(2), 2 * (2048 + 640));
+        // Both per_layer_token_embd and untied token_embd stay on host.
+        assert_eq!(s.host_table_bytes, (128 * 1024 * 2 + 256 * 64 * 2) as u64);
+        assert!(s.routed_expert_bytes > 0);
+        // active_bytes_per_token excludes the host PLE table.
+        assert!(s.active_bytes_per_token < s.weight_bytes - s.host_table_bytes);
     }
 
     #[test]

@@ -322,6 +322,172 @@ fn elem_cfg(n: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (n.div_ceil(256).max(1), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// Fused SiTU-GLU with per-expert scalar multiplier (`g = gu[row, col] * exp_scale[exp_ids[row]]`,
+/// `u = gu[row, n_ff + col] * exp_scale[exp_ids[row]]`).
+/// Eliminates the `embed_gather` + `memset_zeros` + `scatter_add_w` passes and the `gu_scaled`
+/// buffer for non-unit `.scale` NVFP4 experts on `UnifiedMoeLayer`.
+///
+/// Compiled with `nvcc -O3 -arch=sm_75 --ptx --use_fast_math` (CUDA 13.0) from:
+/// ```cuda
+/// extern "C" __global__ void ink_situ_scaled_f32(
+///     float* __restrict__ mid, const float* __restrict__ gu,
+///     const float* __restrict__ exp_scale, const unsigned int* __restrict__ exp_ids,
+///     unsigned int n_ff, unsigned int n_pairs,
+///     float beta, float inv_beta, float lin_beta, float inv_lin_beta)
+/// {
+///     unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+///     if (col >= n_ff) return;
+///     for (unsigned int row = blockIdx.y; row < n_pairs; row += gridDim.y) {
+///         float s = exp_scale[exp_ids[row]];
+///         const float* row_gu = gu + (size_t)row * 2u * n_ff;
+///         float g = row_gu[col] * s;
+///         float u = row_gu[n_ff + col] * s;
+///         float act = beta * tanhf(g * inv_beta) * (1.0f / (1.0f + expf(-g)));
+///         float uv = (lin_beta > 0.0f) ? (lin_beta * tanhf(u * inv_lin_beta)) : u;
+///         mid[(size_t)row * n_ff + col] = act * uv;
+///     }
+/// }
+/// ```
+const INK_SITU_SCALED_PTX: &str = r#"
+.version 9.0
+.target sm_75
+.address_size 64
+
+.visible .entry ink_situ_scaled_f32(
+	.param .u64 ink_situ_scaled_f32_param_0,
+	.param .u64 ink_situ_scaled_f32_param_1,
+	.param .u64 ink_situ_scaled_f32_param_2,
+	.param .u64 ink_situ_scaled_f32_param_3,
+	.param .u32 ink_situ_scaled_f32_param_4,
+	.param .u32 ink_situ_scaled_f32_param_5,
+	.param .f32 ink_situ_scaled_f32_param_6,
+	.param .f32 ink_situ_scaled_f32_param_7,
+	.param .f32 ink_situ_scaled_f32_param_8,
+	.param .f32 ink_situ_scaled_f32_param_9
+)
+{
+	.reg .pred 	%p<6>;
+	.reg .f32 	%f<36>;
+	.reg .b32 	%r<18>;
+	.reg .b64 	%rd<44>;
+
+	ld.param.u64 	%rd8, [ink_situ_scaled_f32_param_0];
+	ld.param.u64 	%rd9, [ink_situ_scaled_f32_param_1];
+	ld.param.u64 	%rd10, [ink_situ_scaled_f32_param_2];
+	ld.param.u64 	%rd11, [ink_situ_scaled_f32_param_3];
+	ld.param.u32 	%r8, [ink_situ_scaled_f32_param_4];
+	ld.param.u32 	%r9, [ink_situ_scaled_f32_param_5];
+	ld.param.f32 	%f1, [ink_situ_scaled_f32_param_6];
+	ld.param.f32 	%f2, [ink_situ_scaled_f32_param_7];
+	ld.param.f32 	%f3, [ink_situ_scaled_f32_param_8];
+	ld.param.f32 	%f4, [ink_situ_scaled_f32_param_9];
+	cvta.to.global.u64 	%rd1, %rd8;
+	cvta.to.global.u64 	%rd2, %rd9;
+	cvta.to.global.u64 	%rd3, %rd10;
+	cvta.to.global.u64 	%rd4, %rd11;
+	mov.u32 	%r10, %ntid.x;
+	mov.u32 	%r11, %ctaid.x;
+	mov.u32 	%r12, %tid.x;
+	mad.lo.s32 	%r1, %r11, %r10, %r12;
+	setp.ge.u32 	%p1, %r1, %r8;
+	@%p1 bra 	$L__BB0_5;
+
+	mov.u32 	%r16, %ctaid.y;
+	setp.ge.u32 	%p2, %r16, %r9;
+	@%p2 bra 	$L__BB0_5;
+
+	cvt.u64.u32 	%rd5, %r8;
+	cvt.u64.u32 	%rd6, %r1;
+	add.s32 	%r13, %r1, %r8;
+	cvt.u64.u32 	%rd7, %r13;
+	mov.u32 	%r3, %nctaid.y;
+	setp.gt.ftz.f32 	%p3, %f3, 0f00000000;
+	@%p3 bra 	$L__BB0_4;
+	bra.uni 	$L__BB0_3;
+
+$L__BB0_4:
+	cvt.u64.u32 	%rd28, %r16;
+	mul.wide.u32 	%rd29, %r16, 4;
+	add.s64 	%rd30, %rd4, %rd29;
+	ld.global.nc.u32 	%r15, [%rd30];
+	mul.wide.u32 	%rd31, %r15, 4;
+	add.s64 	%rd32, %rd3, %rd31;
+	mul.lo.s64 	%rd33, %rd28, %rd5;
+	shl.b64 	%rd34, %rd33, 1;
+	add.s64 	%rd35, %rd34, %rd6;
+	shl.b64 	%rd36, %rd35, 2;
+	add.s64 	%rd37, %rd2, %rd36;
+	ld.global.nc.f32 	%f19, [%rd37];
+	ld.global.nc.f32 	%f20, [%rd32];
+	mul.ftz.f32 	%f21, %f20, %f19;
+	add.s64 	%rd38, %rd34, %rd7;
+	shl.b64 	%rd39, %rd38, 2;
+	add.s64 	%rd40, %rd2, %rd39;
+	ld.global.nc.f32 	%f22, [%rd40];
+	mul.ftz.f32 	%f23, %f20, %f22;
+	mul.ftz.f32 	%f24, %f21, %f2;
+	tanh.approx.f32 	%f25, %f24;
+	mul.ftz.f32 	%f26, %f25, %f1;
+	mul.ftz.f32 	%f27, %f21, 0fBFB8AA3B;
+	ex2.approx.ftz.f32 	%f28, %f27;
+	add.ftz.f32 	%f29, %f28, 0f3F800000;
+	rcp.approx.ftz.f32 	%f30, %f29;
+	mul.ftz.f32 	%f31, %f26, %f30;
+	mul.ftz.f32 	%f32, %f23, %f4;
+	tanh.approx.f32 	%f33, %f32;
+	mul.ftz.f32 	%f34, %f33, %f3;
+	mul.ftz.f32 	%f35, %f31, %f34;
+	add.s64 	%rd41, %rd33, %rd6;
+	shl.b64 	%rd42, %rd41, 2;
+	add.s64 	%rd43, %rd1, %rd42;
+	st.global.f32 	[%rd43], %f35;
+	add.s32 	%r16, %r16, %r3;
+	setp.lt.u32 	%p5, %r16, %r9;
+	@%p5 bra 	$L__BB0_4;
+	bra.uni 	$L__BB0_5;
+
+$L__BB0_3:
+	cvt.u64.u32 	%rd12, %r16;
+	mul.wide.u32 	%rd13, %r16, 4;
+	add.s64 	%rd14, %rd4, %rd13;
+	ld.global.nc.u32 	%r14, [%rd14];
+	mul.wide.u32 	%rd15, %r14, 4;
+	add.s64 	%rd16, %rd3, %rd15;
+	mul.lo.s64 	%rd17, %rd12, %rd5;
+	shl.b64 	%rd18, %rd17, 1;
+	add.s64 	%rd19, %rd18, %rd6;
+	shl.b64 	%rd20, %rd19, 2;
+	add.s64 	%rd21, %rd2, %rd20;
+	ld.global.nc.f32 	%f5, [%rd21];
+	ld.global.nc.f32 	%f6, [%rd16];
+	mul.ftz.f32 	%f7, %f6, %f5;
+	add.s64 	%rd22, %rd18, %rd7;
+	shl.b64 	%rd23, %rd22, 2;
+	add.s64 	%rd24, %rd2, %rd23;
+	ld.global.nc.f32 	%f8, [%rd24];
+	mul.ftz.f32 	%f9, %f6, %f8;
+	mul.ftz.f32 	%f10, %f7, %f2;
+	tanh.approx.f32 	%f11, %f10;
+	mul.ftz.f32 	%f12, %f11, %f1;
+	mul.ftz.f32 	%f13, %f7, 0fBFB8AA3B;
+	ex2.approx.ftz.f32 	%f14, %f13;
+	add.ftz.f32 	%f15, %f14, 0f3F800000;
+	rcp.approx.ftz.f32 	%f16, %f15;
+	mul.ftz.f32 	%f17, %f12, %f16;
+	mul.ftz.f32 	%f18, %f17, %f9;
+	add.s64 	%rd25, %rd17, %rd6;
+	shl.b64 	%rd26, %rd25, 2;
+	add.s64 	%rd27, %rd1, %rd26;
+	st.global.f32 	[%rd27], %f18;
+	add.s32 	%r16, %r16, %r3;
+	setp.lt.u32 	%p4, %r16, %r9;
+	@%p4 bra 	$L__BB0_3;
+
+$L__BB0_5:
+	ret;
+}
+"#;
+
 /// Entry points of the Inkling-2 kernels (`tllm-kernels/src/ink.rs`), resolved from the common PTX
 /// module. Loading fails with an actionable message when the checked-in PTX predates them.
 pub struct InkKernels {
@@ -333,6 +499,7 @@ pub struct InkKernels {
     cat_norm2: CudaFunction,
     ctrl_apply: CudaFunction,
     situ: CudaFunction,
+    situ_scaled: Option<CudaFunction>,
     gather_rows: CudaFunction,
     scatter_add_w: CudaFunction,
     convolve: CudaFunction,
@@ -451,6 +618,11 @@ impl InkKernels {
             cat_norm2: f("ink_cat_norm2_f32")?,
             ctrl_apply: f("ink_ctrl_apply_f32")?,
             situ: f("ink_situ_f32")?,
+            situ_scaled: s
+                .context()
+                .load_module(Ptx::from_src(INK_SITU_SCALED_PTX))
+                .and_then(|m| m.load_function("ink_situ_scaled_f32"))
+                .ok(),
             gather_rows: f("ink_gather_rows_f32")?,
             scatter_add_w: f("ink_scatter_add_w_f32")?,
             convolve: f("ink_convolve_f32")?,
@@ -684,6 +856,48 @@ impl InkKernels {
         lb.arg(mid).arg(gu).arg(&n).arg(&n_ff).arg(&beta).arg(&lin_beta);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
         unsafe { lb.launch(elem_cfg(n)) }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn situ_scaled(
+        &self,
+        mid: &mut CudaSlice<f32>,
+        gu: &CudaSlice<f32>,
+        exp_scale: &CudaSlice<f32>,
+        exp_ids: &CudaSlice<u32>,
+        n_pairs: u32,
+        n_ff: u32,
+        beta: f32,
+        lin_beta: f32,
+    ) -> Result<()> {
+        if n_pairs == 0 || n_ff == 0 {
+            return Ok(());
+        }
+        let func = self
+            .situ_scaled
+            .as_ref()
+            .context("ink_situ_scaled_f32 PTX failed to load (requires CUDA 13-capable driver)")?;
+        let inv_beta = 1.0 / beta;
+        let inv_lin_beta = if lin_beta > 0.0 { 1.0 / lin_beta } else { 0.0 };
+        let mut lb = self.s.launch_builder(func);
+        lb.arg(mid)
+            .arg(gu)
+            .arg(exp_scale)
+            .arg(exp_ids)
+            .arg(&n_ff)
+            .arg(&n_pairs)
+            .arg(&beta)
+            .arg(&inv_beta)
+            .arg(&lin_beta)
+            .arg(&inv_lin_beta);
+        let cfg = LaunchConfig {
+            grid_dim: (n_ff.div_ceil(256), n_pairs.min(65_535), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Inkling inference
+        unsafe { lb.launch(cfg) }?;
         Ok(())
     }
 
@@ -1806,7 +2020,7 @@ fn load_tiered_i8_matrix(
 }
 
 /// Unified `TLLM-INT8` MoE experts (either 100% GPU-resident or pinned-host tiered)
-/// alongside per-expert GGUF/HF scales preserved across `gu_scaled` / `scaled_wts`.
+/// alongside per-expert GGUF/HF scales preserved via fused `situ_scaled` / `scaled_wts`.
 struct UnifiedInkMoe {
     layer: Box<RefCell<UnifiedMoeLayer>>,
     resident: bool,
@@ -2381,8 +2595,6 @@ struct I8MoeScratch {
     gu: CudaSlice<f32>,
     pair_scales: CudaSlice<f32>,
     scaled_wts: CudaSlice<f32>,
-    iota: CudaSlice<u32>,
-    gu_scaled: CudaSlice<f32>,
 }
 
 pub struct InklingBackend {
@@ -3416,24 +3628,14 @@ impl InklingBackend {
         let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
         let any_i8 = layers.iter().any(|l| matches!(l.experts, InkExperts::Unified(_)));
-        let any_i8_gu_scale =
-            layers.iter().any(|l| matches!(&l.experts, InkExperts::Unified(u) if u.gu_non_unit_scale_dev().is_some()));
-        let any_i8_scale = any_i8_gu_scale
-            || layers
-                .iter()
-                .any(|l| matches!(&l.experts, InkExperts::Unified(u) if u.dn_non_unit_scale_dev().is_some()));
+        let any_i8_dn_scale =
+            layers.iter().any(|l| matches!(&l.experts, InkExperts::Unified(u) if u.dn_non_unit_scale_dev().is_some()));
         let i8_scr = if any_i8 {
             let dec_pairs = DEC_ROWS * max_top;
-            let (pair_scales, scaled_wts) = if any_i8_scale {
+            let (pair_scales, scaled_wts) = if any_i8_dn_scale {
                 (s.alloc_zeros::<f32>(dec_pairs)?, s.alloc_zeros::<f32>(dec_pairs)?)
             } else {
                 (s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<f32>(1)?)
-            };
-            let (iota, gu_scaled) = if any_i8_gu_scale {
-                let host_iota: Vec<u32> = (0..dec_pairs as u32).collect();
-                (s.clone_htod(&host_iota)?, s.alloc_zeros::<f32>(dec_pairs * 2 * max_ff)?)
-            } else {
-                (s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<f32>(1)?)
             };
             RefCell::new(I8MoeScratch {
                 act_x: s.alloc_zeros::<u8>(DEC_ROWS * cfg.hidden.div_ceil(32) * 40)?,
@@ -3444,8 +3646,6 @@ impl InklingBackend {
                 gu: s.alloc_zeros::<f32>(dec_pairs * 2 * max_ff)?,
                 pair_scales,
                 scaled_wts,
-                iota,
-                gu_scaled,
             })
         } else {
             RefCell::new(I8MoeScratch {
@@ -3457,8 +3657,6 @@ impl InklingBackend {
                 gu: s.alloc_zeros::<f32>(1)?,
                 pair_scales: s.alloc_zeros::<f32>(1)?,
                 scaled_wts: s.alloc_zeros::<f32>(1)?,
-                iota: s.alloc_zeros::<u32>(1)?,
-                gu_scaled: s.alloc_zeros::<f32>(1)?,
             })
         };
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
@@ -3859,7 +4057,7 @@ impl InklingBackend {
     }
 
     /// Execute a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
-    /// `M>=2` uses `BM=16` `launch_grouped`. Preserves per-expert `gu_scaled` / `scaled_wts` scaling.
+    /// `M>=2` uses `BM=16` `launch_grouped`. Preserves per-expert scales via fused `situ_scaled` / `scaled_wts`.
     #[allow(clippy::too_many_arguments)]
     fn run_unified_resident_moe(
         &self,
@@ -3878,7 +4076,6 @@ impl InklingBackend {
     ) -> Result<()> {
         let h = self.cfg.hidden;
         let n_pairs = m * top_k;
-        let need_gu = n_pairs * 2 * n_ff;
         let need_mid = n_pairs * n_ff;
         let i8m = self.i8_moe.as_ref().context("unified resident MoE requires I8MoeKernels")?;
         let gu_sd = u.gu_non_unit_scale_dev();
@@ -3893,22 +4090,20 @@ impl InklingBackend {
             i8m, &self.s, m, &mut sc.gu, &sc.act_x, ids, &sc.tiles, &sc.tmeta, &sc.perm, None, top_k, max_tiles, false,
             false,
         )?;
-        let gu_for_situ = if let Some(sd) = gu_sd {
-            self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
-            self.s.memset_zeros(&mut sc.gu_scaled.slice_mut(0..need_gu))?;
-            self.ik.scatter_add_w(
-                &mut sc.gu_scaled,
+        if let Some(sd) = gu_sd {
+            self.ik.situ_scaled(
+                mid,
                 &sc.gu,
-                &sc.iota.slice(0..n_pairs),
-                &sc.pair_scales.slice(0..n_pairs),
-                need_gu as u32,
-                (2 * n_ff) as u32,
+                sd,
+                ids,
+                n_pairs as u32,
+                n_ff as u32,
+                self.cfg.situ_beta,
+                self.cfg.situ_linear_beta,
             )?;
-            &sc.gu_scaled
         } else {
-            &sc.gu
-        };
-        self.ik.situ(mid, gu_for_situ, need_mid as u32, n_ff as u32, self.cfg.situ_beta, self.cfg.situ_linear_beta)?;
+            self.ik.situ(mid, &sc.gu, need_mid as u32, n_ff as u32, self.cfg.situ_beta, self.cfg.situ_linear_beta)?;
+        }
         self.k.quantize_act_q8(&mut sc.act_mid, mid, (need_mid / 32) as u32)?;
         let dn_wts: &CudaSlice<f32> = if let Some(sd) = dn_sd {
             self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
@@ -3939,7 +4134,7 @@ impl InklingBackend {
 
     /// Execute a tiered [`UnifiedMoeLayer`] via [`UnifiedMoeLayer::run_waves`]: `M=1` uses zero-sort
     /// `launch_m1`, `M>=2` uses `BM=16` `launch_grouped`, and steps with `active_unique > n_slots` split
-    /// cleanly across slot-sized waves. Preserves per-expert `gu_scaled` / `scaled_wts` scaling.
+    /// cleanly across slot-sized waves. Preserves per-expert scales via fused `situ_scaled` / `scaled_wts`.
     #[allow(clippy::too_many_arguments)]
     fn run_unified_tiered_moe(
         &self,
@@ -3957,7 +4152,6 @@ impl InklingBackend {
     ) -> Result<()> {
         let h = self.cfg.hidden;
         let n_pairs = m * top_k;
-        let need_gu = n_pairs * 2 * n_ff;
         let need_mid = n_pairs * n_ff;
         let i8m = self.i8_moe.as_ref().context("unified tiered MoE requires I8MoeKernels")?;
         let gu_sd = u.gu_non_unit_scale_dev();
@@ -3980,29 +4174,27 @@ impl InklingBackend {
                         i8m, &self.s, 1, &mut sc.gu, &sc.act_x, ids, &sc.tiles, &sc.tmeta, &sc.perm, None, top_k, 0,
                         false, false,
                     )?;
-                    let gu_for_situ = if let Some(sd) = gu_sd {
-                        self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
-                        self.s.memset_zeros(&mut sc.gu_scaled.slice_mut(0..need_gu))?;
-                        self.ik.scatter_add_w(
-                            &mut sc.gu_scaled,
+                    if let Some(sd) = gu_sd {
+                        self.ik.situ_scaled(
+                            mid,
                             &sc.gu,
-                            &sc.iota.slice(0..n_pairs),
-                            &sc.pair_scales.slice(0..n_pairs),
-                            need_gu as u32,
-                            (2 * n_ff) as u32,
+                            sd,
+                            ids,
+                            n_pairs as u32,
+                            n_ff as u32,
+                            self.cfg.situ_beta,
+                            self.cfg.situ_linear_beta,
                         )?;
-                        &sc.gu_scaled
                     } else {
-                        &sc.gu
-                    };
-                    self.ik.situ(
-                        mid,
-                        gu_for_situ,
-                        need_mid as u32,
-                        n_ff as u32,
-                        self.cfg.situ_beta,
-                        self.cfg.situ_linear_beta,
-                    )?;
+                        self.ik.situ(
+                            mid,
+                            &sc.gu,
+                            need_mid as u32,
+                            n_ff as u32,
+                            self.cfg.situ_beta,
+                            self.cfg.situ_linear_beta,
+                        )?;
+                    }
                     self.k.quantize_act_q8(&mut sc.act_mid, mid, (need_mid / 32) as u32)?;
                     let dn_wts: &CudaSlice<f32> = if let Some(sd) = dn_sd {
                         self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
@@ -4048,7 +4240,6 @@ impl InklingBackend {
                     }
                     if !wave_ids.is_empty() {
                         let wave_k = wave_ids.len();
-                        let wave_gu = wave_k * 2 * n_ff;
                         let wave_mid = wave_k * n_ff;
                         let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
                         let wave_wts_dev = self.s.clone_htod(&wave_wts)?;
@@ -4068,29 +4259,27 @@ impl InklingBackend {
                             false,
                             false,
                         )?;
-                        let gu_for_situ = if let Some(sd) = gu_sd {
-                            self.k.embed_gather(&mut sc.pair_scales, sd, &wave_ids_dev, 1, wave_k as u32)?;
-                            self.s.memset_zeros(&mut sc.gu_scaled.slice_mut(0..wave_gu))?;
-                            self.ik.scatter_add_w(
-                                &mut sc.gu_scaled,
+                        if let Some(sd) = gu_sd {
+                            self.ik.situ_scaled(
+                                mid,
                                 &sc.gu,
-                                &sc.iota.slice(0..wave_k),
-                                &sc.pair_scales.slice(0..wave_k),
-                                wave_gu as u32,
-                                (2 * n_ff) as u32,
+                                sd,
+                                &wave_ids_dev,
+                                wave_k as u32,
+                                n_ff as u32,
+                                self.cfg.situ_beta,
+                                self.cfg.situ_linear_beta,
                             )?;
-                            &sc.gu_scaled
                         } else {
-                            &sc.gu
-                        };
-                        self.ik.situ(
-                            mid,
-                            gu_for_situ,
-                            wave_mid as u32,
-                            n_ff as u32,
-                            self.cfg.situ_beta,
-                            self.cfg.situ_linear_beta,
-                        )?;
+                            self.ik.situ(
+                                mid,
+                                &sc.gu,
+                                wave_mid as u32,
+                                n_ff as u32,
+                                self.cfg.situ_beta,
+                                self.cfg.situ_linear_beta,
+                            )?;
+                        }
                         self.k.quantize_act_q8(&mut sc.act_mid, mid, (wave_mid / 32) as u32)?;
                         let dn_wts: &CudaSlice<f32> = if let Some(sd) = dn_sd {
                             self.k.embed_gather(&mut sc.pair_scales, sd, &wave_ids_dev, 1, wave_k as u32)?;
@@ -4145,31 +4334,29 @@ impl InklingBackend {
                     i8m, &self.s, m, &mut sc.gu, &sc.act_x, ids, &sc.tiles, &sc.tmeta, &sc.perm, None, top_k,
                     max_tiles, false, false,
                 )?;
-                let gu_for_situ = if let Some(sd) = gu_sd {
-                    // Use unmasked `ids` so `embed_gather` never indexes `u32::MAX`; `down.launch`
+                if let Some(sd) = gu_sd {
+                    // Use unmasked `ids` so `situ_scaled` never indexes `u32::MAX`; `down.launch`
                     // reads only pairs scheduled into this wave's `tiles`/`perm`.
-                    self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
-                    self.s.memset_zeros(&mut sc.gu_scaled.slice_mut(0..need_gu))?;
-                    self.ik.scatter_add_w(
-                        &mut sc.gu_scaled,
+                    self.ik.situ_scaled(
+                        mid,
                         &sc.gu,
-                        &sc.iota.slice(0..n_pairs),
-                        &sc.pair_scales.slice(0..n_pairs),
-                        need_gu as u32,
-                        (2 * n_ff) as u32,
+                        sd,
+                        ids,
+                        n_pairs as u32,
+                        n_ff as u32,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
                     )?;
-                    &sc.gu_scaled
                 } else {
-                    &sc.gu
-                };
-                self.ik.situ(
-                    mid,
-                    gu_for_situ,
-                    need_mid as u32,
-                    n_ff as u32,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                )?;
+                    self.ik.situ(
+                        mid,
+                        &sc.gu,
+                        need_mid as u32,
+                        n_ff as u32,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                }
                 self.k.quantize_act_q8(&mut sc.act_mid, mid, (need_mid / 32) as u32)?;
                 let dn_wts: &CudaSlice<f32> = if let Some(sd) = dn_sd {
                     self.k.embed_gather(&mut sc.pair_scales, sd, ids, 1, n_pairs as u32)?;
@@ -4251,22 +4438,14 @@ impl InklingBackend {
             if sc.gu.len() < need_gu {
                 sc.gu = self.s.alloc_zeros::<f32>(need_gu)?;
             }
-            let gu_sd = u.gu_non_unit_scale_dev();
             let dn_sd = u.dn_non_unit_scale_dev();
-            if (gu_sd.is_some() || dn_sd.is_some()) && sc.pair_scales.len() < n_pairs {
-                sc.pair_scales = self.s.alloc_zeros::<f32>(n_pairs)?;
-            }
-            if gu_sd.is_some() {
-                if sc.iota.len() < n_pairs {
-                    let host_iota: Vec<u32> = (0..n_pairs as u32).collect();
-                    sc.iota = self.s.clone_htod(&host_iota)?;
+            if dn_sd.is_some() {
+                if sc.pair_scales.len() < n_pairs {
+                    sc.pair_scales = self.s.alloc_zeros::<f32>(n_pairs)?;
                 }
-                if sc.gu_scaled.len() < need_gu {
-                    sc.gu_scaled = self.s.alloc_zeros::<f32>(need_gu)?;
+                if sc.scaled_wts.len() < n_pairs {
+                    sc.scaled_wts = self.s.alloc_zeros::<f32>(n_pairs)?;
                 }
-            }
-            if dn_sd.is_some() && sc.scaled_wts.len() < n_pairs {
-                sc.scaled_wts = self.s.alloc_zeros::<f32>(n_pairs)?;
             }
             self.ik.route(
                 &mut ids,

@@ -97,7 +97,8 @@ pub enum PlanError {
 
 fn reserve_bytes(spec: &ModelSpec) -> u64 {
     // Activations, CUDA graphs, workspace, sampler buffers. Scales with hidden size.
-    let base = if spec.weight_bytes > 40 * GIB { 3 * GIB } else { (3 * GIB) / 2 };
+    let vram_weights = spec.weight_bytes.saturating_sub(spec.host_table_bytes);
+    let base = if vram_weights > 40 * GIB { 3 * GIB } else { (3 * GIB) / 2 };
     base + spec.vocab as u64 * 4 * 256 // fp32 logits for a 256-seq batch
 }
 
@@ -142,16 +143,23 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     let budget = |g: &GpuInfo| ((g.free_bytes as f64 * inp.memory_fraction) as u64).saturating_sub(reserve);
     let min_budget = gpus.iter().map(|g| budget(g)).min().unwrap();
     let one_seq = spec.seq_cache_bytes(inp.context, inp.kv_dtype_bytes).max(1);
-    let dense_bytes = spec.weight_bytes - spec.routed_expert_bytes;
+    let vram_weights = spec.weight_bytes.saturating_sub(spec.host_table_bytes);
+    let dense_bytes = vram_weights.saturating_sub(spec.routed_expert_bytes);
     let is_moe = spec.moe.is_some() && spec.routed_expert_bytes > 0;
     let replicated_mqa = spec.arch == crate::arch::Arch::NemoChonk
         && spec.layers.iter().all(
             |l| !matches!(l.mixer, crate::arch::Mixer::Attention { kv_heads, shares_kv: false, .. } if kv_heads > 1),
         );
     let mut notes = vec![];
+    if spec.host_table_bytes > 0 {
+        notes.push(format!(
+            "host-resident tables ({:.1} GiB) stay in RAM and are excluded from VRAM",
+            spec.host_table_bytes as f64 / GIB as f64
+        ));
+    }
 
     let n = gpus.len();
-    let fits_one = spec.weight_bytes + one_seq <= min_budget;
+    let fits_one = vram_weights + one_seq <= min_budget;
     let fits_k =
         |k: usize, per_gpu: u64| per_gpu + per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, k) <= min_budget;
     // Group sizes are powers of two so heads, KV heads and experts split evenly.
@@ -180,7 +188,7 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
                 if !d.is_power_of_two() {
                     return Err(PlanError::Forced(format!("{label}{d}"), "degree must be a power of two".into()));
                 }
-                if !fits_k(d, spec.weight_bytes / d as u64) {
+                if !fits_k(d, vram_weights / d as u64) {
                     return Err(PlanError::Forced(format!("{label}{d}"), "model does not fit at that degree".into()));
                 }
                 Ok(d)
@@ -196,7 +204,7 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
         }
         "tp" => {
             let k = match pinned("tp")? {
-                0 => smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                0 => smallest(&|k| fits_k(k, vram_weights / k as u64))
                     .ok_or_else(|| PlanError::Forced("tp".into(), "does not fit even across all GPUs".into()))?,
                 d => d,
             };
@@ -204,7 +212,7 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
         }
         "pp" => {
             let k = match pinned("pp")? {
-                0 => smallest(&|k| fits_k(k, spec.weight_bytes / k as u64))
+                0 => smallest(&|k| fits_k(k, vram_weights / k as u64))
                     .ok_or_else(|| PlanError::Forced("pp".into(), "does not fit even across all GPUs".into()))?,
                 d => d,
             };
@@ -212,9 +220,9 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
         }
         "ep" if !is_moe => return Err(PlanError::Forced("ep".into(), "model is not MoE".into())),
         "ep" => match pinned("ep")? {
-            0 => match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+            0 => match smallest(&|k| fits_k(k, vram_weights / k as u64)) {
                 Some(k) => Strategy::ExpertParallel { degree: k.max(2.min(n)) },
-                None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+                None => tiered(inp, &gpus, budget, vram_weights, dense_bytes, one_seq, &mut notes)?,
             },
             d => Strategy::ExpertParallel { degree: d },
         },
@@ -222,16 +230,16 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
             if !spec.kind.is_chat_compatible() || fits_one {
                 Strategy::DataParallel { replicas: n }
             } else if is_moe {
-                match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+                match smallest(&|k| fits_k(k, vram_weights / k as u64)) {
                     Some(k) => Strategy::ExpertParallel { degree: k },
-                    None => tiered(inp, &gpus, budget, dense_bytes, one_seq, &mut notes)?,
+                    None => tiered(inp, &gpus, budget, vram_weights, dense_bytes, one_seq, &mut notes)?,
                 }
             } else {
-                match smallest(&|k| fits_k(k, spec.weight_bytes / k as u64)) {
+                match smallest(&|k| fits_k(k, vram_weights / k as u64)) {
                     Some(k) => Strategy::TensorParallel { degree: k },
                     None => {
                         return Err(PlanError::DoesNotFit {
-                            need_gib: (spec.weight_bytes + one_seq) as f64 / GIB as f64,
+                            need_gib: (vram_weights + one_seq) as f64 / GIB as f64,
                             have_gib: gpus.iter().map(|g| budget(g)).sum::<u64>() as f64 / GIB as f64,
                             why: "dense model; offload would be too slow to call fast".into(),
                         })
@@ -242,11 +250,11 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     };
 
     let (used, weights_per_gpu): (usize, Vec<u64>) = match &strategy {
-        Strategy::DataParallel { replicas } => (*replicas, vec![spec.weight_bytes; *replicas]),
+        Strategy::DataParallel { replicas } => (*replicas, vec![vram_weights; *replicas]),
         Strategy::TensorParallel { degree } | Strategy::PipelineParallel { stages: degree } => {
-            (*degree, vec![spec.weight_bytes / *degree as u64; *degree])
+            (*degree, vec![vram_weights / *degree as u64; *degree])
         }
-        Strategy::ExpertParallel { degree } => (*degree, vec![spec.weight_bytes / *degree as u64; *degree]),
+        Strategy::ExpertParallel { degree } => (*degree, vec![vram_weights / *degree as u64; *degree]),
         Strategy::TieredExperts { gpus, vram_expert_bytes, .. } => {
             (*gpus, vec![dense_bytes + vram_expert_bytes / *gpus as u64; *gpus])
         }
@@ -259,7 +267,7 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     let all_used = if matches!(strategy, Strategy::DataParallel { .. }) { used } else { used * replicas };
     let used_gpus = &gpus[..used];
     let per_gpu_room: u64 = match strategy {
-        Strategy::DataParallel { .. } => budget(used_gpus[0]).saturating_sub(spec.weight_bytes),
+        Strategy::DataParallel { .. } => budget(used_gpus[0]).saturating_sub(vram_weights),
         _ => used_gpus.iter().zip(&weights_per_gpu).map(|(g, w)| budget(g).saturating_sub(*w)).min().unwrap_or(0),
     };
     let kv_degree = if matches!(strategy, Strategy::DataParallel { .. }) { 1 } else { used };
@@ -360,6 +368,7 @@ fn tiered(
     inp: &PlanInput,
     gpus: &[&GpuInfo],
     budget: impl Fn(&GpuInfo) -> u64,
+    vram_weights: u64,
     dense: u64,
     one_seq: u64,
     notes: &mut Vec<String>,
@@ -367,7 +376,7 @@ fn tiered(
     let spec = inp.spec;
     let have: u64 = gpus.iter().map(|g| budget(g)).sum();
     let fail = |why: &str| PlanError::DoesNotFit {
-        need_gib: (spec.weight_bytes + one_seq) as f64 / GIB as f64,
+        need_gib: (vram_weights + one_seq) as f64 / GIB as f64,
         have_gib: have as f64 / GIB as f64,
         why: why.into(),
     };
@@ -375,9 +384,18 @@ fn tiered(
         return Err(fail("engine.expert_offload = off"));
     }
     let k = gpus.len() as u64;
-    // Leave room for at least 4 full-context sequences so multi-user still works.
-    let kv_keep = per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, gpus.len()) * 4;
-    let per_gpu_experts = gpus.iter().map(|g| budget(g).saturating_sub(dense + kv_keep)).min().unwrap_or(0);
+    // Prefer room for 4 full-context sequences so multi-user still works; fall back to 1 when VRAM is tight.
+    let seq_kv = per_gpu_seq_kv(spec, inp.context, inp.kv_dtype_bytes, gpus.len());
+    let per_gpu_4 = gpus.iter().map(|g| budget(g).saturating_sub(dense + seq_kv * 4)).min().unwrap_or(0);
+    let per_gpu_experts = if per_gpu_4 > 0 {
+        per_gpu_4
+    } else {
+        let per_gpu_1 = gpus.iter().map(|g| budget(g).saturating_sub(dense + seq_kv)).min().unwrap_or(0);
+        if per_gpu_1 > 0 {
+            notes.push("tight VRAM: reserving KV cache for 1 full-context sequence in tiered mode".into());
+        }
+        per_gpu_1
+    };
     if per_gpu_experts == 0 {
         return Err(fail("attention + dense layers alone don't fit each GPU"));
     }
@@ -447,6 +465,7 @@ mod tests {
             final_logit_softcap: None,
             weight_bytes: 58 * GIB,
             routed_expert_bytes: 40 * GIB,
+            host_table_bytes: 0,
             active_bytes_per_token: 18 * GIB + 40 * GIB * 10 / 512,
             weight_types: vec![],
             below_quality_floor: vec![],
@@ -480,6 +499,7 @@ mod tests {
             final_logit_softcap: Some(20.0),
             weight_bytes: 30 * GIB,
             routed_expert_bytes: 0,
+            host_table_bytes: 0,
             active_bytes_per_token: 30 * GIB,
             weight_types: vec![],
             below_quality_floor: vec![],
@@ -555,6 +575,77 @@ mod tests {
         let mut inp = input(&s, &g);
         inp.expert_offload = "off";
         assert!(plan(&inp).is_err());
+    }
+
+    /// Qwen4-35B-A3B-GSQ-RCO-Q3_K: 38.3 GiB on disk, ~22.5 GiB host-resident PLE n-gram + token_embd,
+    /// ~13.5 GiB routed experts, ~2.3 GiB dense/attn, 3:1 GDN:QSA over 40 layers.
+    fn qwen4_35b_q3k() -> ModelSpec {
+        let layers = (0..40)
+            .map(|i| Layer {
+                mixer: if (i + 1) % 4 == 0 {
+                    Mixer::Attention {
+                        kv_heads: 2,
+                        head_dim: 256,
+                        window: None,
+                        sparse_topk: Some(2048),
+                        indexer_dim: 640,
+                        shares_kv: false,
+                    }
+                } else {
+                    Mixer::Linear { state_bytes: 2_195_456 }
+                },
+                ffn: Ffn::Moe,
+            })
+            .collect();
+        ModelSpec {
+            arch: Arch::Qwen4,
+            kind: ModelKind::Chat,
+            name: "qwen4-35b-a3b-gsq-rco-q3_k".into(),
+            hidden: 2048,
+            vocab: 248320,
+            n_heads: 16,
+            max_context: 262_144,
+            layers,
+            moe: Some(MoeSpec { experts: 256, used: 8, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 383 * GIB / 10,
+            routed_expert_bytes: 135 * GIB / 10,
+            host_table_bytes: 225 * GIB / 10,
+            active_bytes_per_token: 23 * GIB / 10 + 135 * GIB / 10 * 8 / 256,
+            weight_types: vec!["Q3_K".into(), "BF16".into()],
+            below_quality_floor: vec!["Q3_K".into()],
+        }
+    }
+
+    #[test]
+    fn qwen4_35b_q3k_fits_single_24g_and_tiers_on_smaller_gpus() {
+        let s = qwen4_35b_q3k();
+        // 1x 24 GB A5000: previously rejected with "needs 38.3 GiB but ... offer 19.7 GiB".
+        let a5000 = vec![gpu(0, "NVIDIA RTX A5000", 24, (8, 6), 768.0)];
+        let mut inp_32k = input(&s, &a5000);
+        inp_32k.context = 32_768;
+        let p = plan(&inp_32k).unwrap();
+        assert_eq!(p.strategy, Strategy::DataParallel { replicas: 1 });
+        assert!(p.notes.iter().any(|n| n.contains("host-resident tables")));
+
+        // 1x 24 GB A5000 at full 256k context: tiers cleanly with 1-seq KV fallback.
+        let mut inp_256k = input(&s, &a5000);
+        inp_256k.context = 262_144;
+        let p256 = plan(&inp_256k).unwrap();
+        assert!(matches!(p256.strategy, Strategy::TieredExperts { gpus: 1, .. }), "{:?}", p256.strategy);
+
+        // 1x 16 GB and 1x 8 GB GPU at 32k context: TieredExperts, zero env vars.
+        let g16 = vec![gpu(0, "NVIDIA RTX 4060 Ti", 16, (8, 9), 288.0)];
+        let mut inp16 = input(&s, &g16);
+        inp16.context = 32_768;
+        let p16 = plan(&inp16).unwrap();
+        assert!(matches!(p16.strategy, Strategy::TieredExperts { gpus: 1, .. }), "{:?}", p16.strategy);
+
+        let g8 = vec![gpu(0, "NVIDIA RTX 4060", 8, (8, 9), 272.0)];
+        let mut inp8 = input(&s, &g8);
+        inp8.context = 32_768;
+        let p8 = plan(&inp8).unwrap();
+        assert!(matches!(p8.strategy, Strategy::TieredExperts { gpus: 1, .. }), "{:?}", p8.strategy);
     }
 
     #[test]

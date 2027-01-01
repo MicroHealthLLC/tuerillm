@@ -1222,11 +1222,11 @@ fn i8_bank_plan(
     if raw.n_in == 0 || raw.n_out == 0 {
         return Ok(None);
     }
-    let repack_ty = if crate::w4_marlin::W4MarlinKernels::supports_i8tc(raw.ty, raw.n_in) {
+    let repack_ty = if crate::w4_marlin::W4MarlinKernels::supports_i8_moe(raw.ty, raw.n_in) {
         raw.ty
     } else if !(raw.ty == GgmlType::Q5_0 && frag && nh_q5_native())
         && raw.n_in.is_multiple_of(32)
-        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(GgmlType::Q8_0, raw.n_in)
+        && crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q8_0, raw.n_in)
     {
         GgmlType::Q8_0
     } else {
@@ -1243,6 +1243,32 @@ fn i8_bank_plan(
         est_bytes: per_i8.saturating_mul(exp_cnt),
         stage_bytes: stage_payload.saturating_add(PAD),
     }))
+}
+
+/// Exact VRAM bytes allocated by [`load_bank`] for one expert projection bank.
+fn estimate_raw_bank_bytes(
+    src: &Src,
+    layer: usize,
+    up: bool,
+    exp_start: usize,
+    exp_cnt: usize,
+    mx: bool,
+    frag: bool,
+) -> Result<u64> {
+    if exp_cnt == 0 {
+        return Ok(0);
+    }
+    let raw = src.expert(layer, up, exp_start)?;
+    let native_q5 = frag && !mx && raw.ty == GgmlType::Q5_0 && nh_q5_native();
+    let per = if mx {
+        GgmlType::MXFP4.bytes_for((raw.n_in * raw.n_out) as u64)
+    } else if native_q5 {
+        raw.bytes.len()
+    } else {
+        GgmlType::Q8_0.bytes_for((raw.n_in * raw.n_out) as u64)
+    };
+    Ok((per.saturating_mul(exp_cnt).saturating_add(PAD)) as u64
+        + (exp_cnt.saturating_mul(std::mem::size_of::<u64>())) as u64)
 }
 
 /// Repack experts `[exp_start, exp_start + exp_cnt)` of one MoE projection directly into a
@@ -1357,23 +1383,75 @@ fn load_tiered_i8_matrix(
     )
 }
 
-/// Estimate non-expert bytes required by a layer (for tiered VRAM headroom sizing).
-fn estimate_layer_dense_bytes(src: &Src, cfg: &NhConfig, i: usize, world: usize) -> u64 {
-    let raw_bytes = |key: K| -> u64 { src.raw2d(&src.name(i, key)).map_or(0, |r| r.bytes.len() as u64) };
+/// Exact VRAM bytes allocated by [`upload_dense`] for one sharded dense projection.
+fn estimate_dense_proj_bytes(ty: GgmlType, n_in: usize, n_out: usize, mx: bool, want_dense_frag: bool) -> u64 {
+    if n_in == 0 || n_out == 0 {
+        return 0;
+    }
+    let elems = (n_in * n_out) as u64;
+    let base = if !n_in.is_multiple_of(32) {
+        if ty.has_gpu_kernel() {
+            ty.bytes_for(elems)
+        } else {
+            n_in * n_out * 4
+        }
+    } else if mx {
+        GgmlType::MXFP4.bytes_for(elems)
+    } else {
+        GgmlType::Q8_0.bytes_for(elems)
+    } as u64
+        + PAD as u64;
+    let frag = if want_dense_frag && !mx && n_in.is_multiple_of(32) && n_out.is_multiple_of(32) && n_in <= DENSE_MAX_K {
+        GgmlType::Q8_0.bytes_for(elems) as u64 + PAD as u64
+    } else {
+        0
+    };
+    base.saturating_add(frag)
+}
+
+/// Estimate non-expert VRAM bytes allocated by a layer (matches `upload_dense`, including `Q8_0`
+/// conversion, `PAD`, and optional fragment copies).
+fn estimate_layer_dense_bytes(
+    src: &Src,
+    cfg: &NhConfig,
+    sh: &NhShard,
+    i: usize,
+    mx_dense: bool,
+    want_dense_frag: bool,
+) -> u64 {
+    let proj_bytes = |key: K, n_in: usize, n_out: usize, mx: bool| -> u64 {
+        src.raw2d(&src.name(i, key)).map_or(0, |r| estimate_dense_proj_bytes(r.ty, n_in, n_out, mx, want_dense_frag))
+    };
+    let raw_bytes = |key: K| -> u64 { src.raw2d(&src.name(i, key)).map_or(0, |r| r.bytes.len() as u64 + PAD as u64) };
     let norm_bytes = cfg.hidden as u64 * 4;
-    let w = world.max(1) as u64;
     match cfg.kinds[i] {
         NhKind::Mamba => {
             norm_bytes
-                + (raw_bytes(K::SsmIn) + raw_bytes(K::SsmOut)) / w
-                + (cfg.conv_dim() * cfg.conv_k + cfg.conv_dim() + cfg.m_heads * 3 + cfg.d_inner()) as u64 * 4 / w
+                + proj_bytes(K::SsmIn, cfg.hidden, sh.proj_dim, mx_dense)
+                + proj_bytes(K::SsmOut, sh.d_inner, cfg.hidden, mx_dense)
+                + (sh.conv_dim * cfg.conv_k + sh.conv_dim + sh.m_heads * 3 + sh.d_inner) as u64 * 4
         }
-        NhKind::Attn => norm_bytes + (raw_bytes(K::Q) + raw_bytes(K::Kk) + raw_bytes(K::V) + raw_bytes(K::O)) / w,
+        NhKind::Attn => {
+            norm_bytes
+                + proj_bytes(K::Q, cfg.hidden, sh.q_dim, false)
+                + proj_bytes(K::Kk, cfg.hidden, sh.kv_dim, false)
+                + proj_bytes(K::V, cfg.hidden, sh.kv_dim, false)
+                + proj_bytes(K::O, sh.q_dim, cfg.hidden, false)
+        }
         NhKind::Moe => {
-            let sh = if cfg.shared_ff > 0 { (raw_bytes(K::UpSh) + raw_bytes(K::DownSh)) / w } else { 0 };
-            norm_bytes + raw_bytes(K::Router) + (cfg.n_exp as u64) * 4 + sh
+            let shared = if sh.shared_ff > 0 {
+                proj_bytes(K::UpSh, cfg.hidden, sh.shared_ff, mx_dense)
+                    + proj_bytes(K::DownSh, sh.shared_ff, cfg.hidden, mx_dense)
+            } else {
+                0
+            };
+            norm_bytes + raw_bytes(K::Router) + (cfg.n_exp as u64) * 4 + shared
         }
-        NhKind::Mlp => norm_bytes + (raw_bytes(K::Up) + raw_bytes(K::Down)) / w,
+        NhKind::Mlp => {
+            norm_bytes
+                + proj_bytes(K::Up, cfg.hidden, sh.mlp_ff, mx_dense)
+                + proj_bytes(K::Down, sh.mlp_ff, cfg.hidden, mx_dense)
+        }
     }
 }
 
@@ -1893,13 +1971,17 @@ impl NemotronHBackend {
                 None
             };
 
-            let want_dense_frag = nh_dense_min() > 0 && gms[gi].has_frag();
+            let will_canon_repack = canon.is_some()
+                && (crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                    || std::env::var("TLLM_W8").map_or(true, |v| v != "0"));
+            let want_dense_frag = nh_dense_min() > 0 && gms[gi].has_frag() && !will_canon_repack;
             let dense_frag: RefCell<HashMap<u64, FragDense>> = RefCell::new(HashMap::new());
             let n = cfg.n_layers();
 
             // Pre-plan TLLM-INT8 MoE layers and remaining dense bytes for accurate VRAM budgeting & tiered sizing.
-            let reserve =
-                std::env::var("TLLM_NH_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
+            let explicit_reserve =
+                std::env::var("TLLM_NH_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20);
+            let reserve = explicit_reserve.unwrap_or(3000 << 20);
             let explicit_exp_budget =
                 std::env::var("TLLM_NH_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20);
             let mut exp_budget = explicit_exp_budget.unwrap_or(0);
@@ -1908,12 +1990,28 @@ impl NemotronHBackend {
                     << 20;
             let tiered_slots_override =
                 std::env::var("TLLM_NH_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
+            let min_kv_reserve = if cfg.n_attn() > 0 {
+                let per_req = if opts.kv_bytes_budget == 0 || kv_replicated || world == 1 {
+                    opts.kv_bytes_budget
+                } else {
+                    opts.kv_bytes_budget / world as u64
+                };
+                if per_req > 0 {
+                    per_req.min(256u64 << 20)
+                } else {
+                    256u64 << 20
+                }
+            } else {
+                0
+            };
             let mut layer_i8_plans: Vec<Option<(I8BankPlan, I8BankPlan)>> = Vec::with_capacity(n);
+            let mut layer_i8_fallback: Vec<Option<(I8BankPlan, I8BankPlan)>> = Vec::with_capacity(n);
             let mut layer_i8_need = vec![0u64; n];
+            let mut layer_raw_need = vec![0u64; n];
             let mut layer_dense_est = vec![0u64; n];
             let mut peak_stage = 0usize;
             for i in 0..n {
-                layer_dense_est[i] = estimate_layer_dense_bytes(&src, &cfg, i, world);
+                layer_dense_est[i] = estimate_layer_dense_bytes(&src, &cfg, &sh, i, mx_dense, want_dense_frag);
                 if cfg.kinds[i] == NhKind::Moe
                     && i8_moe.is_some()
                     && canon.is_some()
@@ -1930,16 +2028,46 @@ impl NemotronHBackend {
                         layer_i8_need[i] =
                             up_plan.est_bytes.saturating_add(dn_plan.est_bytes).saturating_add(ptr_tbl) as u64;
                         layer_i8_plans.push(Some((up_plan, dn_plan)));
+                        layer_i8_fallback.push(None);
+                        continue;
+                    }
+                    // Native Q5_0 fragment banks stay resident when they fit; if VRAM runs tight,
+                    // fall back to Q8_0 UnifiedMoeLayer::Tiered instead of OOMing in `load_bank`.
+                    layer_raw_need[i] =
+                        estimate_raw_bank_bytes(&src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?
+                            .saturating_add(estimate_raw_bank_bytes(
+                                &src,
+                                i,
+                                false,
+                                sh.exp_start,
+                                sh.local_exp,
+                                mx_exp,
+                                frag_exp,
+                            )?);
+                    if let (Some(up_fb), Some(dn_fb)) = (
+                        i8_bank_plan(&src, i, true, sh.exp_start, sh.local_exp, false)?,
+                        i8_bank_plan(&src, i, false, sh.exp_start, sh.local_exp, false)?,
+                    ) {
+                        peak_stage = peak_stage.max(up_fb.stage_bytes).max(dn_fb.stage_bytes);
+                        layer_i8_plans.push(None);
+                        layer_i8_fallback.push(Some((up_fb, dn_fb)));
                         continue;
                     }
                 }
                 layer_i8_plans.push(None);
+                layer_i8_fallback.push(None);
             }
             let mut rem_dense_after = vec![0u64; n];
+            let mut rem_i8_from = vec![0usize; n];
             let mut acc_dense = 0u64;
+            let mut acc_i8 = 0usize;
             for i in (0..n).rev() {
                 rem_dense_after[i] = acc_dense;
                 acc_dense = acc_dense.saturating_add(layer_dense_est[i]);
+                if layer_i8_plans[i].is_some() || layer_i8_fallback[i].is_some() {
+                    acc_i8 += 1;
+                }
+                rem_i8_from[i] = acc_i8;
             }
             let mut i8_stage = if i8_moe.is_some() && canon.is_some() && peak_stage > 0 {
                 Some(s.alloc_zeros::<u8>(peak_stage)?)
@@ -2046,54 +2174,14 @@ impl NemotronHBackend {
                         } else {
                             (None, None)
                         };
-                        let experts = if let (Some(_), Some(c), Some((up_plan, dn_plan)), Some(stage)) =
-                            (&i8_moe, &canon, &layer_i8_plans[i], i8_stage.as_mut())
-                        {
-                            let need_i8 = layer_i8_need[i];
-                            let cur_free = ctx.mem_get_info()?.0 as u64;
-                            let fits_res = if explicit_exp_budget.is_some() {
-                                need_i8 <= exp_budget
-                            } else {
-                                cur_free > need_i8.saturating_add(rem_dense_after[i]).saturating_add(reserve)
-                            };
-                            if fits_res {
-                                if explicit_exp_budget.is_some() {
-                                    exp_budget = exp_budget.saturating_sub(need_i8);
-                                }
-                                let u_up = load_resident_i8_matrix(
-                                    &s,
-                                    &c.k,
-                                    &src,
-                                    i,
-                                    true,
-                                    sh.exp_start,
-                                    sh.local_exp,
-                                    cfg.n_exp,
-                                    up_plan,
-                                    stage,
-                                )?;
-                                let u_down = load_resident_i8_matrix(
-                                    &s,
-                                    &c.k,
-                                    &src,
-                                    i,
-                                    false,
-                                    sh.exp_start,
-                                    sh.local_exp,
-                                    cfg.n_exp,
-                                    dn_plan,
-                                    stage,
-                                )?;
-                                let tracker = SlotTracker::new(cfg.n_exp, 0, TieredSlotPolicy::default());
-                                let um = UnifiedMoeLayer::new(None, u_up, u_down, tracker);
-                                n_res_unified += 1;
-                                MoeExperts::ResidentUnified(um)
-                            } else {
-                                let rem_tiered = if explicit_exp_budget.is_some() {
-                                    layer_i8_need[i..].iter().filter(|&&b| b > 0 && b > exp_budget).count()
-                                } else {
-                                    layer_i8_need[i..].iter().filter(|&&b| b > 0).count()
-                                };
+                        let experts = {
+                            let mut load_tiered = |cur_free: u64,
+                                                   c: &crate::w4_marlin::CanonicalLinear,
+                                                   up_plan: &I8BankPlan,
+                                                   dn_plan: &I8BankPlan,
+                                                   stage: &mut CudaSlice<u8>,
+                                                   rem_tiered: usize|
+                             -> Result<MoeExperts> {
                                 let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
                                     up_plan.repack_ty,
                                     up_plan.n_in,
@@ -2105,31 +2193,24 @@ impl NemotronHBackend {
                                 )) as u64;
                                 let ptr_table_bytes =
                                     (2 * 3 * cfg.n_exp * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
-                                let min_kv_reserve = if cfg.n_attn() > 0 {
-                                    let per_req = if opts.kv_bytes_budget == 0 || kv_replicated || world == 1 {
-                                        opts.kv_bytes_budget
-                                    } else {
-                                        opts.kv_bytes_budget / world as u64
-                                    };
-                                    if per_req > 0 {
-                                        per_req
-                                    } else {
-                                        256u64 << 20
-                                    }
-                                } else {
-                                    0
-                                };
-                                let headroom = tiered_reserve
+                                let base_headroom = tiered_reserve
                                     .saturating_add(i8_scratch_est)
                                     .saturating_add(rem_dense_after[i])
-                                    .saturating_add(state_reserve_est)
                                     .saturating_add(min_kv_reserve)
                                     .saturating_add(ptr_table_bytes)
                                     .saturating_add(slot_bytes);
+                                let full_headroom = base_headroom.saturating_add(state_reserve_est);
+                                let headroom = if cur_free > full_headroom.saturating_add(slot_bytes) {
+                                    full_headroom
+                                } else {
+                                    // Tight VRAM (e.g. Q5_0 resident layers loaded earlier on a 24 GiB GPU):
+                                    // reserve 1 sequence of recurrent state so tiered fallback still succeeds.
+                                    base_headroom.saturating_add(state_bytes_rank)
+                                };
                                 ensure!(
                                     cur_free > headroom.saturating_add(slot_bytes),
                                     "Nemotron-H: rank {gi} layer {i} tiered experts need at least {:.1} MiB for \
-                                     1 VRAM slot + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
+                                         1 VRAM slot + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
                                     slot_bytes as f64 / (1u64 << 20) as f64,
                                     headroom as f64 / (1u64 << 20) as f64,
                                     cur_free as f64 / (1u64 << 20) as f64
@@ -2152,15 +2233,24 @@ impl NemotronHBackend {
                                         free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
                                         headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
                                         "Nemotron-H: falling back to UnifiedMoeLayer::Tiered \
-                                         (pinned host RAM + bounded VRAM slots)"
+                                             (pinned host RAM + bounded VRAM slots)"
                                     );
+                                    if headroom < full_headroom {
+                                        tracing::warn!(
+                                            rank = gi,
+                                            "Nemotron-H: reduced tiered state reservation from {:.1} MiB \
+                                                 to 1-seq ({:.1} MiB) to fit in VRAM",
+                                            state_reserve_est as f64 / (1u64 << 20) as f64,
+                                            state_bytes_rank as f64 / (1u64 << 20) as f64
+                                        );
+                                    }
                                     if n_slots < cfg.top_k {
                                         tracing::warn!(
                                             rank = gi,
                                             n_slots,
                                             top_k = cfg.top_k,
                                             "Nemotron-H: tiered VRAM slots < top_k; single-token decode will split \
-                                             into waves"
+                                                 into waves"
                                         );
                                     }
                                 }
@@ -2193,15 +2283,135 @@ impl NemotronHBackend {
                                     stage,
                                 )?;
                                 let tracker = SlotTracker::new(cfg.n_exp, n_slots, TieredSlotPolicy::default());
-                                let um = UnifiedMoeLayer::new(None, u_up, u_down, tracker);
-                                n_tiered += 1;
-                                MoeExperts::Tiered(Box::new(RefCell::new(um)))
-                            }
-                        } else {
-                            n_res_raw += 1;
-                            MoeExperts::ResidentRaw {
-                                up: load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
-                                down: load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                                Ok(MoeExperts::Tiered(Box::new(RefCell::new(UnifiedMoeLayer::new(
+                                    None, u_up, u_down, tracker,
+                                )))))
+                            };
+
+                            if let (Some(_), Some(c), Some((up_plan, dn_plan)), Some(stage)) =
+                                (&i8_moe, &canon, &layer_i8_plans[i], i8_stage.as_mut())
+                            {
+                                let need_i8 = layer_i8_need[i];
+                                let cur_free = ctx.mem_get_info()?.0 as u64;
+                                let ptr_tbl_rem =
+                                    (2 * 3 * cfg.n_exp * std::mem::size_of::<u64>() * rem_i8_from[i].max(1)) as u64;
+                                let slot_guard = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    up_plan.repack_ty,
+                                    up_plan.n_in,
+                                    up_plan.n_out,
+                                ) + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    dn_plan.repack_ty,
+                                    dn_plan.n_in,
+                                    dn_plan.n_out,
+                                )) as u64
+                                    * 2;
+                                let res_reserve = reserve.max(
+                                    tiered_reserve
+                                        .saturating_add(i8_scratch_est)
+                                        .saturating_add(state_reserve_est)
+                                        .saturating_add(min_kv_reserve)
+                                        .saturating_add(ptr_tbl_rem)
+                                        .saturating_add(slot_guard),
+                                );
+                                let fits_vram =
+                                    cur_free > need_i8.saturating_add(rem_dense_after[i]).saturating_add(res_reserve);
+                                let fits_res = if explicit_exp_budget.is_some() {
+                                    need_i8 <= exp_budget && fits_vram
+                                } else {
+                                    fits_vram
+                                };
+                                if fits_res {
+                                    if explicit_exp_budget.is_some() {
+                                        exp_budget = exp_budget.saturating_sub(need_i8);
+                                    }
+                                    let u_up = load_resident_i8_matrix(
+                                        &s,
+                                        &c.k,
+                                        &src,
+                                        i,
+                                        true,
+                                        sh.exp_start,
+                                        sh.local_exp,
+                                        cfg.n_exp,
+                                        up_plan,
+                                        stage,
+                                    )?;
+                                    let u_down = load_resident_i8_matrix(
+                                        &s,
+                                        &c.k,
+                                        &src,
+                                        i,
+                                        false,
+                                        sh.exp_start,
+                                        sh.local_exp,
+                                        cfg.n_exp,
+                                        dn_plan,
+                                        stage,
+                                    )?;
+                                    let tracker = SlotTracker::new(cfg.n_exp, 0, TieredSlotPolicy::default());
+                                    let um = UnifiedMoeLayer::new(None, u_up, u_down, tracker);
+                                    n_res_unified += 1;
+                                    MoeExperts::ResidentUnified(um)
+                                } else {
+                                    let rem_tiered = if explicit_exp_budget.is_some() && fits_vram {
+                                        layer_i8_need[i..].iter().filter(|&&b| b > 0 && b > exp_budget).count().max(1)
+                                    } else {
+                                        rem_i8_from[i].max(1)
+                                    };
+                                    let m = load_tiered(cur_free, c, up_plan, dn_plan, stage, rem_tiered)?;
+                                    n_tiered += 1;
+                                    m
+                                }
+                            } else if let (Some(_), Some(c), Some((up_fb, dn_fb)), Some(stage)) =
+                                (&i8_moe, &canon, &layer_i8_fallback[i], i8_stage.as_mut())
+                            {
+                                // Keep native Q5_0 fragment banks resident whenever they fit with runtime headroom
+                                // (1.55x smaller than Q8_0: fits Cascade-3 Q4_K_S TP1 on a single 24 GiB GPU);
+                                // otherwise fall back seamlessly to UnifiedMoeLayer::Tiered.
+                                let raw_need = layer_raw_need[i];
+                                let cur_free = ctx.mem_get_info()?.0 as u64;
+                                let raw_reserve = explicit_reserve.unwrap_or(
+                                    tiered_reserve
+                                        .saturating_add(i8_scratch_est)
+                                        .saturating_add(min_kv_reserve)
+                                        .saturating_add(state_bytes_rank),
+                                );
+                                let fits_vram =
+                                    cur_free > raw_need.saturating_add(rem_dense_after[i]).saturating_add(raw_reserve);
+                                let fits_raw = if explicit_exp_budget.is_some() {
+                                    raw_need <= exp_budget && fits_vram
+                                } else {
+                                    fits_vram
+                                };
+                                if fits_raw {
+                                    if explicit_exp_budget.is_some() {
+                                        exp_budget = exp_budget.saturating_sub(raw_need);
+                                    }
+                                    n_res_raw += 1;
+                                    MoeExperts::ResidentRaw {
+                                        up: load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                                        down: load_bank(
+                                            &s,
+                                            &src,
+                                            i,
+                                            false,
+                                            sh.exp_start,
+                                            sh.local_exp,
+                                            mx_exp,
+                                            frag_exp,
+                                        )?,
+                                    }
+                                } else {
+                                    let m = load_tiered(cur_free, c, up_fb, dn_fb, stage, rem_i8_from[i].max(1))?;
+                                    n_tiered += 1;
+                                    m
+                                }
+                            } else {
+                                n_res_raw += 1;
+                                MoeExperts::ResidentRaw {
+                                    up: load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                                    down: load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                                }
                             }
                         };
                         LayerW::Moe(MoeW { norm, router, bias: v(K::RouterBias)?, experts, up_sh, down_sh })
@@ -2274,8 +2484,9 @@ impl NemotronHBackend {
                     }
                 }
                 let extra = net_extra.saturating_add(peak_one);
-                let fits =
-                    ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+                let fits = ctx
+                    .mem_get_info()
+                    .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(512u64 << 20));
                 if fits {
                     let mut n_rep = 0usize;
                     let t0 = std::time::Instant::now();
@@ -4617,5 +4828,35 @@ mod tests {
         gpu.release(seq);
         gpu.release(2);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dense_and_bank_byte_estimates_match_upload_paths() {
+        // Cascade-3 Q4_K_S dense projection converted to Q8_0 (with and without redundant frag copy).
+        let (n_in, n_out) = (2688usize, 3712usize);
+        let raw_q4k = GgmlType::Q4K.bytes_for((n_in * n_out) as u64) as u64;
+        let q8_only = estimate_dense_proj_bytes(GgmlType::Q4K, n_in, n_out, false, false);
+        let q8_plus_frag = estimate_dense_proj_bytes(GgmlType::Q4K, n_in, n_out, false, true);
+        let exp_q8 = GgmlType::Q8_0.bytes_for((n_in * n_out) as u64) as u64 + PAD as u64;
+        assert_eq!(q8_only, exp_q8);
+        assert_eq!(q8_plus_frag, exp_q8 * 2);
+        assert!(q8_only > raw_q4k && q8_plus_frag > raw_q4k * 3);
+        // MXFP4 dense projection never allocates a fragment copy.
+        assert_eq!(
+            estimate_dense_proj_bytes(GgmlType::Q8_0, n_in, n_out, true, true),
+            GgmlType::MXFP4.bytes_for((n_in * n_out) as u64) as u64 + PAD as u64
+        );
+        // Non-32-aligned weights stay native when a GPU kernel exists.
+        assert_eq!(
+            estimate_dense_proj_bytes(GgmlType::F32, 30, 16, false, true),
+            GgmlType::F32.bytes_for(30 * 16) as u64 + PAD as u64
+        );
+        // Q5_K / Q6_K must not be accepted as native I8MoeKernels formats.
+        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q5K, 256));
+        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q6K, 256));
+        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 2688));
+        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 1856));
+        assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 256));
+        assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q8_0, 2688));
     }
 }
