@@ -921,13 +921,32 @@ impl MiniMaxM3Backend {
             .sum::<u64>()
             + (n_idx_meta * block_size * cfg.idx_dim) as u64;
         let min_blocks = max_context.div_ceil(block_size).max(1);
-        let budget_blocks = if opts.kv_bytes_budget > 0 && per_block_bytes > 0 {
-            (opts.kv_bytes_budget / per_block_bytes) as usize
+        let budget_blocks = if let Ok(v) = std::env::var("TLLM_MINIMAX_KV_BLOCKS") {
+            v.parse::<usize>().unwrap_or(min_blocks).max(1)
+        } else if opts.kv_bytes_budget > 0 && per_block_bytes > 0 {
+            let raw = (opts.kv_bytes_budget / per_block_bytes) as usize;
+            // On tight VRAM GPUs (`<= 28 GiB`) running large MoE models, `planner.rs`'s `kv_bytes`
+            // does not deduct the `UnifiedMoeLayer::Tiered` VRAM slot pool. Cap `kv_pool` so
+            // `>= 10 GiB` remains free for resident/tiered experts (still covering full `max_context`).
+            let min_total_vram =
+                tp.ctxs.iter().map(|c| c.mem_get_info().map(|(_, tot)| tot as u64).unwrap_or(0)).min().unwrap_or(0);
+            if has_any_moe && min_total_vram <= (28u64 << 30) {
+                let cap_bytes = 2u64 << 30;
+                raw.min((cap_bytes / per_block_bytes).max(min_blocks as u64) as usize)
+            } else {
+                raw
+            }
         } else {
             min_blocks
         };
         let num_kv_blocks = budget_blocks.max(min_blocks);
         let kv_pool_est_bytes = ((num_kv_blocks + 1) as u64).saturating_mul(per_block_bytes);
+        tracing::info!(
+            num_kv_blocks,
+            kv_pool_mib = format_args!("{:.1}", kv_pool_est_bytes as f64 / (1u64 << 20) as f64),
+            max_context,
+            "minimax-m3: sized paged KV + indexer pool"
+        );
 
         type RankLoadOut = (DevW, PagedKvPool, Vec<Option<CudaSlice<u8>>>, usize, usize, usize);
         let (ctxs, streams) = (&tp.ctxs, &tp.streams);

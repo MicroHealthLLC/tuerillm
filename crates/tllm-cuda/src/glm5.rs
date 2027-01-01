@@ -1317,7 +1317,7 @@ impl Glm5Backend {
                     // `glm5-next` GGUFs store `ssm_a = -exp(A_log)` (all negative, e.g. `[-11.6, -1.04]`),
                     // while `bailingmoe3` stores `+exp(A_log)` (all positive). `ling_kda_prep_f32` expects
                     // `+exp(A_log)` in `exp(lower_bound * sigmoid((f + dt) * a[h]))`, so negate when negative.
-                    let a = if a_host.iter().copied().fold(0.0f32, f32::max) < 0.0 {
+                    let a = if a_host.iter().copied().fold(f32::NEG_INFINITY, f32::max) < 0.0 {
                         if il == 0 && gi == 0 {
                             tracing::info!(
                                 "glm5: negating negative ssm_a (-exp(A_log)) to +exp(A_log) for ling_kda_prep_f32"
