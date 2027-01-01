@@ -20,6 +20,8 @@ pub const W8_PTX: &str = include_str!("../ptx/tllm_w8.sm_86.ptx");
 pub const CQ4K_PTX: &str = include_str!("../ptx/tllm_compact_q4k.sm_86.ptx");
 pub const I8TC_PTX: &str = include_str!("../ptx/tllm_int8_marlin.sm_86.ptx");
 pub const I8MOE_PTX: &str = include_str!("../ptx/tllm_int8_moe.sm_86.ptx");
+pub const FP8_SM86_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_86.ptx");
+pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 
 /// Loaded `TLLM-INT8` Grouped-by-Expert (`BM=16`) Tensor-Core MoE kernel suite.
 /// Reuses the exact same `(p0, p1, p2)` weight layout as `I8tcWeight` for zero-repack
@@ -1141,6 +1143,330 @@ impl CanonicalLinear {
         if w.out_scale != 1.0 {
             k.scale(y, w.out_scale, m * w.n_out as u32)?;
         }
+        Ok(true)
+    }
+}
+
+/// Loaded `TLLM-FP8` (`E4M3FN`) Tensor-Core GEMM & GEMV kernel suite
+/// (`kernels/cuda/tllm_int8_fp8.cu`).
+///
+/// Uses native `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` on Ada/Hopper+ (`cc >= 8.9`),
+/// and exact branchless `E4M3FN -> f16` + `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+/// on Ampere (`cc 8.0..8.6`).
+pub struct Fp8Kernels {
+    repack: CudaFunction,
+    quant_f32_to_fp8: CudaFunction,
+    m16: CudaFunction,
+    m16_at: CudaFunction,
+    m32: CudaFunction,
+    m32_at: CudaFunction,
+    m1_f32: CudaFunction,
+    native_fp8_mma: bool,
+}
+
+impl Fp8Kernels {
+    /// True if `TLLM-FP8` dispatch is enabled (`TLLM_FP8=0` disables).
+    pub fn enabled() -> bool {
+        std::env::var("TLLM_FP8").map_or(true, |v| v != "0")
+    }
+
+    /// True when `(k, n_out)` satisfies kernel alignment (`k > 0`, `k % 32 == 0`, `n_out > 0`).
+    pub fn supports_shape(k: usize, n_out: usize) -> bool {
+        k > 0 && k.is_multiple_of(32) && n_out > 0
+    }
+
+    /// True when `TLLM_FP8` is enabled and `(k, n_out)` satisfies kernel alignment.
+    pub fn can_dispatch(k: usize, n_out: usize) -> bool {
+        Self::enabled() && Self::supports_shape(k, n_out)
+    }
+
+    /// Exact byte size of canonical packed `[K/32, N_pad/64, 128] uint4` FP8 weight tiles.
+    pub fn packed_bytes(k: usize, n_out: usize) -> usize {
+        (k / 32) * n_out.div_ceil(64) * 128 * 16
+    }
+
+    /// Wave-balanced default split-K factor for `TLLM-FP8` (`sk=8` for `m<=16`, `sk=4` for `m<=32`).
+    pub fn default_split_k(m: usize, k: usize, _n_out: usize) -> usize {
+        if m > 32 || k < 1024 {
+            1
+        } else if m <= 16 {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// True when loaded with native Ada/Hopper+ `sm_89` `e4m3` MMA PTX.
+    pub fn is_native_fp8_mma(&self) -> bool {
+        self.native_fp8_mma
+    }
+
+    /// Load `tllm_int8_fp8` PTX for `ctx`: selects `sm_89` PTX when `cc >= (8, 9)`, else `sm_86`.
+    /// Returns `Ok(None)` on pre-Ampere GPUs (`cc < 8.0`) or when `TLLM_FP8=0`.
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        if !Self::enabled() {
+            return Ok(None);
+        }
+        let cc = ctx.compute_capability().unwrap_or((0, 0));
+        if cc.0 < 8 {
+            return Ok(None);
+        }
+        let native_fp8_mma = cc >= (8, 9);
+        let src = if native_fp8_mma { FP8_SM89_PTX } else { FP8_SM86_PTX };
+        let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(src)).context("load tllm_int8_fp8 PTX")?;
+        Ok(Some(Self {
+            repack: m.load_function("tllm_repack_fp8_e4m3_tc")?,
+            quant_f32_to_fp8: m.load_function("tllm_quant_f32_to_fp8")?,
+            m16: m.load_function("tllm_fp8_m16")?,
+            m16_at: m.load_function("tllm_fp8_m16_at")?,
+            m32: m.load_function("tllm_fp8_m32")?,
+            m32_at: m.load_function("tllm_fp8_m32_at")?,
+            m1_f32: m.load_function("tllm_fp8_m1_f32")?,
+            native_fp8_mma,
+        }))
+    }
+
+    /// Repack row-major `E4M3FN` `[n_real, k]` bytes into canonical `[k/32, n_pad/64, 128] uint4`.
+    /// Returns `n_pad` (`n_real.div_ceil(64) * 64`).
+    pub fn repack_e4m3(
+        &self,
+        s: &Arc<CudaStream>,
+        out_q: &mut CudaSlice<u8>,
+        src_u8: &CudaSlice<u8>,
+        k: usize,
+        n_real: usize,
+    ) -> Result<usize> {
+        if !Self::supports_shape(k, n_real) {
+            bail!("tllm_fp8 repack: requires k > 0 && k % 32 == 0 && n_real > 0, got k={k}, n_real={n_real}");
+        }
+        let n_pad = n_real.div_ceil(64) * 64;
+        let need_src = n_real.checked_mul(k).context("tllm_fp8 repack: src size overflow")?;
+        let need_dst = Self::packed_bytes(k, n_real);
+        if src_u8.len() < need_src {
+            bail!("tllm_fp8 repack: src_u8 len {} < {need_src}", src_u8.len());
+        }
+        if out_q.len() < need_dst {
+            bail!("tllm_fp8 repack: out_q len {} < {need_dst}", out_q.len());
+        }
+        let total_g = ((k / 32) * (n_pad / 64)) as u32;
+        let cfg =
+            LaunchConfig { grid_dim: (total_g.div_ceil(4).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let (k_i, nr_i, np_i) = (k as i32, n_real as i32, n_pad as i32);
+        let mut lb = s.launch_builder(&self.repack);
+        lb.arg(out_q).arg(src_u8).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(n_pad)
+    }
+
+    /// Quantize row-major `x_f32 [m, k]` into per-row scaled `E4M3FN` (`out_u8 [m, k]`, `out_scale [m]`).
+    pub fn quant_f32_to_fp8(
+        &self,
+        s: &Arc<CudaStream>,
+        out_u8: &mut CudaSlice<u8>,
+        out_scale: &mut CudaSlice<f32>,
+        x_f32: &CudaSlice<f32>,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        let elems = m.checked_mul(k).context("tllm_fp8 quant: size overflow")?;
+        if x_f32.len() < elems {
+            bail!("tllm_fp8 quant: x_f32 len {} < {elems}", x_f32.len());
+        }
+        if out_u8.len() < elems {
+            bail!("tllm_fp8 quant: out_u8 len {} < {elems}", out_u8.len());
+        }
+        if out_scale.len() < m {
+            bail!("tllm_fp8 quant: out_scale len {} < {m}", out_scale.len());
+        }
+        let cfg = LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let (m_i, k_i) = (m as i32, k as i32);
+        let mut lb = s.launch_builder(&self.quant_f32_to_fp8);
+        lb.arg(out_u8).arg(out_scale).arg(x_f32).arg(&m_i).arg(&k_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Zero-atomic `m=1` GEMV: `out[n_real] = (W_fp8 * x_f32) * row_scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_m1(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        x_f32: &CudaSlice<f32>,
+        q: &CudaSlice<u8>,
+        row_scale: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_real: usize,
+    ) -> Result<()> {
+        if !Self::supports_shape(k, n_real) {
+            bail!("tllm_fp8 m1: requires k > 0 && k % 32 == 0 && n_real > 0, got k={k}, n_real={n_real}");
+        }
+        let need_q = Self::packed_bytes(k, n_real);
+        if out.len() < n_real {
+            bail!("tllm_fp8 m1: out len {} < {n_real}", out.len());
+        }
+        if x_f32.len() < k {
+            bail!("tllm_fp8 m1: x_f32 len {} < {k}", x_f32.len());
+        }
+        if q.len() < need_q {
+            bail!("tllm_fp8 m1: q len {} < {need_q}", q.len());
+        }
+        if let Some(rs) = row_scale {
+            if rs.len() < n_real {
+                bail!("tllm_fp8 m1: row_scale len {} < {n_real}", rs.len());
+            }
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (n_real.div_ceil(64) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 3 * 64 * 4,
+        };
+        let (k_i, n_i) = (k as i32, n_real as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(&self.m1_f32);
+        lb.arg(out).arg(x_f32).arg(q);
+        if let Some(rs) = row_scale {
+            lb.arg(rs);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&k_i).arg(&n_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Execute `out[m, n_real] = (act_fp8 * W_fp8^T) * act_scale * row_scale`.
+    /// Selects `m16`/`m32` tile and single-split (zero-atomic) or split-K `atomicAdd` kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_gemm(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        act_fp8: &CudaSlice<u8>,
+        act_scale: Option<&CudaSlice<f32>>,
+        q: &CudaSlice<u8>,
+        row_scale: Option<&CudaSlice<f32>>,
+        m: usize,
+        k: usize,
+        n_real: usize,
+        split_k: usize,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        if !Self::supports_shape(k, n_real) {
+            bail!("tllm_fp8 gemm: requires k > 0 && k % 32 == 0 && n_real > 0, got k={k}, n_real={n_real}");
+        }
+        let need_out = m.checked_mul(n_real).context("tllm_fp8 gemm: out size overflow")?;
+        let need_act = m.checked_mul(k).context("tllm_fp8 gemm: act size overflow")?;
+        let need_q = Self::packed_bytes(k, n_real);
+        if out.len() < need_out {
+            bail!("tllm_fp8 gemm: out len {} < {need_out}", out.len());
+        }
+        if act_fp8.len() < need_act {
+            bail!("tllm_fp8 gemm: act_fp8 len {} < {need_act}", act_fp8.len());
+        }
+        if q.len() < need_q {
+            bail!("tllm_fp8 gemm: q len {} < {need_q}", q.len());
+        }
+        if let Some(asc) = act_scale {
+            if asc.len() < m {
+                bail!("tllm_fp8 gemm: act_scale len {} < {m}", asc.len());
+            }
+        }
+        if let Some(rs) = row_scale {
+            if rs.len() < n_real {
+                bail!("tllm_fp8 gemm: row_scale len {} < {n_real}", rs.len());
+            }
+        }
+
+        let k_grps = k / 32;
+        let sk = split_k.max(1);
+        let (f, kg_ps, eff_sk) = if sk == 1 {
+            let f = if m <= 16 { &self.m16 } else { &self.m32 };
+            (f, k_grps, 1usize)
+        } else {
+            let kg_ps = k_grps.div_ceil(sk).div_ceil(4) * 4;
+            let eff_sk = k_grps.div_ceil(kg_ps).max(1);
+            let f = if m <= 16 {
+                if eff_sk == 1 {
+                    &self.m16
+                } else {
+                    &self.m16_at
+                }
+            } else if eff_sk == 1 {
+                &self.m32
+            } else {
+                &self.m32_at
+            };
+            (f, kg_ps, eff_sk)
+        };
+        if eff_sk > 1 {
+            s.memset_zeros(&mut out.slice_mut(0..need_out))?;
+        }
+        let gz = if m <= 16 { 1 } else { m.div_ceil(32) };
+        let cfg = LaunchConfig {
+            grid_dim: (n_real.div_ceil(64) as u32, eff_sk as u32, gz as u32),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 3 * 1024 * 4,
+        };
+        let (m_i, k_i, n_i, kg_i) = (m as i32, k as i32, n_real as i32, kg_ps as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        lb.arg(out).arg(act_fp8);
+        if let Some(asc) = act_scale {
+            lb.arg(asc);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(q);
+        if let Some(rs) = row_scale {
+            lb.arg(rs);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&m_i).arg(&k_i).arg(&n_i).arg(&kg_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Safe dispatch helper checking `TLLM_FP8 != 0` and `(k, n_real)` alignment.
+    /// Returns `Ok(false)` when disabled or unaligned; otherwise runs `m == 1` GEMV or
+    /// `quant_f32_to_fp8` + `matmul_gemm` and returns `Ok(true)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_matmul_f32(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        x_f32: &CudaSlice<f32>,
+        q: &CudaSlice<u8>,
+        row_scale: Option<&CudaSlice<f32>>,
+        act_fp8: &mut CudaSlice<u8>,
+        act_scale: &mut CudaSlice<f32>,
+        m: usize,
+        k: usize,
+        n_real: usize,
+    ) -> Result<bool> {
+        if !Self::can_dispatch(k, n_real) {
+            return Ok(false);
+        }
+        if m == 0 {
+            return Ok(true);
+        }
+        if m == 1 {
+            self.matmul_m1(s, out, x_f32, q, row_scale, k, n_real)?;
+            return Ok(true);
+        }
+        self.quant_f32_to_fp8(s, act_fp8, act_scale, x_f32, m, k)?;
+        let sk = Self::default_split_k(m, k, n_real);
+        self.matmul_gemm(s, out, act_fp8, Some(act_scale), q, row_scale, m, k, n_real, sk)?;
         Ok(true)
     }
 }

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, CudaViewMut, DevicePtr};
 
 use crate::w4_marlin::{I8MoeKernels, I8tcKind, I8tcWeight};
 
@@ -558,6 +558,36 @@ impl PinnedPlane {
         Self { ptr, len, pinned: false, fallback }
     }
 
+    /// Allocate a zero-initialized page-locked host buffer (falls back to `Vec<u8>` without CUDA).
+    pub fn zeros(len: usize) -> Self {
+        if len == 0 {
+            return Self { ptr: std::ptr::null_mut(), len: 0, pinned: false, fallback: Vec::new() };
+        }
+        if crate::driver_present() {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host alloc/free
+            let rc = unsafe { cu::cuMemHostAlloc(&mut raw, len, cu::CU_MEMHOSTALLOC_PORTABLE) };
+            if rc == cu::CUresult::CUDA_SUCCESS && !raw.is_null() {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — zero-initialize CUDA pinned host buffer
+                unsafe { std::ptr::write_bytes(raw as *mut u8, 0, len) };
+                return Self { ptr: raw as *mut u8, len, pinned: true, fallback: Vec::new() };
+            }
+        }
+        let mut fallback = vec![0u8; len];
+        let ptr = fallback.as_mut_ptr();
+        Self { ptr, len, pinned: false, fallback }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     #[inline]
     pub fn slice(&self, off: usize, size: usize) -> &[u8] {
         assert!(off + size <= self.len);
@@ -566,6 +596,17 @@ impl PinnedPlane {
             unsafe { std::slice::from_raw_parts(self.ptr.add(off), size) }
         } else {
             &self.fallback[off..off + size]
+        }
+    }
+
+    #[inline]
+    pub fn slice_mut(&mut self, off: usize, size: usize) -> &mut [u8] {
+        assert!(off + size <= self.len);
+        if self.pinned {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked mutable pinned host view
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off), size) }
+        } else {
+            &mut self.fallback[off..off + size]
         }
     }
 
@@ -825,6 +866,181 @@ impl NvmePlane {
     }
 }
 
+/// Host-side backing store for one canonical `(p0, p1, p2)` expert plane in [`TieredI8Matrix`].
+///
+/// Unifies Tier 2 (page-locked host RAM) and Tier 3 (`O_DIRECT` NVMe/SSD streaming) behind the
+/// exact same zero-repack byte layout.
+pub enum HostBacking {
+    /// Page-locked host RAM (`cuMemHostAlloc`, with `Vec<u8>` fallback when no CUDA driver is present).
+    Pinned(PinnedPlane),
+    /// Direct file/NVMe-backed streaming reader with optional Linux `O_DIRECT`.
+    Nvme(NvmePlane),
+}
+
+impl HostBacking {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Pinned(p) => p.len(),
+            Self::Nvme(n) => n.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_nvme(&self) -> bool {
+        matches!(self, Self::Nvme(_))
+    }
+
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(p) if p.is_pinned())
+    }
+
+    #[inline]
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Nvme(n) if n.is_direct())
+    }
+
+    /// Read `dst.len()` bytes starting at logical plane offset `off` into `dst`.
+    pub fn read_slice_into(&self, off: usize, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Pinned(p) => {
+                let end = off
+                    .checked_add(dst.len())
+                    .ok_or_else(|| anyhow::anyhow!("HostBacking::Pinned: read range overflow"))?;
+                if end > p.len() {
+                    bail!("HostBacking::Pinned: read [{off}, {end}) out of bounds for plane len {}", p.len());
+                }
+                dst.copy_from_slice(p.slice(off, dst.len()));
+                Ok(())
+            }
+            Self::Nvme(n) => n.read_slice_into(off, dst),
+        }
+    }
+
+    /// Read `size` bytes starting at logical plane offset `off` into a new `Vec<u8>`.
+    pub fn read_slice(&self, off: usize, size: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; size];
+        self.read_slice_into(off, &mut buf)?;
+        Ok(buf)
+    }
+}
+
+/// Byte offsets and lengths of canonical `(p0, p1, p2)` planes packed into one aligned file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneFileLayout {
+    pub p0_off: u64,
+    pub p0_len: usize,
+    pub p1_off: u64,
+    pub p1_len: usize,
+    pub p2_off: u64,
+    pub p2_len: usize,
+    pub align: usize,
+}
+
+/// Write canonical `(p0, p1, p2)` expert bytes into a single file with each plane padded and
+/// aligned to `align` bytes (power of two) for zero-repack `O_DIRECT` [`NvmePlane`] streaming.
+pub fn write_aligned_plane_file(
+    path: impl AsRef<Path>,
+    p0: &[u8],
+    p1: &[u8],
+    p2: Option<&[u8]>,
+    align: usize,
+) -> Result<PlaneFileLayout> {
+    use std::io::{BufWriter, Write};
+
+    if align == 0 || !align.is_power_of_two() {
+        bail!("write_aligned_plane_file: alignment must be a non-zero power of two, got {align}");
+    }
+    let path_ref = path.as_ref();
+    let file = File::create(path_ref)
+        .with_context(|| format!("write_aligned_plane_file: failed to create {}", path_ref.display()))?;
+    let mut w = BufWriter::new(file);
+    let zeros = vec![0u8; align.min(64 * 1024)];
+    let mut write_padded = |bytes: &[u8]| -> Result<u64> {
+        w.write_all(bytes)?;
+        let rem = bytes.len() % align;
+        let pad = if rem == 0 { 0 } else { align - rem };
+        let mut left = pad;
+        while left > 0 {
+            let chunk = left.min(zeros.len());
+            w.write_all(&zeros[..chunk])?;
+            left -= chunk;
+        }
+        Ok((bytes.len() + pad) as u64)
+    };
+
+    let p0_off = 0u64;
+    let p0_len = p0.len();
+    let p1_off = p0_off + write_padded(p0)?;
+    let p1_len = p1.len();
+    let p2_off = p1_off + write_padded(p1)?;
+    let p2_len = match p2 {
+        Some(bytes) => {
+            let _ = write_padded(bytes)?;
+            bytes.len()
+        }
+        None => 0,
+    };
+    w.flush().with_context(|| format!("write_aligned_plane_file: flush failed for {}", path_ref.display()))?;
+    Ok(PlaneFileLayout { p0_off, p0_len, p1_off, p1_len, p2_off, p2_len, align })
+}
+
+/// Open `(p0, p1, p2)` [`NvmePlane`] handles from a file written with [`write_aligned_plane_file`].
+pub fn open_aligned_plane_file(
+    path: impl AsRef<Path>,
+    layout: &PlaneFileLayout,
+    use_direct: bool,
+) -> Result<(NvmePlane, NvmePlane, Option<NvmePlane>)> {
+    let path_ref = path.as_ref();
+    let p0 = NvmePlane::open_with_align(path_ref, layout.p0_off, layout.p0_len, use_direct, layout.align)?;
+    let p1 = NvmePlane::open_with_align(path_ref, layout.p1_off, layout.p1_len, use_direct, layout.align)?;
+    let p2 = if layout.p2_len > 0 {
+        Some(NvmePlane::open_with_align(path_ref, layout.p2_off, layout.p2_len, use_direct, layout.align)?)
+    } else {
+        None
+    };
+    Ok((p0, p1, p2))
+}
+
+/// Reusable single-expert pinned staging buffer used when streaming from [`HostBacking::Nvme`].
+struct NvmeStaging {
+    p0: PinnedPlane,
+    p1: PinnedPlane,
+    p2: Option<PinnedPlane>,
+}
+
+fn stage_plane(
+    h2d: &Arc<CudaStream>,
+    src: &HostBacking,
+    staging: Option<&mut PinnedPlane>,
+    off: usize,
+    len: usize,
+    dst: &mut CudaViewMut<'_, u8>,
+) -> Result<bool> {
+    match src {
+        HostBacking::Pinned(p) => {
+            h2d.memcpy_htod(p.slice(off, len), dst)?;
+            Ok(false)
+        }
+        HostBacking::Nvme(n) => {
+            if len == 0 {
+                return Ok(false);
+            }
+            let st = staging
+                .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing pinned staging buffer for NVMe plane"))?;
+            n.read_slice_into(off, st.slice_mut(0, len))?;
+            h2d.memcpy_htod(st.slice(0, len), dst)?;
+            Ok(true)
+        }
+    }
+}
+
 /// GPU-resident `(p0, p1, p2)` backing for one MoE matrix (all experts fit in VRAM).
 pub struct ResidentI8Matrix {
     pub kind: I8tcKind,
@@ -836,7 +1052,8 @@ pub struct ResidentI8Matrix {
     _weights: Vec<I8tcWeight>,
 }
 
-/// Tiered `(p0, p1, p2)` backing for one MoE matrix (pinned host RAM + bounded VRAM slot arena).
+/// Tiered `(p0, p1, p2)` backing for one MoE matrix (pinned host RAM or `O_DIRECT` NVMe SSD
+/// + bounded VRAM slot arena).
 pub struct TieredI8Matrix {
     pub kind: I8tcKind,
     pub n_in: usize,
@@ -845,9 +1062,10 @@ pub struct TieredI8Matrix {
     pub b0: usize,
     pub b1: usize,
     pub b2: usize,
-    host_p0: PinnedPlane,
-    host_p1: PinnedPlane,
-    host_p2: Option<PinnedPlane>,
+    host_p0: HostBacking,
+    host_p1: HostBacking,
+    host_p2: Option<HostBacking>,
+    nvme_stage: Option<NvmeStaging>,
     slot_p0: CudaSlice<u8>,
     slot_p1: CudaSlice<u8>,
     slot_p2: Option<CudaSlice<u8>>,
@@ -858,6 +1076,14 @@ pub struct TieredI8Matrix {
     pub p1_ptrs: CudaSlice<u64>,
     pub p2_ptrs: Option<CudaSlice<u64>>,
     h2d: Arc<CudaStream>,
+}
+
+impl TieredI8Matrix {
+    /// True iff any backing plane streams from NVMe/SSD rather than pinned host RAM.
+    #[inline]
+    pub fn is_nvme(&self) -> bool {
+        self.host_p0.is_nvme() || self.host_p1.is_nvme() || self.host_p2.as_ref().is_some_and(HostBacking::is_nvme)
+    }
 }
 
 /// Unified MoE matrix: either 100% resident in VRAM or tiered with zero-repack PCIe streaming.
@@ -942,9 +1168,10 @@ impl UnifiedI8Matrix {
             b0,
             b1,
             b2,
-            host_p0: PinnedPlane::from_bytes(raw_p0),
-            host_p1: PinnedPlane::from_bytes(raw_p1),
-            host_p2: raw_p2.map(PinnedPlane::from_bytes),
+            host_p0: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p0)),
+            host_p1: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p1)),
+            host_p2: raw_p2.map(|b| HostBacking::Pinned(PinnedPlane::from_bytes(b))),
+            nvme_stage: None,
             slot_p0,
             slot_p1,
             slot_p2,
@@ -956,6 +1183,91 @@ impl UnifiedI8Matrix {
             p2_ptrs,
             h2d,
         }))
+    }
+
+    /// Build a zero-repack tiered matrix backed by NVMe/SSD [`NvmePlane`] files (`O_DIRECT` with
+    /// automatic bounce-buffer and buffered fallback) and `n_slots` reusable VRAM slots.
+    ///
+    /// Exact `(p0, p1, p2)` bytes are streamed from SSD into a reusable single-expert pinned
+    /// staging buffer and DMA'd straight into VRAM slots with zero repack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_nvme_planes(
+        ctx: &Arc<CudaContext>,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        n_in: usize,
+        n_out: usize,
+        n_experts: usize,
+        n_slots: usize,
+        b0: usize,
+        b1: usize,
+        b2: usize,
+        p0: NvmePlane,
+        p1: NvmePlane,
+        p2: Option<NvmePlane>,
+    ) -> Result<Self> {
+        let need0 = n_experts.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("from_nvme_planes: p0 size overflow"))?;
+        let need1 = n_experts.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("from_nvme_planes: p1 size overflow"))?;
+        if p0.len() < need0 {
+            bail!("UnifiedI8Matrix::from_nvme_planes: p0 len {} < n_experts*b0 {}", p0.len(), need0);
+        }
+        if p1.len() < need1 {
+            bail!("UnifiedI8Matrix::from_nvme_planes: p1 len {} < n_experts*b1 {}", p1.len(), need1);
+        }
+        if b2 > 0 {
+            let need2 =
+                n_experts.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("from_nvme_planes: p2 size overflow"))?;
+            let Some(ref plane2) = p2 else {
+                bail!("UnifiedI8Matrix::from_nvme_planes: b2={b2} requires Some(p2)");
+            };
+            if plane2.len() < need2 {
+                bail!("UnifiedI8Matrix::from_nvme_planes: p2 len {} < n_experts*b2 {}", plane2.len(), need2);
+            }
+        }
+        let slot_p0 = s.alloc_zeros::<u8>(n_slots * b0)?;
+        let slot_p1 = s.alloc_zeros::<u8>(n_slots * b1)?;
+        let slot_p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(n_slots * b2)).transpose()?;
+        let p0_host_tbl = vec![0u64; n_experts];
+        let p1_host_tbl = vec![0u64; n_experts];
+        let p2_host_tbl = (b2 > 0).then(|| vec![0u64; n_experts]);
+        let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let h2d = ctx.new_stream()?;
+        let nvme_stage = Some(NvmeStaging {
+            p0: PinnedPlane::zeros(b0),
+            p1: PinnedPlane::zeros(b1),
+            p2: (b2 > 0).then(|| PinnedPlane::zeros(b2)),
+        });
+        Ok(Self::Tiered(TieredI8Matrix {
+            kind,
+            n_in,
+            n_out,
+            n_experts,
+            b0,
+            b1,
+            b2,
+            host_p0: HostBacking::Nvme(p0),
+            host_p1: HostBacking::Nvme(p1),
+            host_p2: if b2 > 0 { p2.map(HostBacking::Nvme) } else { None },
+            nvme_stage,
+            slot_p0,
+            slot_p1,
+            slot_p2,
+            p0_host_tbl,
+            p1_host_tbl,
+            p2_host_tbl,
+            p0_ptrs,
+            p1_ptrs,
+            p2_ptrs,
+            h2d,
+        }))
+    }
+
+    /// True iff this matrix streams `(p0, p1, p2)` bytes from NVMe/SSD rather than VRAM or pinned RAM.
+    #[inline]
+    pub fn is_nvme(&self) -> bool {
+        matches!(self, Self::Tiered(t) if t.is_nvme())
     }
 
     #[inline]
@@ -975,7 +1287,10 @@ impl UnifiedI8Matrix {
     }
 
     /// Stage `(eid, slot)` experts into VRAM over the dedicated async H2D stream and sync pointer tables.
-    /// No-op for `Resident`.
+    /// - **`Resident`**: instant no-op.
+    /// - **`Tiered` (`Pinned`)**: direct `memcpy_htod` on the async H2D stream (zero repack).
+    /// - **`Tiered` (`Nvme`)**: reads the exact expert plane slice via [`NvmePlane::read_slice_into`]
+    ///   into a reusable single-expert pinned staging buffer and DMAs it H2D on the async stream.
     pub fn stage_loads(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<()> {
         let Self::Tiered(t) = self else {
             return Ok(());
@@ -986,6 +1301,8 @@ impl UnifiedI8Matrix {
         let base0 = t.slot_p0.device_ptr(compute).0;
         let base1 = t.slot_p1.device_ptr(compute).0;
         let base2 = t.slot_p2.as_ref().map(|p| p.device_ptr(compute).0).unwrap_or(0);
+        let mut stage_dirty = false;
+        let mut need_sync = false;
         for &(eid, slot) in loads {
             if eid >= t.n_experts {
                 continue;
@@ -1011,22 +1328,45 @@ impl UnifiedI8Matrix {
                     }
                 }
             }
-            t.h2d.memcpy_htod(
-                t.host_p0.slice(eid * t.b0, t.b0),
+            if stage_dirty {
+                t.h2d.synchronize()?;
+            }
+            let used_stage0 = stage_plane(
+                &t.h2d,
+                &t.host_p0,
+                t.nvme_stage.as_mut().map(|st| &mut st.p0),
+                eid * t.b0,
+                t.b0,
                 &mut t.slot_p0.slice_mut(slot * t.b0..(slot + 1) * t.b0),
             )?;
-            t.h2d.memcpy_htod(
-                t.host_p1.slice(eid * t.b1, t.b1),
+            let used_stage1 = stage_plane(
+                &t.h2d,
+                &t.host_p1,
+                t.nvme_stage.as_mut().map(|st| &mut st.p1),
+                eid * t.b1,
+                t.b1,
                 &mut t.slot_p1.slice_mut(slot * t.b1..(slot + 1) * t.b1),
             )?;
+            let mut used_stage2 = false;
             if let (Some(hp2), Some(sp2), Some(tbl2)) = (&t.host_p2, &mut t.slot_p2, &mut t.p2_host_tbl) {
-                t.h2d.memcpy_htod(hp2.slice(eid * t.b2, t.b2), &mut sp2.slice_mut(slot * t.b2..(slot + 1) * t.b2))?;
+                used_stage2 = stage_plane(
+                    &t.h2d,
+                    hp2,
+                    t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
+                    eid * t.b2,
+                    t.b2,
+                    &mut sp2.slice_mut(slot * t.b2..(slot + 1) * t.b2),
+                )?;
                 tbl2[eid] = p2_addr;
             }
+            stage_dirty = used_stage0 || used_stage1 || used_stage2;
+            need_sync = true;
             t.p0_host_tbl[eid] = p0_addr;
             t.p1_host_tbl[eid] = p1_addr;
         }
-        t.h2d.synchronize()?;
+        if need_sync {
+            t.h2d.synchronize()?;
+        }
         compute.memcpy_htod(&t.p0_host_tbl, &mut t.p0_ptrs)?;
         compute.memcpy_htod(&t.p1_host_tbl, &mut t.p1_ptrs)?;
         if let (Some(tbl2), Some(d2)) = (&t.p2_host_tbl, &mut t.p2_ptrs) {
@@ -1103,6 +1443,12 @@ impl UnifiedMoeLayer {
     #[inline]
     pub fn is_tiered(&self) -> bool {
         !self.is_resident()
+    }
+
+    /// True iff at least one matrix streams `(p0, p1, p2)` bytes from NVMe/SSD.
+    #[inline]
+    pub fn is_nvme(&self) -> bool {
+        self.gate.as_ref().is_some_and(UnifiedI8Matrix::is_nvme) || self.up.is_nvme() || self.down.is_nvme()
     }
 
     /// Update stored router lookahead hints for subsequent [`Self::stage_and_protect`] calls.
@@ -1430,5 +1776,92 @@ mod tests {
         };
         assert!(!tiered_more.is_noop());
         assert!(tiered_more.needs_more_waves());
+    }
+
+    #[test]
+    fn host_backing_pinned_roundtrip_and_bounds() {
+        let data: Vec<u8> = (0..1024).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        let backing = HostBacking::Pinned(PinnedPlane::from_bytes(&data));
+        assert!(!backing.is_nvme());
+        assert!(!backing.is_direct());
+        assert_eq!(backing.len(), data.len());
+        assert!(!backing.is_empty());
+
+        let got = backing.read_slice(123, 257).expect("pinned read_slice");
+        assert_eq!(got, data[123..380]);
+
+        let mut stage = PinnedPlane::zeros(64);
+        assert_eq!(stage.len(), 64);
+        assert!(!stage.is_empty());
+        assert_eq!(stage.slice(0, 64), &[0u8; 64]);
+        backing.read_slice_into(512, stage.slice_mut(0, 64)).expect("pinned read_slice_into");
+        assert_eq!(stage.slice(0, 64), &data[512..576]);
+
+        assert!(backing.read_slice(1000, 25).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_backing_nvme_aligned_plane_file_roundtrip() {
+        let n_experts = 4;
+        let b0 = 300;
+        let b1 = NVME_DIRECT_ALIGN + 123;
+        let b2 = 57;
+        let p0: Vec<u8> = (0..n_experts * b0).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let p1: Vec<u8> = (0..n_experts * b1).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let p2: Vec<u8> = (0..n_experts * b2).map(|i| ((i * 41 + 5) & 0xff) as u8).collect();
+
+        let path = temp_test_path("aligned_planes");
+        let layout =
+            write_aligned_plane_file(&path, &p0, &p1, Some(&p2), NVME_DIRECT_ALIGN).expect("write aligned plane file");
+        assert_eq!(layout.p0_off, 0);
+        assert_eq!(layout.p0_len, p0.len());
+        assert_eq!(layout.p1_off % NVME_DIRECT_ALIGN as u64, 0);
+        assert_eq!(layout.p1_len, p1.len());
+        assert_eq!(layout.p2_off % NVME_DIRECT_ALIGN as u64, 0);
+        assert_eq!(layout.p2_len, p2.len());
+        assert_eq!(layout.align, NVME_DIRECT_ALIGN);
+
+        for use_direct in [false, true] {
+            let (np0, np1, np2) = open_aligned_plane_file(&path, &layout, use_direct).expect("open aligned plane file");
+            let hb0 = HostBacking::Nvme(np0);
+            let hb1 = HostBacking::Nvme(np1);
+            let hb2 = HostBacking::Nvme(np2.expect("p2 present"));
+
+            assert!(hb0.is_nvme());
+            assert!(hb1.is_nvme());
+            assert!(hb2.is_nvme());
+            assert!(!hb0.is_pinned());
+            assert_eq!(hb0.len(), p0.len());
+            assert_eq!(hb1.len(), p1.len());
+            assert_eq!(hb2.len(), p2.len());
+
+            // Simulate staging each expert through a reusable single-expert PinnedPlane.
+            let mut st0 = PinnedPlane::zeros(b0);
+            let mut st1 = PinnedPlane::zeros(b1);
+            let mut st2 = PinnedPlane::zeros(b2);
+            for eid in 0..n_experts {
+                hb0.read_slice_into(eid * b0, st0.slice_mut(0, b0)).expect("stage p0");
+                hb1.read_slice_into(eid * b1, st1.slice_mut(0, b1)).expect("stage p1");
+                hb2.read_slice_into(eid * b2, st2.slice_mut(0, b2)).expect("stage p2");
+                assert_eq!(st0.slice(0, b0), &p0[eid * b0..(eid + 1) * b0]);
+                assert_eq!(st1.slice(0, b1), &p1[eid * b1..(eid + 1) * b1]);
+                assert_eq!(st2.slice(0, b2), &p2[eid * b2..(eid + 1) * b2]);
+            }
+            assert!(hb0.read_slice(p0.len() - 4, 5).is_err());
+        }
+
+        // Also verify optional p2 == None.
+        let path_no_p2 = temp_test_path("aligned_planes_no_p2");
+        let layout_no_p2 =
+            write_aligned_plane_file(&path_no_p2, &p0, &p1, None, NVME_DIRECT_ALIGN).expect("write without p2");
+        assert_eq!(layout_no_p2.p2_len, 0);
+        let (_, _, np2_none) = open_aligned_plane_file(&path_no_p2, &layout_no_p2, false).expect("open without p2");
+        assert!(np2_none.is_none());
+
+        assert!(write_aligned_plane_file(&path_no_p2, &p0, &p1, None, 3000).is_err());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path_no_p2);
     }
 }
