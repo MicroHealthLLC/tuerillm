@@ -36,6 +36,7 @@ use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{Gguf, Value};
 
+use crate::dflash::PinnedHostD2h;
 use crate::expert_cache::ExpertBank;
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::pixtral_vision::PixtralVisionTower;
@@ -57,10 +58,10 @@ fn prefill_subchunk() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| prefill_subchunk_override().unwrap_or(PREFILL_SUBCHUNK))
 }
-/// Total paged ring capacity (`1024` blocks of 16 = `16384` tokens, ~8 MiB/GPU in FP8) for MTP.
-const MTP_RING_TOKENS: usize = 16_384;
+/// Total paged ring capacity (`2048` blocks of 16 = `32768` tokens, ~16 MiB/GPU in FP8) for MTP.
+const MTP_RING_TOKENS: usize = 32_768;
 /// Concurrent sequence partitions inside the MTP paged KV ring (`1024` tokens per slot).
-const MTP_SEQ_SLOTS: usize = 16;
+const MTP_SEQ_SLOTS: usize = 32;
 /// Number of recent main-model hiddens kept per sequence slot in GPU-resident `MtpHead::h_ring`.
 /// Covers every steady-state decode/verify sync (`m_sync = 1..=8`, `< 2 MiB/GPU` at `h = 4096`).
 const MTP_GPU_RING_ROWS: usize = 8;
@@ -1231,7 +1232,8 @@ struct NcSampleBufs {
     out: CudaSlice<f32>,
     inv_t: CudaSlice<f32>,
     seed: CudaSlice<u64>,
-    out_h: Vec<f32>,
+    out_pin: PinnedHostD2h,
+    rank_seeds_h: Vec<u64>,
 }
 
 /// Pre-allocated per-GPU workspace (`MAX_WS_TOKENS = 64` for persistent decode / MTP verify /
@@ -1304,6 +1306,8 @@ struct NcGpuWorkspace {
     moe_lat_slice: CudaSlice<f32>,
     moe_routed_part: CudaSlice<f32>,
     pinned: PinnedHostArena,
+    /// Page-locked host staging buffer for single-sync batched `AllGreedy` (`best_ids` + `best_vals`) D2H.
+    greedy_pin: PinnedHostD2h,
     // LM head + batched GDP pointers:
     logits: CudaSlice<f32>,
     best_ids: CudaSlice<u32>,
@@ -1627,6 +1631,7 @@ impl NcGpuWorkspace {
             moe_lat_slice: s.alloc_zeros::<f32>(r * max_lat_sh)?,
             moe_routed_part: s.alloc_zeros::<f32>(r * h)?,
             pinned: PinnedHostArena::new(s.context()),
+            greedy_pin: PinnedHostD2h::new(s.context(), 2 * r * core::mem::size_of::<u32>()),
             logits: s.alloc_zeros::<f32>(logit_rows * vocab_sh.max(1))?,
             best_ids: s.alloc_zeros::<u32>(r)?,
             best_vals: s.alloc_zeros::<f32>(r)?,
@@ -2574,7 +2579,7 @@ impl NcMtpChain {
         let draft = s.alloc_zeros::<u32>(MTP_SEQ_SLOTS * MTP_CHAIN_MAX)?;
         let h_ring_idx = s.alloc_zeros::<u32>(MAX_WS_TOKENS)?;
         let last_row_idx = s.alloc_zeros::<u32>(MTP_SEQ_SLOTS)?;
-        // Default initial capacity covers `16 * 64 = 1024` blocks (16384 MTP KV tokens); grown once
+        // Default initial capacity covers `32 * 64 = 2048` blocks (32768 MTP KV tokens); grown once
         // outside capture if a model configures a larger MTP ring.
         let chain_bt = s.alloc_zeros::<u32>(MTP_SEQ_SLOTS * 256)?;
         s.synchronize()?;
@@ -3136,6 +3141,8 @@ struct GpuSeqLinearState {
     pos: usize,
     conv_states: Vec<CudaSlice<f32>>,
     delta_states: Vec<CudaSlice<f32>>,
+    conv_addrs: Vec<u64>,
+    delta_addrs: Vec<u64>,
     conv_ptr_devs: Vec<CudaSlice<u64>>,
     delta_ptr_devs: Vec<CudaSlice<u64>>,
 }
@@ -4658,6 +4665,8 @@ impl NemoChonkBackend {
             let s = &self.tp.streams[gi];
             let mut conv_states = Vec::with_capacity(n_lin);
             let mut delta_states = Vec::with_capacity(n_lin);
+            let mut conv_addrs = Vec::with_capacity(n_lin);
+            let mut delta_addrs = Vec::with_capacity(n_lin);
             let mut conv_ptr_devs = Vec::with_capacity(n_lin);
             let mut delta_ptr_devs = Vec::with_capacity(n_lin);
             for sl in 0..n_lin {
@@ -4665,12 +4674,22 @@ impl NemoChonkBackend {
                 let ds = s.alloc_zeros::<f32>(self.linear_state_elems[sl].max(1))?;
                 let c_ptr = dev_addr_f32(s, &cs);
                 let d_ptr = dev_addr_f32(s, &ds);
+                conv_addrs.push(c_ptr);
+                delta_addrs.push(d_ptr);
                 conv_ptr_devs.push(s.clone_htod(&[c_ptr])?);
                 delta_ptr_devs.push(s.clone_htod(&[d_ptr])?);
                 conv_states.push(cs);
                 delta_states.push(ds);
             }
-            per_gpu.push(GpuSeqLinearState { pos: 0, conv_states, delta_states, conv_ptr_devs, delta_ptr_devs });
+            per_gpu.push(GpuSeqLinearState {
+                pos: 0,
+                conv_states,
+                delta_states,
+                conv_addrs,
+                delta_addrs,
+                conv_ptr_devs,
+                delta_ptr_devs,
+            });
         }
         self.seq_states.insert(seq, per_gpu);
         Ok(())
@@ -4780,14 +4799,14 @@ impl NemoChonkBackend {
                     if conv_hist > 0 {
                         let c_elems = conv_hist * conv_dims_ref[sl];
                         if c_elems > 0 {
-                            dsts.push(dev_addr_f32(s_g, &st.conv_states[sl]));
+                            dsts.push(st.conv_addrs[sl]);
                             srcs.push(dev_addr_f32(s_g, &ws.verify_snap_conv[sl]) + (snap_row * c_elems * 4) as u64);
                             lens.push(c_elems as u32);
                         }
                     }
                     let d_elems = state_elems_ref[sl];
                     if d_elems > 0 {
-                        dsts.push(dev_addr_f32(s_g, &st.delta_states[sl]));
+                        dsts.push(st.delta_addrs[sl]);
                         srcs.push(dev_addr_f32(s_g, &ws.verify_snap_delta[sl]) + (snap_row * d_elems * 4) as u64);
                         lens.push(d_elems as u32);
                     }
@@ -8109,16 +8128,17 @@ fn run_device_sample_head(
             out: s.alloc_zeros::<f32>(cap * SAMPLE_OUT_STRIDE)?,
             inv_t: s.alloc_zeros::<f32>(cap)?,
             seed: s.alloc_zeros::<u64>(cap)?,
-            out_h: vec![0.0; cap * SAMPLE_OUT_STRIDE],
+            out_pin: PinnedHostD2h::new(s.context(), cap * SAMPLE_OUT_STRIDE * core::mem::size_of::<f32>()),
+            rank_seeds_h: Vec::with_capacity(cap),
         });
     }
     let sb = ws.samp.as_mut().unwrap();
-    let mut rank_seeds = Vec::with_capacity(n_rows);
+    sb.rank_seeds_h.clear();
     for &sd in &seeds[..n_rows] {
-        rank_seeds.push(shard_seed(sd, gi));
+        sb.rank_seeds_h.push(shard_seed(sd, gi));
     }
     ws.pinned.upload_async(s, &inv_t[..n_rows], &mut sb.inv_t.slice_mut(0..n_rows))?;
-    ws.pinned.upload_async(s, &rank_seeds, &mut sb.seed.slice_mut(0..n_rows))?;
+    ws.pinned.upload_async(s, &sb.rank_seeds_h, &mut sb.seed.slice_mut(0..n_rows))?;
     k.sample_candidates(
         &mut sb.out,
         &ws.logits,
@@ -8130,12 +8150,21 @@ fn run_device_sample_head(
         kwant,
     )?;
     let words = n_rows * SAMPLE_OUT_STRIDE;
-    s.memcpy_dtoh(&sb.out.slice(0..words), &mut sb.out_h[..words])?;
-    s.synchronize()?;
+    let fallback_buf: Vec<f32>;
+    let raw: &[f32] = if sb.out_pin.is_available() {
+        sb.out_pin.copy_from_slice_async(s, &sb.out, 0, words, 0)?;
+        s.synchronize()?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
+        unsafe { sb.out_pin.slice::<f32>(0, words) }
+    } else {
+        s.synchronize()?;
+        fallback_buf = s.clone_dtoh(&sb.out.slice(0..words))?;
+        &fallback_buf
+    };
     let base = (gi * vocab_sh) as u32;
     let mut out = Vec::with_capacity(n_rows);
     for bi in 0..n_rows {
-        let row = &sb.out_h[bi * SAMPLE_OUT_STRIDE..(bi + 1) * SAMPLE_OUT_STRIDE];
+        let row = &raw[bi * SAMPLE_OUT_STRIDE..(bi + 1) * SAMPLE_OUT_STRIDE];
         let mut cand = parse_sample_row(row, vocab_sh);
         let gumbel_score = row[6];
         if base != 0 {
@@ -8994,8 +9023,8 @@ impl NemoChonkBackend {
                 // tables (graph-replayable); re-upload only when the sequence changes.
                 let mut want = Vec::with_capacity(2 * n_lin);
                 for sl in 0..n_lin {
-                    want.push(dev_addr_f32(s_g, &st_g.conv_states[sl]));
-                    want.push(dev_addr_f32(s_g, &st_g.delta_states[sl]));
+                    want.push(st_g.conv_addrs[sl]);
+                    want.push(st_g.delta_addrs[sl]);
                 }
                 if ws.single_ptrs != want {
                     ws.batch_ptrs.clear();
@@ -9779,10 +9808,10 @@ impl NemoChonkBackend {
             want_batch.push(n_st as u64);
             for sl in 0..n_lin {
                 for st in sts_g.iter() {
-                    want_batch.push(dev_addr_f32(s_g, &st.conv_states[sl]));
+                    want_batch.push(st.conv_addrs[sl]);
                 }
                 for st in sts_g.iter() {
-                    want_batch.push(dev_addr_f32(s_g, &st.delta_states[sl]));
+                    want_batch.push(st.delta_addrs[sl]);
                 }
             }
             if ws.batch_ptrs != want_batch {
@@ -10426,9 +10455,21 @@ impl NemoChonkBackend {
                     None
                 };
                 let ho = if head_mode == HeadMode::AllGreedy {
-                    let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
-                    let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
-                    WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+                    let pair_bytes = b_n * core::mem::size_of::<u32>();
+                    if ws.greedy_pin.is_available() && b_n <= ws.cap_rows {
+                        ws.greedy_pin.copy_from_slice_async(s_g, &ws.best_ids, 0, b_n, 0)?;
+                        ws.greedy_pin.copy_from_slice_async(s_g, &ws.best_vals, 0, b_n, pair_bytes)?;
+                        s_g.synchronize()?;
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
+                        let gids = unsafe { ws.greedy_pin.slice::<u32>(0, b_n) };
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, kernel launch, or device buffer view for Nemotron-H/Nemochonk
+                        let vals = unsafe { ws.greedy_pin.slice::<f32>(pair_bytes, b_n) };
+                        WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+                    } else {
+                        let gids = s_g.clone_dtoh(&ws.best_ids.slice(0..b_n))?;
+                        let vals = s_g.clone_dtoh(&ws.best_vals.slice(0..b_n))?;
+                        WorkerHeadOut::GreedyShard((0..b_n).map(|bi| (gids[bi], vals[bi])).collect())
+                    }
                 } else {
                     let part = s_g.clone_dtoh(&ws.logits.slice(0..b_n * vocab_sh))?;
                     WorkerHeadOut::LogitShard { rows: b_n, data: part }
@@ -12246,7 +12287,7 @@ impl NemoChonkBackend {
             return Ok(results);
         }
         // Pack into chunks that fit within `(MTP_SEQ_SLOTS, MAX_WS_TOKENS)`; in steady-state
-        // decoding (`B <= 16, m_sync <= 4`), ALL sequences fit into a SINGLE batched chunk!
+        // decoding (`B <= 32, m_sync <= 2`), ALL sequences fit into a SINGLE batched chunk!
         let mut batch: Vec<MtpSyncSeqPlan> = Vec::with_capacity(plans.len());
         let mut batch_rows = 0usize;
         for pl in plans {
