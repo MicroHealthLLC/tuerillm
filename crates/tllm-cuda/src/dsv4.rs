@@ -1160,10 +1160,6 @@ impl Dsv4Backend {
             let free = s.context().mem_get_info()?.0 as u64;
             let reserve =
                 std::env::var("TLLM_DSV4_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
-            let mut budget = match std::env::var("TLLM_DSV4_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
-                Some(mb) => mb << 20,
-                None => free.saturating_sub(reserve),
-            };
             let tiered_reserve =
                 std::env::var("TLLM_DSV4_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512)
                     << 20;
@@ -1178,6 +1174,12 @@ impl Dsv4Backend {
                 .saturating_add((max_rows * score_cap * 4) as u64)
                 .saturating_add((max_rows * cfg.n_used * (max_n_ff * 4 + max_n_ff * 40 / 32 + n * 4)) as u64)
                 .saturating_add((max_rows * (cfg.hc * n * 12 + cfg.n_head * cfg.head_dim * 8 + max_n_sh * 16)) as u64);
+            let effective_reserve =
+                reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
+            let mut budget = match std::env::var("TLLM_DSV4_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+                Some(mb) => mb << 20,
+                None => free.saturating_sub(effective_reserve),
+            };
             let mut peak_per_raw = 0usize;
             let mut layer_i8_need = vec![0u64; cfg.n_layers];
             for il in 0..cfg.n_layers {

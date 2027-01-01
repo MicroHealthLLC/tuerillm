@@ -28,10 +28,10 @@ pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 /// desktop VRAM/RAM/NVMe expert streaming across all 10 MoE priority models.
 pub struct I8MoeKernels {
     sort: CudaFunction,
-    grp: [CudaFunction; 14],
-    grp_acc: [CudaFunction; 14],
-    m1: [CudaFunction; 14],
-    m1_acc: [CudaFunction; 14],
+    grp: [CudaFunction; 15],
+    grp_acc: [CudaFunction; 15],
+    m1: [CudaFunction; 15],
+    m1_acc: [CudaFunction; 15],
 }
 
 impl I8MoeKernels {
@@ -59,6 +59,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_q2_0")?,
                 m.load_function("tllm_i8_moe_nvfp4")?,
                 m.load_function("tllm_i8_moe_q5_0")?,
+                m.load_function("tllm_i8_moe_q1_0")?,
             ],
             grp_acc: [
                 m.load_function("tllm_i8_moe_q8_0_acc")?,
@@ -75,6 +76,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_q2_0_acc")?,
                 m.load_function("tllm_i8_moe_nvfp4_acc")?,
                 m.load_function("tllm_i8_moe_q5_0_acc")?,
+                m.load_function("tllm_i8_moe_q1_0_acc")?,
             ],
             m1: [
                 m.load_function("tllm_i8_moe_m1_q8_0")?,
@@ -91,6 +93,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_q2_0")?,
                 m.load_function("tllm_i8_moe_m1_nvfp4")?,
                 m.load_function("tllm_i8_moe_m1_q5_0")?,
+                m.load_function("tllm_i8_moe_m1_q1_0")?,
             ],
             m1_acc: [
                 m.load_function("tllm_i8_moe_m1_q8_0_acc")?,
@@ -107,6 +110,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_q2_0_acc")?,
                 m.load_function("tllm_i8_moe_m1_nvfp4_acc")?,
                 m.load_function("tllm_i8_moe_m1_q5_0_acc")?,
+                m.load_function("tllm_i8_moe_m1_q1_0_acc")?,
             ],
         }))
     }
@@ -257,6 +261,7 @@ pub enum I8tcKind {
     Q2_0,
     Nvfp4,
     Q5_0,
+    Q1_0,
     Q5K,
     Q6K,
     Q4_0,
@@ -375,14 +380,15 @@ pub struct W4MarlinKernels {
     i8_rep_q2_0: CudaFunction,
     i8_rep_nvfp4: CudaFunction,
     i8_rep_q5_0: CudaFunction,
+    i8_rep_q1_0: CudaFunction,
     i8_rep_q5k: CudaFunction,
     i8_rep_q6k: CudaFunction,
     i8_rep_q4_0: CudaFunction,
     i8_rep_iq4nl: CudaFunction,
     i8_rep_mxfp4: CudaFunction,
-    i8_m1: [CudaFunction; 19],
-    i8_m16: [CudaFunction; 19],
-    i8_m32: [CudaFunction; 19],
+    i8_m1: [CudaFunction; 20],
+    i8_m16: [CudaFunction; 20],
+    i8_m32: [CudaFunction; 20],
 }
 
 impl W4MarlinKernels {
@@ -452,6 +458,7 @@ impl W4MarlinKernels {
             i8_rep_q2_0: m_i8.load_function("tllm_repack_q2_0_i8tc")?,
             i8_rep_nvfp4: m_i8.load_function("tllm_repack_nvfp4_i8tc")?,
             i8_rep_q5_0: m_i8.load_function("tllm_repack_q5_0_i8tc")?,
+            i8_rep_q1_0: m_i8.load_function("tllm_repack_q1_0_i8tc")?,
             i8_rep_q5k: m_i8.load_function("tllm_repack_q5k_i8tc")?,
             i8_rep_q6k: m_i8.load_function("tllm_repack_q6k_i8tc")?,
             i8_rep_q4_0: m_i8.load_function("tllm_repack_q4_0_i8tc")?,
@@ -472,6 +479,7 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8_m1_q2_0")?,
                 m_i8.load_function("tllm_i8_m1_nvfp4")?,
                 m_i8.load_function("tllm_i8_m1_q5_0")?,
+                m_i8.load_function("tllm_i8_m1_q1_0")?,
                 m_i8.load_function("tllm_i8_m1_q5k")?,
                 m_i8.load_function("tllm_i8_m1_q6k")?,
                 m_i8.load_function("tllm_i8_m1_q4_0")?,
@@ -493,6 +501,7 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_q2_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_nvfp4_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q5_0_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q1_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q5k_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q6k_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q4_0_m16_at")?,
@@ -514,6 +523,7 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_q2_0_m32_at")?,
                 m_i8.load_function("tllm_i8tc_nvfp4_m32_at")?,
                 m_i8.load_function("tllm_i8tc_q5_0_m32_at")?,
+                m_i8.load_function("tllm_i8tc_q1_0_m32_at")?,
                 m_i8.load_function("tllm_i8tc_q5k_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q6k_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q4_0_m16_at")?,
@@ -551,6 +561,7 @@ impl W4MarlinKernels {
                 n_in.is_multiple_of(32)
             }
             GgmlType::Q2_0 => n_in.is_multiple_of(64),
+            GgmlType::Q1_0 => n_in.is_multiple_of(128),
             GgmlType::NVFP4 => n_in.is_multiple_of(64) && std::env::var("TLLM_I8TC_NVFP4").map_or(true, |v| v != "0"),
             GgmlType::Q2K
             | GgmlType::Q3K
@@ -569,7 +580,7 @@ impl W4MarlinKernels {
         }
     }
 
-    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (the 14-kind grouped/m=1 MoE table).
+    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (the 15-kind grouped/m=1 MoE table).
     pub fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
         Self::supports_i8tc(ty, n_in)
             && matches!(
@@ -589,6 +600,7 @@ impl W4MarlinKernels {
                     | GgmlType::Q2_0
                     | GgmlType::NVFP4
                     | GgmlType::Q5_0
+                    | GgmlType::Q1_0
             )
     }
 
@@ -598,6 +610,7 @@ impl W4MarlinKernels {
         let (kg, sb, nb) = (n_in / 32, n_in / 256, np / 64);
         match ty {
             GgmlType::Q8_0 => kg * nb * (128 * 16 + 8 * 16),
+            GgmlType::Q1_0 => kg * nb * (32 * 8) + (kg / 4) * nb * (8 * 16),
             GgmlType::Q2_0 => kg * nb * (32 * 16) + (kg / 2) * nb * (8 * 16),
             GgmlType::NVFP4 | GgmlType::Q4_0 | GgmlType::IQ4NL => kg * nb * (64 * 16 + 8 * 16),
             GgmlType::Q5_0 => kg * nb * (64 * 16 + 32 * 8 + 8 * 16),
@@ -675,6 +688,7 @@ impl W4MarlinKernels {
             GgmlType::Q2_0 => (I8tcKind::Q2_0, &self.i8_rep_q2_0, kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
             GgmlType::NVFP4 => (I8tcKind::Nvfp4, &self.i8_rep_nvfp4, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
             GgmlType::Q5_0 => (I8tcKind::Q5_0, &self.i8_rep_q5_0, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, 0),
+            GgmlType::Q1_0 => (I8tcKind::Q1_0, &self.i8_rep_q1_0, kg * nb * 32 * 8, (kg / 4) * nb * 8 * 16, 0),
             GgmlType::Q5K => {
                 (I8tcKind::Q5K, &self.i8_rep_q5k, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, sb * nb * 16 * 16)
             }
