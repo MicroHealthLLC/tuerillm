@@ -1965,7 +1965,7 @@ impl PhaseCtx<'_> {
         k.scale(&mut b.normed, vr.blend, n)?;
         k.add_assign(&mut b.normed, &b.x0, n)?;
         fine_mark(self.s, "vres_ew");
-        if c.hidden.is_multiple_of(32) && vr.wv.uses_dp4a() {
+        if c.hidden.is_multiple_of(32) && act_q8_ok(&vr.wv, self.mv, m) {
             k.quantize_act_q8(&mut b.x_act, &b.normed, m * (c.hidden as u32 / 32))?;
             fine_mark(self.s, "vres_quant");
             qmm(k, self.mv, &vr.wv, &mut b.vbuf, &b.normed, Some(&b.x_act), m)?;
@@ -3758,31 +3758,77 @@ impl MuseGlimmerTpBackend {
                 "glimmer-tp: small-m verify/draft GEMMs (glim_mmvq) loaded"
             );
         }
-        // Auto-repack supported 2/3/4-bit weights directly on GPU into canonical `TLLM-W4`
-        // when free VRAM comfortably covers the expansion (+3 GiB headroom for DFlash + KV pool).
+        // Auto-repack supported weights directly on GPU into canonical `TLLM-INT8` / `TLLM-W4` / `TLLM-W8`.
+        // Each `repack_to_w4` frees the raw buffer right after repacking (`self.bytes = alloc_zeros(16)`),
+        // so the exact peak VRAM requirement is `net_extra + peak_one` (matching `dsv4.rs` / `nemochonk.rs`),
+        // not a full duplicate of all weights. Use a 1.5 GiB reserve (instead of 3 GiB) so tight 24 GiB
+        // cards like Ripple-65B Q4_K_M TP2 still repack while keeping headroom for DFlash + prefill + KV.
+        let repack_target_bytes = |w: &QuantWeight| -> usize {
+            if w.w4.is_some() || w.w8.is_some() || w.cu8.is_some() || w.i8tc.is_some() || !w.n_in.is_multiple_of(32) {
+                return 0;
+            }
+            if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+            {
+                return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+            }
+            if w.ty == tllm_gguf::GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+                return w.bytes.len();
+            }
+            if w.ty == tllm_gguf::GgmlType::Q4K
+                && w.n_in.is_multiple_of(256)
+                && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0")
+            {
+                let np = w.n_out.div_ceil(64) * 64;
+                return (w.n_in / 16) * (np / 64) * 32 * 16
+                    + (w.n_in / 32) * (np / 64) * 8 * 16
+                    + (w.n_in / 256) * (np / 64) * 16 * 16;
+            }
+            if !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+                return 0;
+            }
+            let Some(lut) = tllm_core::w4w8::W4LutKind::for_gguf(w.ty) else { return 0 };
+            tllm_core::w4w8::W4Shape::new(lut, w.n_in, w.n_out).total_bytes()
+        };
+        const REPACK_RESERVE_BYTES: usize = 1536 << 20;
         for gi in 0..world {
             let Some(w4k) = mmvq[gi].as_ref().and_then(|m| m.w4k.as_ref()) else { continue };
             tp.ctxs[gi].bind_to_thread()?;
             let free = tp.ctxs[gi].mem_get_info().map(|(f, _)| f).unwrap_or(0);
-            let mut extra = output[gi].w4_extra_bytes();
+            let mut net_extra = 0usize;
+            let mut peak_one = 0usize;
+            let mut account = |w: &QuantWeight| {
+                let est = repack_target_bytes(w);
+                if est > 0 {
+                    net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                    peak_one = peak_one.max(est);
+                }
+            };
+            account(&output[gi]);
             for lw in &layers[gi] {
-                extra += match &lw.qkvg {
-                    GlimmerQkvg::Fused(w) => w.w4_extra_bytes(),
+                match &lw.qkvg {
+                    GlimmerQkvg::Fused(w) => account(w),
                     GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
-                        wq.w4_extra_bytes() + wk.w4_extra_bytes() + wv.w4_extra_bytes() + attn_gate.w4_extra_bytes()
+                        for w in [wq, wk, wv, attn_gate] {
+                            account(w);
+                        }
                     }
-                };
-                extra += lw.wo.w4_extra_bytes();
-                extra += match &lw.ffn {
-                    GlimmerFfn::Fused(w) => w.w4_extra_bytes(),
-                    GlimmerFfn::Split { gate, up } => gate.w4_extra_bytes() + up.w4_extra_bytes(),
-                };
-                extra += lw.ffn_down.w4_extra_bytes();
+                }
+                account(&lw.wo);
+                match &lw.ffn {
+                    GlimmerFfn::Fused(w) => account(w),
+                    GlimmerFfn::Split { gate, up } => {
+                        account(gate);
+                        account(up);
+                    }
+                }
+                account(&lw.ffn_down);
                 if let Some(vr) = &lw.vres {
-                    extra += vr.wv.w4_extra_bytes();
+                    account(&vr.wv);
                 }
             }
-            if free > extra.saturating_add(3 << 30) {
+            let extra = net_extra.saturating_add(peak_one);
+            if peak_one > 0 && free > extra.saturating_add(REPACK_RESERVE_BYTES) {
                 let s = &tp.streams[gi];
                 let t0 = std::time::Instant::now();
                 let mut n_rep = 0usize;
@@ -3836,17 +3882,20 @@ impl MuseGlimmerTpBackend {
                     tracing::info!(
                         gpu = gi,
                         repacked = n_rep,
-                        extra_mb = extra / (1024 * 1024),
+                        net_extra_mb = net_extra / (1024 * 1024),
+                        peak_one_mb = peak_one / (1024 * 1024),
                         ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
-                        "glimmer-tp: canonical TLLM-W4 Marlin repack complete"
+                        "glimmer-tp: canonical TLLM-INT8/W4 repack complete"
                     );
                 }
             } else {
                 tracing::info!(
                     gpu = gi,
                     free_mb = free / (1024 * 1024),
-                    need_extra_mb = extra / (1024 * 1024),
-                    "glimmer-tp: skipping TLLM-W4 repack (low free VRAM)"
+                    net_extra_mb = net_extra / (1024 * 1024),
+                    peak_one_mb = peak_one / (1024 * 1024),
+                    need_mb = extra.saturating_add(REPACK_RESERVE_BYTES) / (1024 * 1024),
+                    "glimmer-tp: skipping TLLM-INT8/W4 repack (low free VRAM)"
                 );
             }
         }

@@ -30,7 +30,9 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
-use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{
+    PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -578,6 +580,30 @@ fn load_tiered_i8_matrix(
     Ok((mat, t.ty))
 }
 
+/// Return the index of the next tiered layer at or after `from`, if any.
+#[inline]
+fn next_tiered_layer_idx(is_tiered: &[bool], from: usize) -> Option<usize> {
+    is_tiered.iter().enumerate().skip(from).find_map(|(idx, &t)| t.then_some(idx))
+}
+
+/// Filter, deduplicate (preserving first-seen order), and cap predicted expert IDs
+/// to `[e_lo, e_hi)` and at most `n_slots` entries so lookahead prefetch never thrashes slots.
+fn cap_local_prefetch_eids(eids: &[usize], e_lo: usize, e_hi: usize, n_slots: usize) -> Vec<usize> {
+    if n_slots == 0 || e_lo >= e_hi {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(eids.len().min(n_slots));
+    for &e in eids {
+        if (e_lo..e_hi).contains(&e) && !out.contains(&e) {
+            out.push(e);
+            if out.len() >= n_slots {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::large_enum_variant)]
 enum MoeExperts {
     /// Placeholder until expert weights are attached after dense weights and canonical repack.
@@ -751,6 +777,8 @@ struct DevW {
     lm: Option<QuantWeight>,
     output_norm: CudaSlice<f32>,
     layers: Vec<LayerW>,
+    /// Precomputed mask: `tiered_layers[il]` is true iff `layers[il].experts` is `MoeExperts::Tiered`.
+    tiered_layers: Vec<bool>,
     engram: Option<EngramShard>,
     e_lo: usize,
     e_hi: usize,
@@ -847,6 +875,9 @@ pub struct Dsv4Backend {
     /// per-GPU all-reduce buffers: MoE output and Engram gather
     ar_ffn: Vec<CudaSlice<f32>>,
     ar_emb: Vec<CudaSlice<f32>>,
+    /// Per-GPU, per-layer deduplicated local active expert IDs from the previous step
+    /// (populated only for `Tiered` layers; capped to `n_slots`) for Strata-style async H2D prefetch.
+    last_active_eids: Vec<Vec<Vec<usize>>>,
     seqs: HashMap<SeqId, SeqState>,
     hist: HashMap<SeqId, Vec<u32>>,
     plain_freqs: Vec<f64>,
@@ -1431,8 +1462,10 @@ impl Dsv4Backend {
                     "deepseek41: UnifiedMoeLayer expert setup complete"
                 );
             }
+            let tiered_layers: Vec<bool> =
+                layers.iter().map(|l| matches!(l.experts, MoeExperts::Tiered { .. })).collect();
             Ok((
-                DevW { s, lk, canon, i8moe, token_embd, lm, output_norm, layers, engram, e_lo, e_hi },
+                DevW { s, lk, canon, i8moe, token_embd, lm, output_norm, layers, tiered_layers, engram, e_lo, e_hi },
                 n_res_unified,
                 n_tiered,
                 n_res_raw,
@@ -1482,6 +1515,7 @@ impl Dsv4Backend {
             cfg.comp_base,
             Some((cfg.yarn_factor, cfg.orig_ctx, cfg.beta_fast, cfg.beta_slow)),
         );
+        let last_active_eids = vec![vec![Vec::new(); cfg.n_layers]; w];
         Ok(Self {
             cfg,
             tp,
@@ -1489,6 +1523,7 @@ impl Dsv4Backend {
             scs,
             ar_ffn,
             ar_emb,
+            last_active_eids,
             seqs: HashMap::new(),
             hist: HashMap::new(),
             plain_freqs,
@@ -2522,6 +2557,7 @@ impl Ctx<'_> {
         out: &mut CudaSlice<f32>,
         rows: usize,
         limit: f32,
+        last_eids: &mut Vec<usize>,
     ) -> Result<()> {
         let c = self.c;
         let i8m = self.d.i8moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
@@ -2535,10 +2571,12 @@ impl Ctx<'_> {
         let mut wts_host: Option<Vec<f32>> = None;
         self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
         if active_eids.is_empty() {
+            last_eids.clear();
             return Ok(());
         }
 
         let mut um = unified.borrow_mut();
+        *last_eids = cap_local_prefetch_eids(&active_eids, e_lo, e_hi, um.tracker.n_slots());
         let mut first_wave = true;
         um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
             let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
@@ -2768,7 +2806,14 @@ impl Ctx<'_> {
     }
 
     /// Routed experts of this rank (+ the shared expert on rank 0) for the normed rows in `sc.curn`, into `out`.
-    fn moe(&self, sc: &mut Scratch, l: &LayerW, out: &mut CudaSlice<f32>, rank0: bool) -> Result<()> {
+    fn moe(
+        &self,
+        sc: &mut Scratch,
+        l: &LayerW,
+        out: &mut CudaSlice<f32>,
+        rank0: bool,
+        last_eids: &mut Vec<usize>,
+    ) -> Result<()> {
         let c = self.c;
         let rows = self.h.rows;
         let (d, nff, tk, ne) = (c.hidden as u32, l.n_ff as u32, c.n_used as u32, c.n_experts as u32);
@@ -2789,7 +2834,7 @@ impl Ctx<'_> {
                 self.run_unified_resident_moe(sc, l, um, out, rows, limit)?;
             }
             MoeExperts::Tiered { layer: unified, .. } => {
-                self.run_unified_tiered_moe(sc, l, unified, out, rows, limit)?;
+                self.run_unified_tiered_moe(sc, l, unified, out, rows, limit, last_eids)?;
             }
             MoeExperts::ResidentRaw { gate, up, down } => {
                 let grouped =
@@ -2892,6 +2937,24 @@ enum Rows {
 }
 
 impl Dsv4Backend {
+    /// Enqueue non-blocking async H2D prefetch for `il` (if it is `Tiered`) using the previous
+    /// step's deduplicated local active experts capped to `n_slots`. Zero-op for `Resident` layers
+    /// or when no previous local expert IDs have been recorded yet.
+    fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize]) -> Result<()> {
+        if last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let MoeExperts::Tiered { layer: unified, .. } = &d.layers[il].experts else {
+            return Ok(());
+        };
+        let mut um = unified.borrow_mut();
+        let predicted = cap_local_prefetch_eids(last_eids, d.e_lo, d.e_hi, um.tracker.n_slots());
+        if !predicted.is_empty() {
+            let _ = um.prefetch_experts(&d.s, &predicted, DEFAULT_PREFETCH_LEAD_TICKS, &[])?;
+        }
+        Ok(())
+    }
+
     fn run_chunk(
         &mut self,
         seq: SeqId,
@@ -3002,6 +3065,9 @@ impl Dsv4Backend {
                 let l = &ctx.d.layers[il];
                 let sc = &mut self.scs[gi];
                 let eps = c.eps;
+                if il == 0 && ctx.d.tiered_layers.first().copied().unwrap_or(false) {
+                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0])?;
+                }
                 // attention sublayer
                 {
                     let (ra, _) = sc.res.split_at_mut(1);
@@ -3025,7 +3091,10 @@ impl Dsv4Backend {
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
-                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0)?;
+                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0, &mut self.last_active_eids[gi][il])?;
+                if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                    Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                }
                 lap(ctx.d, 2, prof && gi == 0)?;
             }
             self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
@@ -3196,6 +3265,9 @@ impl Dsv4Backend {
                 let l = &ctx.d.layers[il];
                 let sc = &mut self.scs[gi];
                 let eps = c.eps;
+                if il == 0 && ctx.d.tiered_layers.first().copied().unwrap_or(false) {
+                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0])?;
+                }
                 // attention sublayer
                 {
                     let (ra, _) = sc.res.split_at_mut(1);
@@ -3219,7 +3291,10 @@ impl Dsv4Backend {
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
-                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0)?;
+                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0, &mut self.last_active_eids[gi][il])?;
+                if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                    Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                }
                 lap(ctx.d, 2, prof && gi == 0)?;
             }
             self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
@@ -3699,6 +3774,28 @@ mod tests {
             gpu.release(seq);
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn prefetch_target_helpers_skip_resident_and_cap_local_slots() {
+        let all_res = [false, false, false];
+        assert_eq!(next_tiered_layer_idx(&all_res, 0), None);
+
+        let mixed = [false, false, true, false, true, true];
+        assert_eq!(next_tiered_layer_idx(&mixed, 0), Some(2));
+        assert_eq!(next_tiered_layer_idx(&mixed, 2), Some(2));
+        assert_eq!(next_tiered_layer_idx(&mixed, 3), Some(4));
+        assert_eq!(next_tiered_layer_idx(&mixed, 4), Some(4));
+        assert_eq!(next_tiered_layer_idx(&mixed, 5), Some(5));
+        assert_eq!(next_tiered_layer_idx(&mixed, 6), None);
+
+        // Filters to [e_lo, e_hi), deduplicates preserving first-seen order, caps to n_slots.
+        let raw = [5, 10, 12, 10, 15, 12, 13, 14, 16, 17];
+        assert_eq!(cap_local_prefetch_eids(&raw, 10, 16, 3), vec![10, 12, 15]);
+        assert_eq!(cap_local_prefetch_eids(&raw, 10, 16, 8), vec![10, 12, 15, 13, 14]);
+        assert!(cap_local_prefetch_eids(&raw, 10, 16, 0).is_empty());
+        assert!(cap_local_prefetch_eids(&raw, 16, 16, 4).is_empty());
+        assert!(cap_local_prefetch_eids(&[], 0, 96, 8).is_empty());
     }
 
     /// Real-model benchmark (ignored): `TLLM_DSV4_MODEL=<first shard> TLLM_DSV4_LAYERS=<n>
