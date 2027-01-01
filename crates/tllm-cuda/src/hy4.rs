@@ -33,6 +33,7 @@ use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
+use crate::mla::{BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
@@ -599,6 +600,80 @@ fn completed_blocks(ratio: usize, start: usize, rows: usize) -> Vec<u32> {
     (start..start + rows).filter(|p| p % ratio == ratio - 1).map(|p| (p + 1 - ratio) as u32).collect()
 }
 
+/// `[rows, rot]` rows of `cos[rot/2] | sin[rot/2]` (NEOX half-split pairs) matching `crate::mla::rope_rows`.
+fn mla_rope_rows_from_freqs(freqs: &[f64], positions: &[usize]) -> Vec<f32> {
+    let half = freqs.len();
+    let rot = half * 2;
+    let mut out = vec![0.0f32; positions.len() * rot];
+    for (r, &pos) in positions.iter().enumerate() {
+        for (i, &f) in freqs.iter().enumerate() {
+            let a = pos as f64 * f;
+            out[r * rot + i] = a.cos() as f32;
+            out[r * rot + half + i] = a.sin() as f32;
+        }
+    }
+    out
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Evaluate `Hy4.1` identity-mix HC (`fn_out = 2*hc = 8`, `base[8]`, `scale[2]`) into packed `[rows, 24]` rows
+/// consumed by `dsv4_hc_pre_f32` / `dsv4_hc_post_f32` with `H_res = I_4`.
+fn hc_eval_identity(
+    raw: &[f32],
+    base: &[f32],
+    scale: &[f32],
+    rows: usize,
+    hc_eps: f32,
+    hc_magnitude: f32,
+    out: &mut [f32],
+) {
+    out.fill(0.0);
+    for r in 0..rows {
+        let rb = &raw[r * 8..(r + 1) * 8];
+        let ob = &mut out[r * 24..(r + 1) * 24];
+        for i in 0..4 {
+            ob[i] = sigmoid_f32(rb[i] * scale[0] + base[i]) + hc_eps;
+            ob[4 + i] = hc_magnitude * sigmoid_f32(rb[4 + i] * scale[1] + base[4 + i]);
+            ob[8 + i + 4 * i] = 1.0;
+        }
+    }
+}
+
+/// Evaluate `Hy4.1` output read-only HC (`fn_out = hc = 4`, `base[4]`, `scale[1]`) into packed `[rows, 24]` rows
+/// consumed by `dsv4_hc_pre_f32`.
+fn hc_eval_read(raw: &[f32], base: &[f32], scale: &[f32], rows: usize, hc_eps: f32, out: &mut [f32]) {
+    out.fill(0.0);
+    for r in 0..rows {
+        let rb = &raw[r * 4..(r + 1) * 4];
+        let ob = &mut out[r * 24..(r + 1) * 24];
+        for i in 0..4 {
+            ob[i] = sigmoid_f32(rb[i] * scale[0] + base[i]) + hc_eps;
+        }
+    }
+}
+
+/// Any GGUF tensor dequantized as host `Vec<f32>` (used for MLA `attn_k_b` / `attn_v_b` dense absorption).
+fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    let n = t.n_elements() as usize;
+    let row = t.dims[0] as usize;
+    ensure!(row > 0 && n.is_multiple_of(row), "{name}: invalid dimensions {:?}", t.dims);
+    let rb = t.ty.bytes_for(row as u64);
+    let raw = g.tensor_bytes(t)?;
+    let mut out = vec![0.0f32; n];
+    for r in 0..n / row {
+        tllm_core::ops::dequant_gguf_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut out[r * row..(r + 1) * row])?;
+    }
+    Ok(out)
+}
+
+/// Paged latent KV block size shared across all absorbed MLA layers.
+const MLA_BLOCK_SIZE: usize = 64;
+
 // ---------------------------------------------------------------------------------------------
 // Kernels
 // ---------------------------------------------------------------------------------------------
@@ -629,6 +704,8 @@ struct Hy4Kernels {
     moe_combine: CudaFunction,
     moe_gemm: Option<CudaFunction>,
     swiglu: CudaFunction,
+    sigmoid_mul_inplace: CudaFunction,
+    mla: MlaKernels,
 }
 
 impl Hy4Kernels {
@@ -672,6 +749,8 @@ impl Hy4Kernels {
             moe_combine: f("ling_moe_combine_f32")?,
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
             swiglu: f("ling_swiglu_f32")?,
+            sigmoid_mul_inplace: f("ink_sigmoid_mul_inplace_f32")?,
+            mla: MlaKernels::load(&module)?,
         })
     }
 }
@@ -879,10 +958,24 @@ fn load_vec(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>>
     Ok(load_f32_vec(g, s, name)?.0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HcKind {
+    /// Legacy 4-stream Sinkhorn manifold HC (`fn_out = 24`, `base[24]`, `scale[3]`).
+    Sinkhorn24,
+    /// Real Hy4.1 identity-mix HC (`fn_out = 2*hc = 8`, `base[8]`, `scale[2]`, `H_res = I_4`).
+    IdentityPrePost,
+    /// Real Hy4.1 output read-only HC (`fn_out = hc = 4`, `base[4]`, `scale[1]`).
+    ReadOnly,
+}
+
 struct HcDev {
     fn_w: QuantWeight,
-    /// `base[24] | scale[3]`
+    kind: HcKind,
+    /// Device buffer for `Sinkhorn24`: `base[24] | scale[3]`. Unused stub for host-evaluated HC kinds.
     hcw: CudaSlice<f32>,
+    /// Host copies of `base` and `scale` for `IdentityPrePost` / `ReadOnly`.
+    base_h: Vec<f32>,
+    scale_h: Vec<f32>,
 }
 
 enum HcHeadDev {
@@ -917,10 +1010,9 @@ struct EngramLayerW {
     pre_gamma: Option<CudaSlice<f32>>,
 }
 
-#[allow(dead_code)]
-struct MlaAbsorbDims {
-    k_b_shape: Vec<u64>,
-    v_b_shape: Vec<u64>,
+struct MlaLayerDev {
+    dims: MlaDims,
+    proj: MlaProj,
 }
 
 enum AttnOutDev {
@@ -968,10 +1060,8 @@ struct LayerW {
     wq_b: QuantWeight,
     wkv: QuantWeight,
     kv_norm: CudaSlice<f32>,
-    #[allow(dead_code)]
     attn_gate: Option<QuantWeight>,
-    #[allow(dead_code)]
-    mla_absorb: Option<MlaAbsorbDims>,
+    mla_absorb: Option<MlaLayerDev>,
     attn_out: AttnOutDev,
     hc_attn: HcDev,
     hc_ffn: HcDev,
@@ -1101,6 +1191,17 @@ struct Scratch {
     sel: CudaSlice<u32>,
     cnt: CudaSlice<u32>,
     ap: CudaSlice<f32>,
+    mla_qv: CudaSlice<f32>,
+    mla_ctx: CudaSlice<f32>,
+    mla_gate: CudaSlice<f32>,
+    /// Constant `20.0f32` per-head dummy gate so `mla_vb_f32` applies `sigmoid(20.0) ~= 1.0`.
+    mla_gate_ones: CudaSlice<f32>,
+    mla_rope_plain: CudaSlice<f32>,
+    mla_rope_swa: CudaSlice<f32>,
+    mla_rope_yarn: CudaSlice<f32>,
+    mla_row_seg: CudaSlice<u32>,
+    mla_row_pos: CudaSlice<u32>,
+    mla_tables: CudaSlice<u32>,
     xg: CudaSlice<f32>,
     yg: CudaSlice<f32>,
     oa: CudaSlice<f32>,
@@ -1152,8 +1253,10 @@ struct Scratch {
 }
 
 struct SeqState {
-    /// per device, per layer: `[cap * kv_width]` f32
+    /// per device, per layer: `[cap * kv_width]` f32 (1-float stub for absorbed-MLA layers)
     kv: Vec<Vec<CudaSlice<f32>>>,
+    /// shared paged block table across all devices & absorbed-MLA layers
+    mla_table: Vec<u32>,
     cap: usize,
     len: usize,
 }
@@ -1172,6 +1275,10 @@ pub struct Hy4Backend {
     tp: TpGroup,
     devs: Vec<DevW>,
     scs: Vec<Scratch>,
+    /// per device, per layer: paged latent KV pool for absorbed-MLA layers
+    mla_pools: Vec<Vec<Option<MlaPool>>>,
+    mla_alloc: Option<BlockAllocator>,
+    mla_tstride: usize,
     /// per-GPU all-reduce buffers: FFN/MoE output and Engram gather
     ar_ffn: Vec<CudaSlice<f32>>,
     ar_emb: Vec<CudaSlice<f32>>,
@@ -1395,24 +1502,47 @@ impl Hy4Backend {
             let token_embd = load_w(&g, &s, "token_embd.weight")?;
             let mut lm = if g.has_tensor("output.weight") { Some(load_w(&g, &s, "output.weight")?) } else { None };
             let output_norm = load_vec(&g, &s, "output_norm.weight")?;
-            let load_hc_mixer = |prefix: &str| -> Result<HcDev> {
+            let load_hc_mixer = |prefix: &str, allow_read_only: bool| -> Result<HcDev> {
                 let fn_w = load_w(&g, &s, &format!("{prefix}_fn.weight"))?;
-                ensure!(
-                    fn_w.n_in == cfg.hc * n && fn_w.n_out == (2 + cfg.hc) * cfg.hc,
-                    "hy_v4_flash: bad {prefix}_fn shape ({}, {})",
-                    fn_w.n_in,
-                    fn_w.n_out
-                );
+                ensure!(fn_w.n_in == cfg.hc * n, "hy_v4_flash: bad {prefix}_fn n_in ({} != {})", fn_w.n_in, cfg.hc * n);
                 let (_, base) = load_f32_vec(&g, &s, &format!("{prefix}_base.weight"))?;
                 let (_, scale) = load_f32_vec(&g, &s, &format!("{prefix}_scale.weight"))?;
-                ensure!(base.len() == 24 && scale.len() == 3, "hy_v4_flash: bad {prefix} base/scale");
-                let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
-                Ok(HcDev { fn_w, hcw: s.clone_htod(&all)? })
+                let sinkhorn_out = (2 + cfg.hc) * cfg.hc;
+                let id_out = 2 * cfg.hc;
+                match (fn_w.n_out, base.len(), scale.len()) {
+                    (o, 24, 3) if o == sinkhorn_out => {
+                        let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
+                        Ok(HcDev {
+                            fn_w,
+                            kind: HcKind::Sinkhorn24,
+                            hcw: s.clone_htod(&all)?,
+                            base_h: Vec::new(),
+                            scale_h: Vec::new(),
+                        })
+                    }
+                    (o, b, 2) if o == id_out && b == id_out => Ok(HcDev {
+                        fn_w,
+                        kind: HcKind::IdentityPrePost,
+                        hcw: alloc_f(&s, 1)?,
+                        base_h: base,
+                        scale_h: scale,
+                    }),
+                    (o, b, 1) if allow_read_only && o == cfg.hc && b == cfg.hc => {
+                        Ok(HcDev { fn_w, kind: HcKind::ReadOnly, hcw: alloc_f(&s, 1)?, base_h: base, scale_h: scale })
+                    }
+                    _ => bail!(
+                        "hy_v4_flash: unsupported {prefix} HC shapes: fn=({}, {}), base={}, scale={}",
+                        fn_w.n_in,
+                        fn_w.n_out,
+                        base.len(),
+                        scale.len()
+                    ),
+                }
             };
             let hc_head = if g.has_tensor("output_hc_fn.weight") {
-                HcHeadDev::Mixer(load_hc_mixer("output_hc")?)
+                HcHeadDev::Mixer(load_hc_mixer("output_hc", true)?)
             } else if g.has_tensor("hc_head_fn.weight") {
-                HcHeadDev::Mixer(load_hc_mixer("hc_head")?)
+                HcHeadDev::Mixer(load_hc_mixer("hc_head", true)?)
             } else if g.has_tensor("hc_head_read.weight") {
                 let (_, wv) = load_f32_vec(&g, &s, "hc_head_read.weight")?;
                 ensure!(wv.len() == cfg.hc, "hy_v4_flash: bad hc_head_read shape ({} != {})", wv.len(), cfg.hc);
@@ -1426,7 +1556,9 @@ impl Hy4Backend {
             };
 
             let mut saw_mla_absorb = false;
-            let mut saw_attn_gate = false;
+            let mut saw_mla_swa = false;
+            let mut saw_mla_global = false;
+            let mut saw_unwired_attn_gate = false;
             let mut saw_comp_ape = false;
             let mut saw_post_norms = false;
             let mut saw_engram_extras = false;
@@ -1435,7 +1567,7 @@ impl Hy4Backend {
             for il in 0..cfg.n_layers {
                 let p = format!("blk.{il}");
                 let nh_l = cfg.n_head_at(il);
-                let hc_of = |kind: &str| -> Result<HcDev> { load_hc_mixer(&format!("{p}.hc_{kind}")) };
+                let hc_of = |kind: &str| -> Result<HcDev> { load_hc_mixer(&format!("{p}.hc_{kind}"), false) };
 
                 let sinks = if g.has_tensor(&format!("{p}.attn_sinks.weight")) {
                     let (sv, host_s) = load_f32_vec(&g, &s, &format!("{p}.attn_sinks.weight"))?;
@@ -1453,8 +1585,11 @@ impl Hy4Backend {
                 } else {
                     format!("{p}.attn_kv_a_mqa.weight")
                 };
+                let wq_a = load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?;
+                let q_a_norm = load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?;
+                let wq_b = load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?;
+                let wkv = load_w(&g, &s, &wkv_name)?;
                 let attn_gate = if g.has_tensor(&format!("{p}.attn_gate.weight")) {
-                    saw_attn_gate = true;
                     let ag = load_w(&g, &s, &format!("{p}.attn_gate.weight"))?;
                     ensure!(ag.n_in == n, "hy_v4_flash: {p}.attn_gate n_in={} != hidden={n}", ag.n_in);
                     if cfg.value_dim_mla > 0 {
@@ -1471,29 +1606,87 @@ impl Hy4Backend {
                 };
                 let kb_name = format!("{p}.attn_k_b.weight");
                 let vb_name = format!("{p}.attn_v_b.weight");
-                let mla_absorb = if g.has_tensor(&kb_name) || g.has_tensor(&vb_name) {
-                    saw_mla_absorb = true;
+                let kv_norm_name = format!("{p}.attn_kv_a_norm.weight");
+                let (kv_norm, mla_absorb) = if g.has_tensor(&kb_name) && g.has_tensor(&vb_name) {
                     let kb_t = g.tensor(&kb_name)?;
                     let vb_t = g.tensor(&vb_name)?;
-                    if cfg.kv_lora > 0 && cfg.key_dim_mla > cfg.rope_dim && cfg.value_dim_mla > 0 {
-                        let k_nope = (cfg.key_dim_mla - cfg.rope_dim) as u64;
-                        ensure!(
-                            kb_t.dims == [k_nope, cfg.kv_lora as u64, nh_l as u64],
-                            "hy_v4_flash: {kb_name} dims {:?} != [{k_nope}, {}, {nh_l}]",
-                            kb_t.dims,
-                            cfg.kv_lora
-                        );
-                        ensure!(
-                            vb_t.dims == [cfg.kv_lora as u64, cfg.value_dim_mla as u64, nh_l as u64],
-                            "hy_v4_flash: {vb_name} dims {:?} != [{}, {}, {nh_l}]",
-                            vb_t.dims,
-                            cfg.kv_lora,
-                            cfg.value_dim_mla
-                        );
+                    let dims = MlaDims {
+                        n_heads: nh_l,
+                        kv_lora: cfg.kv_lora,
+                        qk_nope: cfg.key_dim_mla.saturating_sub(cfg.rope_dim),
+                        qk_rope: cfg.rope_dim,
+                        v_dim: cfg.value_dim_mla,
+                    };
+                    ensure!(
+                        dims.kernel_supported(),
+                        "hy_v4_flash: {p} absorbed MLA dims {:?} unsupported by MlaKernels",
+                        dims
+                    );
+                    ensure!(
+                        kb_t.dims == [dims.qk_nope as u64, dims.kv_lora as u64, nh_l as u64],
+                        "hy_v4_flash: {kb_name} dims {:?} != [{}, {}, {nh_l}]",
+                        kb_t.dims,
+                        dims.qk_nope,
+                        dims.kv_lora
+                    );
+                    ensure!(
+                        vb_t.dims == [dims.kv_lora as u64, dims.v_dim as u64, nh_l as u64],
+                        "hy_v4_flash: {vb_name} dims {:?} != [{}, {}, {nh_l}]",
+                        vb_t.dims,
+                        dims.kv_lora,
+                        dims.v_dim
+                    );
+                    ensure!(
+                        wkv.n_out == dims.row(),
+                        "hy_v4_flash: {p} wkv n_out={} != mla row={}",
+                        wkv.n_out,
+                        dims.row()
+                    );
+                    ensure!(
+                        wq_b.n_out == dims.n_heads * dims.q_head(),
+                        "hy_v4_flash: {p} wq_b n_out={} != {} * {}",
+                        wq_b.n_out,
+                        dims.n_heads,
+                        dims.q_head()
+                    );
+                    let kb = host_f32(&g, &kb_name)?;
+                    let vb = host_f32(&g, &vb_name)?;
+                    ensure!(
+                        kb.len() == dims.n_heads * dims.kv_lora * dims.qk_nope,
+                        "hy_v4_flash: {kb_name} len {} mismatch",
+                        kb.len()
+                    );
+                    ensure!(
+                        vb.len() == dims.n_heads * dims.kv_lora * dims.v_dim,
+                        "hy_v4_flash: {vb_name} len {} mismatch",
+                        vb.len()
+                    );
+                    let (kv_norm_dev, kv_norm_host) = load_f32_vec(&g, &s, &kv_norm_name)?;
+                    ensure!(
+                        kv_norm_host.len() == dims.kv_lora,
+                        "hy_v4_flash: {kv_norm_name} len {} != kv_lora {}",
+                        kv_norm_host.len(),
+                        dims.kv_lora
+                    );
+                    saw_mla_absorb = true;
+                    if cfg.swa_pattern[il] {
+                        saw_mla_swa = true;
+                    } else {
+                        saw_mla_global = true;
                     }
-                    Some(MlaAbsorbDims { k_b_shape: kb_t.dims.clone(), v_b_shape: vb_t.dims.clone() })
+                    // Keep `proj.kv_norm` as the sole device copy when absorbed MLA is active.
+                    (
+                        alloc_f(&s, 1)?,
+                        Some(MlaLayerDev {
+                            dims,
+                            proj: MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm: kv_norm_dev },
+                        }),
+                    )
                 } else {
-                    None
+                    if attn_gate.is_some() {
+                        saw_unwired_attn_gate = true;
+                    }
+                    (load_vec(&g, &s, &kv_norm_name)?, None)
                 };
                 let attn_out = if g.has_tensor(&format!("{p}.attn_output_a.weight")) {
                     let name = format!("{p}.attn_output_a.weight");
@@ -1695,11 +1888,11 @@ impl Hy4Backend {
                     attn_norm: load_vec(&g, &s, &format!("{p}.attn_norm.weight"))?,
                     post_attn_norm,
                     sinks,
-                    wq_a: load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?,
-                    q_a_norm: load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
-                    wq_b: load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?,
-                    wkv: load_w(&g, &s, &wkv_name)?,
-                    kv_norm: load_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
+                    wq_a,
+                    q_a_norm,
+                    wq_b,
+                    wkv,
+                    kv_norm,
                     attn_gate,
                     mla_absorb,
                     attn_out,
@@ -1714,10 +1907,18 @@ impl Hy4Backend {
                 });
             }
 
-            if gi == 0 && (saw_mla_absorb || saw_attn_gate || saw_comp_ape || saw_post_norms || saw_engram_extras) {
+            if gi == 0 && saw_mla_absorb && (saw_mla_swa || saw_mla_global) {
                 tracing::warn!(
-                    mla_absorb = saw_mla_absorb,
-                    attn_gate = saw_attn_gate,
+                    swa_layers = saw_mla_swa,
+                    global_layers = saw_mla_global,
+                    window = cfg.window,
+                    "hy_v4_flash: absorbed MLA uses full causal mla_attn_f32/mla_attn2_f32 (exact for pos < window; \
+                     SWA window mask and IndexPool top-k selection are not yet wired inside MlaKernels)"
+                );
+            }
+            if gi == 0 && (saw_unwired_attn_gate || saw_comp_ape || saw_post_norms || saw_engram_extras) {
+                tracing::warn!(
+                    attn_gate = saw_unwired_attn_gate,
                     comp_ape = saw_comp_ape,
                     post_norms = saw_post_norms,
                     engram_extras = saw_engram_extras,
@@ -1937,7 +2138,7 @@ impl Hy4Backend {
 
                 let max_qa = layers.iter().map(|lw| lw.wq_a.n_out).max().unwrap_or(1);
                 let (max_exp_in, max_exp_out, max_n_ff, max_n_sh, has_latent) = layer_scratch_dims(&layers, cfg.hidden);
-                let scratch_est_bytes = estimate_hy4_scratch_bytes(
+                let mut scratch_est_bytes = estimate_hy4_scratch_bytes(
                     &cfg,
                     max_qa,
                     max_exp_in,
@@ -1949,6 +2150,19 @@ impl Hy4Backend {
                     has_latent,
                     canon.is_some() && i8moe.is_some(),
                 );
+                if saw_mla_absorb {
+                    let mla_row = cfg.kv_lora + cfg.rope_dim;
+                    let mla_extra_elems = max_rows * cfg.n_head * (mla_row + cfg.kv_lora + cfg.value_dim_mla + 1)
+                        + max_rows * cfg.rope_dim * 3
+                        + max_rows * 2
+                        + max_context.div_ceil(MLA_BLOCK_SIZE).min(1024);
+                    let mla_pool_blocks = max_context.min(8192).div_ceil(MLA_BLOCK_SIZE).max(1);
+                    let n_mla_layers = layers.iter().filter(|lw| lw.mla_absorb.is_some()).count();
+                    let mla_pool_est =
+                        (n_mla_layers * mla_pool_blocks * MlaPool::bytes_per_block(MLA_BLOCK_SIZE, mla_row)) as u64;
+                    scratch_est_bytes =
+                        scratch_est_bytes.saturating_add((mla_extra_elems * 4) as u64).saturating_add(mla_pool_est);
+                }
                 let effective_reserve =
                     reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
                 let mut budget = match std::env::var("TLLM_HY4_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok())
@@ -2174,12 +2388,66 @@ impl Hy4Backend {
             devs.push(dev);
         }
 
+        let has_mla = devs[0].layers.iter().any(|l| l.mla_absorb.is_some());
+        let has_mla_gate = devs[0].layers.iter().any(|l| l.mla_absorb.is_some() && l.attn_gate.is_some());
+        let mla_row = cfg.kv_lora + cfg.rope_dim;
+        let (mla_pools, mla_alloc, mla_tstride) = if has_mla {
+            let n_mla_layers = devs[0].layers.iter().filter(|l| l.mla_absorb.is_some()).count();
+            let per_block = n_mla_layers * MlaPool::bytes_per_block(MLA_BLOCK_SIZE, mla_row);
+            let want_blocks = match std::env::var("TLLM_HY4_KV_BLOCKS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                Some(b) => b.max(1),
+                None => {
+                    let min_free = devs
+                        .iter()
+                        .filter_map(|d| d.s.context().mem_get_info().ok().map(|(f, _)| f as u64))
+                        .min()
+                        .unwrap_or(0);
+                    let cap_blocks = max_context.min(8192).div_ceil(MLA_BLOCK_SIZE).max(1);
+                    let budget_blocks = (min_free / 2) as usize / per_block.max(1);
+                    budget_blocks.min(cap_blocks).max(1)
+                }
+            };
+            let mut pools = Vec::with_capacity(w);
+            for d in &devs {
+                let mut lp = Vec::with_capacity(cfg.n_layers);
+                for l in &d.layers {
+                    if let Some(ml) = &l.mla_absorb {
+                        lp.push(Some(MlaPool::new(&d.s, want_blocks, MLA_BLOCK_SIZE, ml.dims.row())?));
+                    } else {
+                        lp.push(None);
+                    }
+                }
+                pools.push(lp);
+            }
+            tracing::info!(
+                blocks = want_blocks,
+                block_size = MLA_BLOCK_SIZE,
+                tokens = want_blocks * MLA_BLOCK_SIZE,
+                layers = n_mla_layers,
+                mib_per_gpu = format_args!("{:.1}", (want_blocks * per_block) as f64 / (1u64 << 20) as f64),
+                "hy_v4_flash: allocated paged MLA latent KV pool"
+            );
+            (pools, Some(BlockAllocator::new(want_blocks)), want_blocks)
+        } else {
+            ((0..w).map(|_| Vec::new()).collect(), None, 1)
+        };
+
         let mut scs = Vec::with_capacity(w);
         let mut ar_ffn = Vec::with_capacity(w);
         let mut ar_emb = Vec::with_capacity(w);
         for d in &devs {
             let s = &d.s;
-            scs.push(Self::scratch(s, &cfg, &d.layers, &ratio_list, max_rows, score_cap)?);
+            scs.push(Self::scratch(
+                s,
+                &cfg,
+                &d.layers,
+                &ratio_list,
+                max_rows,
+                score_cap,
+                has_mla,
+                has_mla_gate,
+                mla_tstride,
+            )?);
             ar_ffn.push(alloc_f(s, max_rows * n)?);
             ar_emb.push(alloc_f(s, max_rows * cfg.engram.as_ref().map_or(1, |e| e.n_cols() * e.head_dim))?);
         }
@@ -2213,6 +2481,9 @@ impl Hy4Backend {
             tp,
             devs,
             scs,
+            mla_pools,
+            mla_alloc,
+            mla_tstride,
             ar_ffn,
             ar_emb,
             seqs: HashMap::new(),
@@ -2228,6 +2499,7 @@ impl Hy4Backend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scratch(
         s: &Arc<CudaStream>,
         c: &Hy4Config,
@@ -2235,6 +2507,9 @@ impl Hy4Backend {
         ratio_list: &[usize],
         r: usize,
         score_cap: usize,
+        has_mla: bool,
+        has_mla_gate: bool,
+        mla_tstride: usize,
     ) -> Result<Scratch> {
         let n = c.hidden;
         let hc = c.hc;
@@ -2294,6 +2569,16 @@ impl Hy4Backend {
             sel: u(r * sel_n)?,
             cnt: u(r)?,
             ap: f(r * c.n_head * hd)?,
+            mla_qv: f(if has_mla { r * c.n_head * (c.kv_lora + c.rope_dim) } else { 1 })?,
+            mla_ctx: f(if has_mla { r * c.n_head * c.kv_lora } else { 1 })?,
+            mla_gate: f(if has_mla_gate { r * c.n_head * c.value_dim_mla } else { 1 })?,
+            mla_gate_ones: if has_mla { s.clone_htod(&vec![20.0f32; (r * c.n_head).max(1)])? } else { alloc_f(s, 1)? },
+            mla_rope_plain: f(if has_mla { r * c.rope_dim } else { 1 })?,
+            mla_rope_swa: f(if has_mla { r * c.rope_dim } else { 1 })?,
+            mla_rope_yarn: f(if has_mla { r * c.rope_dim } else { 1 })?,
+            mla_row_seg: u(if has_mla { r } else { 1 })?,
+            mla_row_pos: u(if has_mla { r } else { 1 })?,
+            mla_tables: u(if has_mla { mla_tstride } else { 1 })?,
             xg: f(r * in_g)?,
             yg: f(r * o_lora)?,
             oa: f(r * o_groups * o_lora)?,
@@ -2381,6 +2666,10 @@ struct StepHost {
     ssin: Vec<f32>,
     ycos: Vec<f32>,
     ysin: Vec<f32>,
+    mla_rope_plain: Vec<f32>,
+    mla_rope_swa: Vec<f32>,
+    mla_rope_yarn: Vec<f32>,
+    mla_row_pos: Vec<u32>,
     b0: Vec<Vec<u32>>,
     bcos: Vec<Vec<f32>>,
     bsin: Vec<Vec<f32>>,
@@ -2395,6 +2684,16 @@ impl Hy4Backend {
         let (pcos, psin) = cs_rows(&self.plain_freqs, &pos);
         let (scos, ssin) = cs_rows(&self.swa_freqs, &pos);
         let (ycos, ysin) = cs_rows(&self.yarn_freqs, &pos);
+        let (mla_rope_plain, mla_rope_swa, mla_rope_yarn, mla_row_pos) = if self.mla_alloc.is_some() {
+            (
+                mla_rope_rows_from_freqs(&self.plain_freqs, &pos),
+                mla_rope_rows_from_freqs(&self.swa_freqs, &pos),
+                mla_rope_rows_from_freqs(&self.yarn_freqs, &pos),
+                pos.iter().map(|&p| p as u32).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         let mut b0 = Vec::with_capacity(self.ratio_list.len());
         let mut bcos = Vec::with_capacity(self.ratio_list.len());
         let mut bsin = Vec::with_capacity(self.ratio_list.len());
@@ -2433,6 +2732,10 @@ impl Hy4Backend {
             ssin,
             ycos,
             ysin,
+            mla_rope_plain,
+            mla_rope_swa,
+            mla_rope_yarn,
+            mla_row_pos,
             b0,
             bcos,
             bsin,
@@ -2443,7 +2746,15 @@ impl Hy4Backend {
     fn ensure_seq(&mut self, seq: SeqId, target: usize) -> Result<()> {
         let c = &self.cfg;
         let w = self.devs.len();
-        let st = self.seqs.entry(seq).or_insert_with(|| SeqState { kv: vec![Vec::new(); w], cap: 0, len: 0 });
+        let st = self.seqs.entry(seq).or_insert_with(|| SeqState {
+            kv: vec![Vec::new(); w],
+            mla_table: Vec::new(),
+            cap: 0,
+            len: 0,
+        });
+        if let Some(alloc) = self.mla_alloc.as_mut() {
+            alloc.ensure(&mut st.mla_table, target, MLA_BLOCK_SIZE)?;
+        }
         if st.cap >= target {
             return Ok(());
         }
@@ -2451,6 +2762,11 @@ impl Hy4Backend {
         for (gi, d) in self.devs.iter().enumerate() {
             let mut bufs = Vec::with_capacity(c.n_layers);
             for il in 0..c.n_layers {
+                if d.layers[il].mla_absorb.is_some() {
+                    // Latent KV lives in `self.mla_pools[gi][il]` (paged f16).
+                    bufs.push(d.s.alloc_zeros::<f32>(1)?);
+                    continue;
+                }
                 let kvw = c.kv_width(il);
                 let mut nb = d.s.alloc_zeros::<f32>(new_cap * kvw)?;
                 if let Some(old) = st.kv[gi].get(il) {
@@ -2476,6 +2792,7 @@ struct Ctx<'a> {
     h: &'a StepHost,
     ratio_list: &'a [usize],
     score_cap: usize,
+    mla_tstride: usize,
 }
 
 impl Ctx<'_> {
@@ -2557,11 +2874,27 @@ impl Ctx<'_> {
         let hc_dim = self.c.hc * self.c.hidden;
         self.rms_nw(flat, res, hc_dim, rows)?;
         hc.fn_w.matmul(self.k, mixraw, flat, None, rows as u32)?;
-        let (r, it, eps) = (rows as u32, self.c.sinkhorn as u32, self.c.hc_eps);
-        let mut lb = self.s().launch_builder(&self.d.lk.hc_split);
-        lb.arg(mix).arg(&*mixraw).arg(&hc.hcw).arg(&r).arg(&it).arg(&eps);
-        // SAFETY: one thread per row; buffers hold `rows * 24` floats.
-        unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
+        match hc.kind {
+            HcKind::Sinkhorn24 => {
+                let (r, it, eps) = (rows as u32, self.c.sinkhorn as u32, self.c.hc_eps);
+                let mut lb = self.s().launch_builder(&self.d.lk.hc_split);
+                lb.arg(mix).arg(&*mixraw).arg(&hc.hcw).arg(&r).arg(&it).arg(&eps);
+                // SAFETY: one thread per row; buffers hold `rows * 24` floats.
+                unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
+            }
+            HcKind::IdentityPrePost => {
+                let raw_h = self.s().clone_dtoh(&mixraw.slice(0..rows * 8))?;
+                let mut mix_h = vec![0.0f32; rows * 24];
+                hc_eval_identity(&raw_h, &hc.base_h, &hc.scale_h, rows, self.c.hc_eps, self.c.hc_magnitude, &mut mix_h);
+                self.s().memcpy_htod(&mix_h, &mut mix.slice_mut(0..rows * 24))?;
+            }
+            HcKind::ReadOnly => {
+                let raw_h = self.s().clone_dtoh(&mixraw.slice(0..rows * 4))?;
+                let mut mix_h = vec![0.0f32; rows * 24];
+                hc_eval_read(&raw_h, &hc.base_h, &hc.scale_h, rows, self.c.hc_eps, &mut mix_h);
+                self.s().memcpy_htod(&mix_h, &mut mix.slice_mut(0..rows * 24))?;
+            }
+        }
         Ok(())
     }
 
@@ -2716,8 +3049,15 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Attention sublayer (handles both global sparse IndexPool MLA and SWA-512 MLA): `sc.curn` -> `sc.att`.
-    fn attention(&self, sc: &mut Scratch, kv: &mut [CudaSlice<f32>], il: usize) -> Result<()> {
+    /// Attention sublayer (absorbed MLA over paged `MlaPool` when `l.mla_absorb` is present, else legacy
+    /// IndexPool / SWA-512 `dsv4_attn_f32`): `sc.curn` -> `sc.att`.
+    fn attention(
+        &self,
+        sc: &mut Scratch,
+        kv: &mut [CudaSlice<f32>],
+        mla_pool: Option<&mut MlaPool>,
+        il: usize,
+    ) -> Result<()> {
         let c = self.c;
         let l = &self.d.layers[il];
         let rows = self.h.rows;
@@ -2741,10 +3081,94 @@ impl Ctx<'_> {
         self.k.rms_norm(&mut sc.qrn, &sc.qr, &l.q_a_norm, eps, rows as u32, qa)?;
         let ok_qrn = self.pre(&mut sc.a_qrn, &sc.qrn, l.wq_a.n_out, rows)?;
         self.mm(&l.wq_b, &mut sc.q, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
-        self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
-
         self.mm(&l.wkv, &mut sc.kv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
-        self.k.rms_norm(&mut sc.kvn, &sc.kv, &l.kv_norm, eps, rows as u32, hd as u32)?;
+
+        if let Some(ml) = &l.mla_absorb {
+            let pool = mla_pool.context("hy_v4_flash: missing MlaPool for absorbed-MLA layer")?;
+            let rope = if yarn {
+                &sc.mla_rope_yarn
+            } else if c.swa_pattern[il] {
+                &sc.mla_rope_swa
+            } else {
+                &sc.mla_rope_plain
+            };
+            let step = MlaStep {
+                rows,
+                rope,
+                row_seg: &sc.mla_row_seg,
+                row_pos: &sc.mla_row_pos,
+                tables: &sc.mla_tables,
+                table_stride: self.mla_tstride,
+            };
+            // `mla_store_f32` normalizes only `kv_lora` (512) with `proj.kv_norm` and rotates `qk_rope` (64).
+            self.d.lk.mla.store(self.s(), &ml.dims, pool, &step, &sc.kv, ml.dims.row(), &ml.proj.kv_norm, eps)?;
+            let scale = 1.0 / (ml.dims.q_head() as f32).sqrt();
+            // `mla_qabs_f32` rotates `q_pe`; `mla_attn_f32`/`mla_attn2_f32` attend causally against the paged pool.
+            self.d.lk.mla.attend(
+                self.s(),
+                &ml.dims,
+                pool,
+                &step,
+                &ml.proj,
+                &sc.q,
+                &mut sc.mla_qv,
+                &mut sc.mla_ctx,
+                scale,
+            )?;
+            // Pass constant `20.0` per-head dummy gate so `sigmoid ~= 1.0`, then apply Hy4.1's per-element `attn_gate`.
+            self.d.lk.mla.expand_v(self.s(), &ml.dims, rows, &ml.proj, &sc.mla_ctx, &sc.mla_gate_ones, &mut sc.ap)?;
+            if let Some(ag) = &l.attn_gate {
+                self.mm(ag, &mut sc.mla_gate, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+                let n_g = (rows * ml.dims.n_heads * ml.dims.v_dim) as u32;
+                let mut lb = self.s().launch_builder(&self.d.lk.sigmoid_mul_inplace);
+                lb.arg(&mut sc.ap).arg(&sc.mla_gate).arg(&n_g);
+                // SAFETY: `ap` and `mla_gate` both hold at least `rows * n_heads * v_dim` floats.
+                unsafe { lb.launch(cfg1((n_g.div_ceil(256), 1), 256)) }?;
+            }
+            return match &l.attn_out {
+                AttnOutDev::Grouped { wo_a, wo_b, o_groups, o_lora } => {
+                    let g = *o_groups;
+                    let in_g = (nh / g) * ml.dims.v_dim;
+                    for gi in 0..g {
+                        self.s().memcpy_dtod(
+                            &sc.ap.slice(gi * rows * in_g..(gi + 1) * rows * in_g),
+                            &mut sc.xg.slice_mut(0..rows * in_g),
+                        )?;
+                        let ok_xg = self.pre(&mut sc.a_xg, &sc.xg, in_g, rows)?;
+                        self.mm(&wo_a[gi], &mut sc.yg, &sc.xg, &sc.a_xg, ok_xg, rows)?;
+                        let (gi32, g32, ol) = (gi as u32, g as u32, *o_lora as u32);
+                        let mut lb = self.s().launch_builder(&self.d.lk.group_scatter);
+                        lb.arg(&mut sc.oa).arg(&sc.yg).arg(&gi32).arg(&g32).arg(&ol);
+                        // SAFETY: `oa` holds `rows * g * o_lora`, `yg` `rows * o_lora`.
+                        unsafe { lb.launch(cfg1((ol.div_ceil(256), rows as u32), 256)) }?;
+                    }
+                    let ok_oa = self.pre(&mut sc.a_oa, &sc.oa, g * *o_lora, rows)?;
+                    self.mm(wo_b, &mut sc.att, &sc.oa, &sc.a_oa, ok_oa, rows)
+                }
+                AttnOutDev::Direct { wo } => {
+                    let out_in = ml.dims.n_heads * ml.dims.v_dim;
+                    let ok_ap = self.pre(&mut sc.a_ap, &sc.ap, out_in, rows)?;
+                    self.mm(wo, &mut sc.att, &sc.ap, &sc.a_ap, ok_ap, rows)
+                }
+            };
+        }
+
+        self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
+        if l.kv_norm.len() < hd {
+            // Normalize only the `kv_lora` prefix so a shorter `attn_kv_a_norm` never reads OOB.
+            let lat = l.kv_norm.len();
+            for r in 0..rows {
+                self.s().memcpy_dtod(&sc.kv.slice(r * hd..r * hd + lat), &mut sc.compbuf.slice_mut(0..lat))?;
+                self.k.rms_norm_inplace(&mut sc.compbuf, &l.kv_norm, eps, 1, lat as u32)?;
+                self.s().memcpy_dtod(&sc.compbuf.slice(0..lat), &mut sc.kvn.slice_mut(r * hd..r * hd + lat))?;
+                self.s().memcpy_dtod(
+                    &sc.kv.slice(r * hd + lat..(r + 1) * hd),
+                    &mut sc.kvn.slice_mut(r * hd + lat..(r + 1) * hd),
+                )?;
+            }
+        } else {
+            self.k.rms_norm(&mut sc.kvn, &sc.kv, &l.kv_norm, eps, rows as u32, hd as u32)?;
+        }
         self.rope(&mut sc.kvn, cs, sn, hd, nope, 1, rows)?;
         self.cache_store(&mut kv[il], Some(&sc.kvn), kvw, 0, hd, rows)?;
 
@@ -3516,6 +3940,18 @@ impl Hy4Backend {
                     }
                 }
             }
+            if self.mla_alloc.is_some() {
+                if c.rope_dim > 0 {
+                    s.memcpy_htod(&h.mla_rope_plain, &mut sc.mla_rope_plain.slice_mut(0..rows * c.rope_dim))?;
+                    s.memcpy_htod(&h.mla_rope_swa, &mut sc.mla_rope_swa.slice_mut(0..rows * c.rope_dim))?;
+                    s.memcpy_htod(&h.mla_rope_yarn, &mut sc.mla_rope_yarn.slice_mut(0..rows * c.rope_dim))?;
+                }
+                s.memcpy_htod(&h.mla_row_pos, &mut sc.mla_row_pos.slice_mut(0..rows))?;
+                let n_tab = st.mla_table.len();
+                if n_tab > 0 {
+                    s.memcpy_htod(&st.mla_table, &mut sc.mla_tables.slice_mut(0..n_tab))?;
+                }
+            }
             d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
             for (off, flat) in overrides {
                 for si in 0..flat.len() / n.max(1) {
@@ -3557,6 +3993,7 @@ impl Hy4Backend {
                             h,
                             ratio_list: &self.ratio_list,
                             score_cap: self.score_cap,
+                            mla_tstride: self.mla_tstride,
                         };
                         ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
                     }
@@ -3569,6 +4006,7 @@ impl Hy4Backend {
                             h,
                             ratio_list: &self.ratio_list,
                             score_cap: self.score_cap,
+                            mla_tstride: self.mla_tstride,
                         };
                         let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
                         ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
@@ -3584,14 +4022,19 @@ impl Hy4Backend {
                     h,
                     ratio_list: &self.ratio_list,
                     score_cap: self.score_cap,
+                    mla_tstride: self.mla_tstride,
                 };
                 let l = &ctx.d.layers[il];
                 let sc = &mut self.scs[gi];
                 let eps = c.eps;
+                let id_hc_attn = l.hc_attn.kind == HcKind::IdentityPrePost;
+                let id_hc_ffn = l.hc_ffn.kind == HcKind::IdentityPrePost;
                 {
                     let (ra, _) = sc.res.split_at_mut(1);
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
-                    if il == 0 {
+                    if id_hc_attn {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_a), rows, 0)?;
+                    } else if il == 0 {
                         ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
                     } else {
                         ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
@@ -3599,13 +4042,18 @@ impl Hy4Backend {
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
-                ctx.attention(sc, &mut st.kv[gi], il)?;
+                let mla_pool = self.mla_pools[gi].get_mut(il).and_then(Option::as_mut);
+                ctx.attention(sc, &mut st.kv[gi], mla_pool, il)?;
                 lap(ctx.d, 1, prof && gi == 0)?;
                 {
                     let (ra, rb) = sc.res.split_at_mut(1);
                     ctx.hc_post(&mut rb[0], &sc.att, &ra[0], &sc.mix_a, rows)?;
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
-                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                    if id_hc_ffn {
+                        ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_f[il % 2]), rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                    }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
@@ -3624,6 +4072,7 @@ impl Hy4Backend {
                     h,
                     ratio_list: &self.ratio_list,
                     score_cap: self.score_cap,
+                    mla_tstride: self.mla_tstride,
                 };
                 let sc = &mut self.scs[gi];
                 let (ra, rb) = sc.res.split_at_mut(1);
@@ -3648,6 +4097,7 @@ impl Hy4Backend {
             h,
             ratio_list: &self.ratio_list,
             score_cap: self.score_cap,
+            mla_tstride: self.mla_tstride,
         };
         let sc = &mut self.scs[0];
         match &ctx.d.hc_head {
@@ -3763,7 +4213,11 @@ impl Backend for Hy4Backend {
     }
 
     fn release(&mut self, seq: SeqId) {
-        self.seqs.remove(&seq);
+        if let Some(mut st) = self.seqs.remove(&seq) {
+            if let Some(alloc) = self.mla_alloc.as_mut() {
+                alloc.release(&mut st.mla_table);
+            }
+        }
         self.hist.remove(&seq);
     }
 }
@@ -4095,5 +4549,36 @@ mod tests {
             rows,
             vec![(m2 % 13) as usize, (m2 % 17 + 13) as usize, (m3 % 19 + 30) as usize, (m3 % 23 + 49) as usize]
         );
+    }
+
+    #[test]
+    fn hy4_hc_identity_and_mla_rope_match_reference() {
+        let raw = [0.0f32, 1.0, -1.0, 2.0, 0.0, -0.5, 0.5, 1.5];
+        let base = [0.1f32, -0.2, 0.3, -0.4, 0.0, 0.0, 0.0, 0.0];
+        let scale = [0.5f32, 1.0];
+        let mut out = [0.0f32; 24];
+        hc_eval_identity(&raw, &base, &scale, 1, 1e-6, 2.0, &mut out);
+        for i in 0..4 {
+            assert!((out[i] - (sigmoid_f32(raw[i] * scale[0] + base[i]) + 1e-6)).abs() < 1e-7);
+            assert!((out[4 + i] - 2.0 * sigmoid_f32(raw[4 + i] * scale[1] + base[4 + i])).abs() < 1e-7);
+            for j in 0..4 {
+                assert_eq!(out[8 + j + 4 * i], if i == j { 1.0 } else { 0.0 });
+            }
+        }
+
+        let mut ro = [0.0f32; 24];
+        hc_eval_read(&raw[..4], &base[..4], &scale[..1], 1, 1e-6, &mut ro);
+        for i in 0..4 {
+            assert!((ro[i] - (sigmoid_f32(raw[i] * scale[0] + base[i]) + 1e-6)).abs() < 1e-7);
+        }
+        assert!(ro[4..].iter().all(|&v| v == 0.0));
+
+        let freqs = rope_freqs(64, 10_000.0, None);
+        let pos = [0usize, 1, 17];
+        let got = mla_rope_rows_from_freqs(&freqs, &pos);
+        let want = crate::mla::rope_rows(&pos, 64, 10_000.0);
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        }
     }
 }
