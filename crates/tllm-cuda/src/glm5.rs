@@ -1090,9 +1090,9 @@ fn estimate_glm5_scratch_bytes(
     total += f(r * max_kda_rank.max(1)); // kda_lora
     total += f(r * c.n_heads); // beta
     total += f(r * 3 * di); // conv_out
-    total += u(1) * 2; // seg_row0, seg_len
-    total += u64b(c.n_kda_layers().max(1)) * 2; // st_conv, st_s
-                                                // MLA
+    total += u(r) * 2; // seg_row0, seg_len
+    total += u64b((c.n_kda_layers() * r).max(1)) * 2; // st_conv, st_s
+                                                      // MLA
     total += f(r * max_qa.max(1)); // qa
     total += f(r * mla.n_heads * mla.q_head()); // q
     total += f(r * mla.row()); // kva
@@ -1102,8 +1102,8 @@ fn estimate_glm5_scratch_bytes(
     total += f(r * mla.n_heads * mla.v_dim); // vbo
     total += f(r * mla.qk_rope); // rope
     total += u(r) * 2; // row_seg, row_pos
-    total += u(table_stride.max(1)); // tables
-                                     // Lightning Indexer
+    total += u((r * table_stride.max(1)).max(1)); // tables
+                                                  // Lightning Indexer
     total += f(r * idx_h * idx_d); // idx_q
     total += f(r * idx_d) * 2; // idx_k, idx_k_ln
     total += f(r * idx_h); // idx_w
@@ -1313,7 +1313,21 @@ impl Glm5Backend {
                         beta.n_out,
                         cfg.n_heads
                     );
-                    let (a, a_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_a"))?;
+                    let (a_raw, a_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_a"))?;
+                    // `glm5-next` GGUFs store `ssm_a = -exp(A_log)` (all negative, e.g. `[-11.6, -1.04]`),
+                    // while `bailingmoe3` stores `+exp(A_log)` (all positive). `ling_kda_prep_f32` expects
+                    // `+exp(A_log)` in `exp(lower_bound * sigmoid((f + dt) * a[h]))`, so negate when negative.
+                    let a = if a_host.iter().copied().fold(0.0f32, f32::max) < 0.0 {
+                        if il == 0 && gi == 0 {
+                            tracing::info!(
+                                "glm5: negating negative ssm_a (-exp(A_log)) to +exp(A_log) for ling_kda_prep_f32"
+                            );
+                        }
+                        let pos: Vec<f32> = a_host.iter().map(|v| -*v).collect();
+                        s.clone_htod(&pos)?
+                    } else {
+                        a_raw
+                    };
                     let (dt_b, dt_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_dt.bias"))?;
                     let (o_norm, on_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_norm.weight"))?;
                     ensure!(
@@ -1661,8 +1675,24 @@ impl Glm5Backend {
                 score_cap,
                 table_stride,
             );
-            let effective_reserve =
-                reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
+            let kda_seq_bytes = (cfg.n_kda_layers() as u64).saturating_mul(
+                (cfg.n_heads * cfg.kda_dim * cfg.kda_dim + 3 * cfg.d_conv.saturating_sub(1) * cfg.d_inner()) as u64 * 4,
+            );
+            // Reserve enough KDA recurrent state (+ initial indexer K cache) for concurrent server
+            // batches (`B=32`) so automatic `Tiered` fallback never OOMs mid-batch on 24 GB GPUs.
+            let kda_state_reserve = kda_seq_bytes.saturating_mul(32);
+            let idx_state_reserve = if cfg.idx_dim > 0 {
+                (cfg.n_mla_layers() as u64).saturating_mul(64 * cfg.idx_dim as u64 * 4).saturating_mul(32)
+            } else {
+                0
+            };
+            let state_reserve = kda_state_reserve.saturating_add(idx_state_reserve);
+            let effective_reserve = reserve.max(
+                tiered_reserve
+                    .saturating_add(state_reserve)
+                    .saturating_add(scratch_est_bytes)
+                    .saturating_add(512u64 << 20),
+            );
             let mut budget = match std::env::var("TLLM_GLM5_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
                 Some(mb) => mb << 20,
                 None => free.saturating_sub(effective_reserve),
@@ -1758,6 +1788,7 @@ impl Glm5Backend {
                         let ptr_table_bytes =
                             (3 * cfg.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
                         let headroom = tiered_reserve
+                            .saturating_add(state_reserve)
                             .saturating_add(scratch_est_bytes)
                             .saturating_add(ptr_table_bytes)
                             .saturating_add(slot_bytes);
@@ -1788,6 +1819,8 @@ impl Glm5Backend {
                                 top_k = cfg.top_k,
                                 slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
                                 free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                                kda_reserve_mib = format_args!("{:.1}", kda_state_reserve as f64 / (1u64 << 20) as f64),
                                 "glm5: automatic Tiered fallback (zero-copy sharded PinnedPlane + bounded VRAM slots)"
                             );
                         }
@@ -2016,10 +2049,10 @@ impl Glm5Backend {
             conv_out: f(r * 3 * di)?,
             kdec: f(r * di)?,
             scan_out: f(r * di)?,
-            seg_row0: u(1)?,
-            seg_len: u(1)?,
-            st_conv: alloc_u64(s, c.n_kda_layers().max(1))?,
-            st_s: alloc_u64(s, c.n_kda_layers().max(1))?,
+            seg_row0: u(r)?,
+            seg_len: u(r)?,
+            st_conv: alloc_u64(s, (c.n_kda_layers() * r).max(1))?,
+            st_s: alloc_u64(s, (c.n_kda_layers() * r).max(1))?,
             qa: f(r * max_qa)?,
             q: f(r * mla.n_heads * mla.q_head())?,
             kva: f(r * mla.row())?,
@@ -2030,7 +2063,7 @@ impl Glm5Backend {
             rope: f(r * mla.qk_rope)?,
             row_seg: u(r)?,
             row_pos: u(r)?,
-            tables: u(table_stride.max(1))?,
+            tables: u((r * table_stride.max(1)).max(1))?,
             idx_q: f(r * idx_h * idx_d)?,
             idx_k: f(r * idx_d)?,
             idx_k_ln: f(r * idx_d)?,
@@ -2252,7 +2285,15 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    fn run_kda(&self, sc: &mut Scratch, w: &KdaW, ki: usize, ok_xn: bool) -> Result<()> {
+    fn run_kda(
+        &self,
+        sc: &mut Scratch,
+        w: &KdaW,
+        ki: usize,
+        nseg: usize,
+        nseg_stride: usize,
+        ok_xn: bool,
+    ) -> Result<()> {
         let c = self.c;
         let rows = self.rows;
         let di = c.d_inner();
@@ -2275,14 +2316,14 @@ impl Ctx<'_> {
         }
         self.mm(&w.beta, &mut sc.beta, &sc.curn, &sc.a_xn, ok_xn, rows)?;
         let (div, dc, nh) = (di as u32, c.d_conv as u32, c.n_heads as u32);
-        let st_conv = sc.st_conv.slice(ki..ki + 1);
-        let st_s = sc.st_s.slice(ki..ki + 1);
+        let st_conv = sc.st_conv.slice(ki * nseg_stride..ki * nseg_stride + nseg);
+        let st_s = sc.st_s.slice(ki * nseg_stride..ki * nseg_stride + nseg);
         {
             let mut lb = self.s().launch_builder(&self.d.gk.kda_conv);
             lb.arg(&mut sc.conv_out).arg(&sc.kq).arg(&sc.kk).arg(&sc.kv).arg(&div).arg(&w.conv).arg(&st_conv);
             lb.arg(&sc.seg_row0).arg(&sc.seg_len).arg(&div).arg(&dc);
-            // SAFETY: buffers sized for `rows`; one state pointer for this segment.
-            unsafe { lb.launch(cfg1(((3 * div).div_ceil(128), 1), 128)) }?;
+            // SAFETY: buffers sized for `rows`; one state pointer per segment.
+            unsafe { lb.launch(cfg1(((3 * div).div_ceil(128), nseg as u32), 128)) }?;
         }
         {
             let mut lb = self.s().launch_builder(&self.d.gk.kda_prep);
@@ -2296,7 +2337,7 @@ impl Ctx<'_> {
             lb.arg(&mut sc.scan_out).arg(&sc.conv_out).arg(&sc.kdec).arg(&sc.beta).arg(&st_s);
             lb.arg(&sc.seg_row0).arg(&sc.seg_len).arg(&nh);
             // SAFETY: 4 warps x 8 value rows per block.
-            unsafe { lb.launch(cfg1((nh * 4, 1), 128)) }?;
+            unsafe { lb.launch(cfg1((nh * 4, nseg as u32), 128)) }?;
         }
         {
             let mut lb = self.s().launch_builder(&self.d.gk.kda_post);
@@ -2412,6 +2453,94 @@ impl Ctx<'_> {
 
         // NOTE: Shared `mla_attn_f32` / `mla_attn2_f32` attends over the paged latent KV pool densely;
         // sparse gather using `idx_sel`/`idx_cnt` requires a dedicated `mla_attn_sparse_f32` kernel.
+        let step = MlaStep {
+            rows,
+            rope: &sc.rope,
+            row_seg: &sc.row_seg,
+            row_pos: &sc.row_pos,
+            tables: &sc.tables,
+            table_stride: self.table_stride,
+        };
+        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
+        let scale = 1.0 / (m.q_head() as f32).sqrt();
+        self.d.gk.mla.attend(self.s(), m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+        self.d.gk.mla.expand_v(self.s(), m, rows, &w.proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+        let di = m.n_heads * m.v_dim;
+        let ok_di = self.pre(&mut sc.a_di, &sc.vbo, di, rows)?;
+        self.mm(&w.out, &mut sc.mix_out, &sc.vbo, &sc.a_di, ok_di, rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_mla_batch(
+        &self,
+        sc: &mut Scratch,
+        w: &MlaW,
+        pool: &mut MlaPool,
+        sts: &mut [(SeqId, SeqState)],
+        gi: usize,
+        mla_i: usize,
+        starts: &[usize],
+        ok_xn: bool,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let m = &c.mla;
+        match &w.q {
+            QProj::Plain(wq) => {
+                self.mm(wq, &mut sc.q, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            }
+            QProj::Lora { a, norm, b } => {
+                self.mm(a, &mut sc.qa, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                self.k.rms_norm_inplace(&mut sc.qa, norm, c.eps, rows as u32, c.q_lora as u32)?;
+                let ok_qa = self.pre(&mut sc.a_qa, &sc.qa, c.q_lora, rows)?;
+                self.mm(b, &mut sc.q, &sc.qa, &sc.a_qa, ok_qa, rows)?;
+            }
+        }
+        self.mm(&w.kv_a, &mut sc.kva, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        let gate_ref = if let Some(gw) = &w.gate {
+            self.mm(gw, &mut sc.gate, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            &sc.gate
+        } else {
+            &self.d.ones_gate
+        };
+
+        // Keep each sequence's indexer K cache coherent across batched decode steps; dense
+        // `mla_attn_nope_f32` / `mla_attn2_nope_f32` does not consume `idx_sel`/`idx_cnt`.
+        if let Some(ix) = &w.indexer {
+            let id = c.idx_dim;
+            let rd = m.qk_rope.min(id);
+            self.mm(&ix.k, &mut sc.idx_k, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            if let Some(kn) = &ix.k_norm {
+                if ix.k_norm_bias.is_some() {
+                    self.k.layer_norm(
+                        &mut sc.idx_k_ln,
+                        &sc.idx_k,
+                        kn,
+                        ix.k_norm_bias.as_ref(),
+                        c.eps,
+                        rows as u32,
+                        id as u32,
+                    )?;
+                    std::mem::swap(&mut sc.idx_k, &mut sc.idx_k_ln);
+                } else {
+                    self.k.rms_norm_inplace(&mut sc.idx_k, kn, c.eps, rows as u32, id as u32)?;
+                }
+            }
+            if rd > 0 {
+                self.rope(&mut sc.idx_k, &sc.idx_cos, &sc.idx_sin, id, id - rd, 1, rd, rows)?;
+            }
+            let (kvw, off, width) = (id as u32, 0u32, id as u32);
+            let idx_k_base = sc.idx_k.device_ptr(self.s()).0;
+            for (r, &start_r) in starts.iter().enumerate() {
+                let src_ptr = idx_k_base + (r * id * std::mem::size_of::<f32>()) as u64;
+                let start32 = start_r as u32;
+                let mut lb = self.s().launch_builder(&self.d.gk.cache_store);
+                lb.arg(&mut sts[r].1.idx_k[gi][mla_i]).arg(&src_ptr).arg(&kvw).arg(&off).arg(&width).arg(&start32);
+                // SAFETY: each sequence's `idx_k` holds `>= start_r + 1` rows of `idx_dim` floats.
+                unsafe { lb.launch(cfg1((width.div_ceil(256), 1), 256)) }?;
+            }
+        }
+
         let step = MlaStep {
             rows,
             rope: &sc.rope,
@@ -3074,10 +3203,14 @@ impl Glm5Backend {
             s.memcpy_htod(&[0u32], &mut sc.seg_row0.slice_mut(0..1))?;
             s.memcpy_htod(&[rows as u32], &mut sc.seg_len.slice_mut(0..1))?;
             if n_kda > 0 {
-                let conv_ptrs: Vec<u64> = st.kda[gi].iter().map(|ks| ks.conv.device_ptr(s).0).collect();
-                let s_ptrs: Vec<u64> = st.kda[gi].iter().map(|ks| ks.s.device_ptr(s).0).collect();
-                s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..n_kda))?;
-                s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..n_kda))?;
+                let mut conv_ptrs = vec![0u64; n_kda * self.max_rows];
+                let mut s_ptrs = vec![0u64; n_kda * self.max_rows];
+                for (ki, ks) in st.kda[gi].iter().enumerate() {
+                    conv_ptrs[ki * self.max_rows] = ks.conv.device_ptr(s).0;
+                    s_ptrs[ki * self.max_rows] = ks.s.device_ptr(s).0;
+                }
+                s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..conv_ptrs.len()))?;
+                s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..s_ptrs.len()))?;
             }
             if c.n_mla_layers() > 0 {
                 if c.mla.qk_rope > 0 {
@@ -3147,7 +3280,7 @@ impl Glm5Backend {
 
                 let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
                 match &l.mixer {
-                    MixerW::Kda(kw) => ctx.run_kda(sc, kw, kda_i, ok_xn)?,
+                    MixerW::Kda(kw) => ctx.run_kda(sc, kw, kda_i, 1, self.max_rows, ok_xn)?,
                     MixerW::Mla(mw) => {
                         ctx.run_mla(sc, mw, &mut self.mla_pools[gi][mla_i], &mut st.idx_k[gi][mla_i], ok_xn)?;
                     }
@@ -3231,6 +3364,252 @@ impl Glm5Backend {
         Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
+    /// True batched single-token decode across `items.len() > 1` distinct sequences (`<= max_rows`).
+    /// Shares dense projections, HC mixers, router, shared expert, `UnifiedMoeLayer` (single PCIe H2D
+    /// pass per tiered layer + `BM=16` `launch_grouped`), all-reduce, and LM head across all `B` rows.
+    fn run_decode_batch(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let rows = items.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "glm5: decode batch of {rows} rows (max {})", self.max_rows);
+        for it in items {
+            ensure!(it.tokens.len() == 1, "glm5: decode batch expects 1 token per item, got {}", it.tokens.len());
+            let t = it.tokens[0];
+            ensure!((t as usize) < self.cfg.vocab, "glm5: token {t} >= vocab {}", self.cfg.vocab);
+            ensure!(
+                it.start_pos < self.max_context,
+                "glm5: context {} exceeds configured maximum {}",
+                it.start_pos + 1,
+                self.max_context
+            );
+            if let Some(st) = self.seqs.get_mut(&it.seq) {
+                if it.start_pos > st.len {
+                    bail!(
+                        "glm5: sequence {} has {} cached positions, asked to continue at {}",
+                        it.seq,
+                        st.len,
+                        it.start_pos
+                    );
+                }
+                st.len = st.len.min(it.start_pos);
+            } else if it.start_pos != 0 {
+                bail!("glm5: sequence {} starts at {} without cached positions", it.seq, it.start_pos);
+            }
+        }
+        for it in items {
+            self.ensure_seq(it.seq, it.start_pos + 1)?;
+        }
+        let mut sts: Vec<(SeqId, SeqState)> = Vec::with_capacity(rows);
+        for it in items {
+            sts.push((it.seq, self.seqs.remove(&it.seq).context("glm5 sequence state")?));
+        }
+        let res = self.run_decode_batch_inner(&mut sts, items);
+        for (seq, st) in sts {
+            self.seqs.insert(seq, st);
+        }
+        res
+    }
+
+    fn run_decode_batch_inner(
+        &mut self,
+        sts: &mut [(SeqId, SeqState)],
+        items: &[ForwardItem],
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = items.len();
+        let n = c.hidden;
+        let prof = self.prof;
+        let t0 = std::time::Instant::now();
+
+        let tokens: Vec<u32> = items.iter().map(|it| it.tokens[0]).collect();
+        let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
+        let row_pos_u32: Vec<u32> = starts.iter().map(|&p| p as u32).collect();
+        let row_seg_u32: Vec<u32> = (0..rows as u32).collect();
+        let seg_len_u32 = vec![1u32; rows];
+        let mla_rope = if c.mla.qk_rope > 0 { rope_rows(&starts, c.mla.qk_rope, c.rope_theta) } else { Vec::new() };
+        let (idx_cos, idx_sin) = if c.idx_dim > 0 && c.mla.qk_rope > 0 {
+            cs_rows(&self.idx_freqs, &starts)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let tstride = self.table_stride.max(1);
+        let mut table_pad = vec![0u32; rows * tstride];
+        for (r, (_, st)) in sts.iter().enumerate() {
+            let dst = &mut table_pad[r * tstride..(r + 1) * tstride];
+            let copy = st.block_table.len().min(dst.len());
+            dst[..copy].copy_from_slice(&st.block_table[..copy]);
+        }
+        let n_kda = c.n_kda_layers();
+
+        for gi in 0..w {
+            let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
+            let s = &d.s;
+            s.memcpy_htod(&tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            s.memcpy_htod(&row_seg_u32, &mut sc.seg_row0.slice_mut(0..rows))?;
+            s.memcpy_htod(&seg_len_u32, &mut sc.seg_len.slice_mut(0..rows))?;
+            if n_kda > 0 {
+                let mut conv_ptrs = vec![0u64; n_kda * self.max_rows];
+                let mut s_ptrs = vec![0u64; n_kda * self.max_rows];
+                for (r, (_, st)) in sts.iter().enumerate() {
+                    for (ki, ks) in st.kda[gi].iter().enumerate() {
+                        conv_ptrs[ki * self.max_rows + r] = ks.conv.device_ptr(s).0;
+                        s_ptrs[ki * self.max_rows + r] = ks.s.device_ptr(s).0;
+                    }
+                }
+                s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..conv_ptrs.len()))?;
+                s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..s_ptrs.len()))?;
+            }
+            if c.n_mla_layers() > 0 {
+                if c.mla.qk_rope > 0 {
+                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+                }
+                s.memcpy_htod(&row_seg_u32, &mut sc.row_seg.slice_mut(0..rows))?;
+                s.memcpy_htod(&row_pos_u32, &mut sc.row_pos.slice_mut(0..rows))?;
+                s.memcpy_htod(&table_pad, &mut sc.tables.slice_mut(0..table_pad.len()))?;
+                if !idx_cos.is_empty() {
+                    s.memcpy_htod(&idx_cos, &mut sc.idx_cos.slice_mut(0..idx_cos.len()))?;
+                    s.memcpy_htod(&idx_sin, &mut sc.idx_sin.slice_mut(0..idx_sin.len()))?;
+                }
+            }
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+            for (r, it) in items.iter().enumerate() {
+                for (off, flat) in &it.embed_overrides {
+                    if *off == 0 && flat.len() >= n {
+                        s.memcpy_htod(&flat[0..n], &mut sc.x.slice_mut(r * n..(r + 1) * n))?;
+                    }
+                }
+            }
+            let n32 = n as u32;
+            let mut lb = s.launch_builder(&d.gk.embed_expand);
+            lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+            // SAFETY: `res[0]` holds `rows * 4 * n`, `x` `rows * n` floats.
+            unsafe { lb.launch(cfg1((n32.div_ceil(256), rows as u32), 256)) }?;
+        }
+
+        let mut ph = [0f64; 4];
+        let mut tl = std::time::Instant::now();
+        let mut lap = |d: &DevW, slot: usize, on: bool| -> Result<()> {
+            if on {
+                d.s.synchronize()?;
+                ph[slot] += tl.elapsed().as_secs_f64() * 1e3;
+                tl = std::time::Instant::now();
+            }
+            Ok(())
+        };
+
+        let mut kda_i = 0usize;
+        let mut mla_i = 0usize;
+        for il in 0..c.n_layers {
+            let is_kda = c.recurrent[il];
+            for gi in 0..w {
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let l = &d.layers[il];
+                let eps = c.eps;
+                let ctx = Ctx { c, d, k, start: 0, rows, table_stride: self.table_stride, score_cap: self.score_cap };
+
+                {
+                    let (ra, _) = sc.res.split_at_mut(1);
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
+                    if il == 0 {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    }
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+
+                let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
+                match &l.mixer {
+                    MixerW::Kda(kw) => ctx.run_kda(sc, kw, kda_i, rows, self.max_rows, ok_xn)?,
+                    MixerW::Mla(mw) => {
+                        ctx.run_mla_batch(sc, mw, &mut self.mla_pools[gi][mla_i], sts, gi, mla_i, &starts, ok_xn)?;
+                    }
+                }
+                lap(ctx.d, 1, prof && gi == 0)?;
+
+                {
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut rb[0], &sc.mix_out, &ra[0], &sc.mix_a, rows)?;
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
+                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
+                ctx.run_ffn(sc, &l.ffn, il, &mut self.ar_ffn[gi], gi == 0, ok_xn)?;
+                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+
+            self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+            for gi in 0..w {
+                let ctx = Ctx {
+                    c,
+                    d: &self.devs[gi],
+                    k: &self.tp.kernels[gi],
+                    start: 0,
+                    rows,
+                    table_stride: self.table_stride,
+                    score_cap: self.score_cap,
+                };
+                let sc = &mut self.scs[gi];
+                let (ra, rb) = sc.res.split_at_mut(1);
+                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            }
+            lap(&self.devs[0], 3, prof)?;
+            if is_kda {
+                kda_i += 1;
+            } else {
+                mla_i += 1;
+            }
+        }
+
+        for (r, &start_r) in starts.iter().enumerate() {
+            sts[r].1.len = start_r + 1;
+        }
+        if !items.iter().any(|it| it.need_logits) {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+
+        let ctx = Ctx {
+            c,
+            d: &self.devs[0],
+            k: &self.tp.kernels[0],
+            start: 0,
+            rows,
+            table_stride: self.table_stride,
+            score_cap: self.score_cap,
+        };
+        let sc = &mut self.scs[0];
+        ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows, 0)?;
+        ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows as u32, n as u32)?;
+        let ok_h = ctx.pre(&mut sc.a_xn, &sc.headn, n, rows)?;
+        let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
+        ctx.mm(lm, &mut sc.logits, &sc.headn, &sc.a_xn, ok_h, rows)?;
+        let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows * c.vocab))?;
+        ctx.s().synchronize()?;
+        if prof {
+            eprintln!(
+                "[glm5] decode batch of {rows} rows: {:.2} ms (hc+norm {:.2}, mixer {:.2}, ffn {:.2}, ar+post {:.2})",
+                t0.elapsed().as_secs_f64() * 1e3,
+                ph[0],
+                ph[1],
+                ph[2],
+                ph[3]
+            );
+        }
+        Ok(out
+            .chunks_exact(c.vocab)
+            .zip(items.iter())
+            .filter(|(_, it)| it.need_logits)
+            .map(|(row, _)| row.to_vec())
+            .collect())
+    }
+
     fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
         if let Some(st) = self.seqs.get_mut(&it.seq) {
             if start > st.len {
@@ -3269,6 +3648,10 @@ impl Backend for Glm5Backend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let distinct = !items.iter().enumerate().any(|(i, a)| items[..i].iter().any(|b| b.seq == a.seq));
+        if items.len() > 1 && items.len() <= self.max_rows && distinct && items.iter().all(|it| it.tokens.len() == 1) {
+            return self.run_decode_batch(items);
+        }
         let mut res = Vec::new();
         for it in items {
             ensure!(!it.tokens.is_empty(), "glm5: empty chunk");

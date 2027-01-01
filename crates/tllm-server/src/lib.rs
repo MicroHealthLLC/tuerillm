@@ -53,10 +53,14 @@ pub struct ModelRuntime {
 }
 
 impl ModelRuntime {
-    /// Least-loaded replica (running + waiting).
+    /// Least-loaded replica (running + waiting), with round-robin tie-breaking so a burst of
+    /// concurrent requests spreads evenly across DP replicas before engines tick.
     pub fn pick_replica(&self) -> &EngineHandle {
-        self.replicas
-            .iter()
+        static RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = self.replicas.len();
+        let start = if n > 1 { RR.fetch_add(1, Ordering::Relaxed) % n } else { 0 };
+        (0..n)
+            .map(|k| &self.replicas[(start + k) % n])
             .min_by_key(|h| h.stats.running.load(Ordering::Relaxed) + h.stats.waiting.load(Ordering::Relaxed))
             .expect("model has at least one replica")
     }
@@ -989,4 +993,31 @@ pub fn build_state_with_runtime(
         auth_failures: AtomicU64::new(0),
         started: Instant::now(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_replica_round_robins_ties_and_prefers_less_loaded() {
+        let rt = mock_runtime("dp2", ModelKind::Chat, 2);
+        let p0 = Arc::as_ptr(&rt.replicas[0].stats);
+        let p1 = Arc::as_ptr(&rt.replicas[1].stats);
+        let mut c0 = 0usize;
+        let mut c1 = 0usize;
+        for _ in 0..32 {
+            let p = Arc::as_ptr(&rt.pick_replica().stats);
+            if p == p0 {
+                c0 += 1;
+            } else if p == p1 {
+                c1 += 1;
+            }
+        }
+        assert_eq!((c0, c1), (16, 16));
+        rt.replicas[0].stats.running.store(4, Ordering::Relaxed);
+        for _ in 0..8 {
+            assert_eq!(Arc::as_ptr(&rt.pick_replica().stats), p1);
+        }
+    }
 }

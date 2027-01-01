@@ -787,8 +787,8 @@ pub fn estimate_minimax_m3_scratch_bytes(
     total += f(q_dim) * 2; // q_row, attn_row
     total += f(r * half) * 2; // cos, sin
     total += u(r); // slots
-    total += u(max_blocks); // bt
-    total += u(1); // seq_lens
+    total += u(r * max_blocks); // bt
+    total += u(r); // seq_lens
     total += f(r * idx_h * idx_d) * 2; // idx_q_raw, idx_q
     total += f(r * idx_d) * 2; // idx_k_raw, idx_k
     total += f(r * idx_h); // idx_w
@@ -1340,7 +1340,7 @@ impl MiniMaxM3Backend {
                 let tiered_reserve = std::env::var("TLLM_MINIMAX_TIERED_RESERVE_MB")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(512)
+                    .unwrap_or(1536)
                     << 20;
                 let tiered_slots_override =
                     std::env::var("TLLM_MINIMAX_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
@@ -1699,8 +1699,8 @@ impl MiniMaxM3Backend {
             cos: alloc_f(s, r * half)?,
             sin: alloc_f(s, r * half)?,
             slots: alloc_u(s, r)?,
-            bt: alloc_u(s, max_blocks)?,
-            seq_lens: alloc_u(s, 1)?,
+            bt: alloc_u(s, r * max_blocks)?,
+            seq_lens: alloc_u(s, r)?,
             idx_q_raw: alloc_f(s, r * idx_h * idx_d)?,
             idx_q: alloc_f(s, r * idx_h * idx_d)?,
             idx_k_raw: alloc_f(s, r * idx_d)?,
@@ -1750,6 +1750,14 @@ impl MiniMaxM3Backend {
 // ---------------------------------------------------------------------------------------------
 // Per-rank forward helpers
 // ---------------------------------------------------------------------------------------------
+
+enum AttnMode<'a> {
+    /// Single sequence of `rows` contiguous tokens starting at `start`.
+    Single { start: usize },
+    /// Batched single-token decode across `rows` distinct sequences.
+    /// `sc.bt` holds `[rows, max_blocks_seq]` and `sc.seq_lens` holds `[rows]`.
+    DecodeBatch { seq_lens: &'a [u32], max_len: u32, max_blocks_seq: u32, bt_rows: &'a [Vec<u32>] },
+}
 
 struct RankCtx<'a> {
     c: &'a MiniMaxM3Config,
@@ -1826,7 +1834,7 @@ impl RankCtx<'_> {
         idx_pool: Option<&mut CudaSlice<u8>>,
         il: usize,
         rows: usize,
-        start: usize,
+        mode: AttnMode<'_>,
         out_opt: Option<&mut CudaSlice<f32>>,
     ) -> Result<()> {
         let c = self.c;
@@ -1851,7 +1859,7 @@ impl RankCtx<'_> {
         }
         self.mm(&l.wv, &mut sc.v, &sc.xn, &sc.a_xn, ok_xn, rows)?;
 
-        // RoPE on Q and K
+        // RoPE on Q and K (per-row cos/sin `[rows, rope_dim / 2]`)
         self.k.rope_partial(
             &mut sc.q,
             &sc.cos,
@@ -1873,15 +1881,14 @@ impl RankCtx<'_> {
             c.rope_neox,
         )?;
 
-        // Write K/V into paged pool
+        // Write K/V into paged pool using per-row physical slots
         kv_pool.write_layer(self.k, il, &sc.k, &sc.v, &sc.slots, rows as u32)?;
 
         let bs = self.block_size as u32;
         let kv_code = kv_pool.dtype.code();
         let scale = 1.0 / (hd as f32).sqrt();
-        let max_blocks_seq = (start + rows).div_ceil(self.block_size) as u32;
 
-        // Optional sparse indexer (write keys always, score/select when seq_len > idx_top_k)
+        // Optional sparse indexer (write keys always, score/select when any seq_len > idx_top_k)
         let used_sparse = if let (Some(ix), Some(ipool)) = (&l.indexer, idx_pool) {
             let (ih, idim, topk) = (c.idx_heads, c.idx_dim, c.idx_top_k);
             if ix.wq.n_in == c.hidden {
@@ -1941,122 +1948,16 @@ impl RankCtx<'_> {
                 self.s().memcpy_htod(&ones, &mut sc.idx_w.slice_mut(0..rows * ih))?;
             }
 
-            if start + rows <= topk {
-                // Entire chunk fits inside top_k: dense paged attention is mathematically exact.
-                false
-            } else {
-                let w_scale = 1.0 / ((idim * ih) as f32).sqrt();
-                if rows == 1 {
-                    let seq_len = (start + 1) as u32;
-                    self.k.dsa_index_multihead_score_fp8_row(
-                        &mut sc.idx_scores,
-                        &sc.idx_q,
-                        &sc.idx_w,
-                        ipool,
-                        &sc.bt,
-                        seq_len,
-                        bs,
-                        ih as u32,
-                        idim as u32,
-                        w_scale,
-                        0,
-                        0,
-                    )?;
-                    self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, seq_len, topk as u32)?;
-                    self.k.paged_attn_dsa_sparse(
-                        &mut sc.attn_out,
-                        &sc.q,
-                        &kv_pool.k_pools[il],
-                        &kv_pool.v_pools[il],
-                        &sc.bt,
-                        &sc.idx_sel,
-                        topk as u32,
-                        bs,
-                        lq as u32,
-                        lkv as u32,
-                        hd as u32,
-                        scale,
-                        0.0,
-                        kv_code,
-                    )?;
-                } else if start + 1 > topk
-                    && Kernels::dsa_rows_supported(ih as u32, idim as u32, lq as u32, lkv as u32, hd as u32)
-                {
-                    self.k.dsa_index_score_rows_fp8(
-                        &mut sc.idx_scores,
-                        &sc.idx_q,
-                        &sc.idx_w,
-                        ipool,
-                        &sc.bt,
-                        rows as u32,
-                        self.score_cap as u32,
-                        (start + 1) as u32,
-                        0,
-                        bs,
-                        ih as u32,
-                        idim as u32,
-                        w_scale,
-                    )?;
-                    self.k.dsa_topk_select_rows(
-                        &mut sc.idx_sel,
-                        &sc.idx_scores,
-                        rows as u32,
-                        self.score_cap as u32,
-                        (start + 1) as u32,
-                        topk as u32,
-                        topk as u32,
-                        0,
-                        None,
-                    )?;
-                    self.k.paged_attn_dsa_sparse_rows(
-                        &mut sc.attn_out,
-                        &mut sc.dsa_part,
-                        &sc.q,
-                        &kv_pool.k_pools[il],
-                        &kv_pool.v_pools[il],
-                        &sc.bt,
-                        &sc.idx_sel,
-                        topk as u32,
-                        topk as u32,
-                        rows as u32,
-                        0,
-                        1,
-                        bs,
-                        lq as u32,
-                        lkv as u32,
-                        hd as u32,
-                        scale,
-                        0.0,
-                        kv_code,
-                        0,
-                        None,
-                    )?;
-                } else {
-                    // Straddling chunk (some rows <= top_k, some > top_k) or non-batched shape: exact per-row loop.
-                    for r in 0..rows {
-                        let seq_len = (start + r + 1) as u32;
-                        self.s().memcpy_dtod(&sc.q.slice(r * q_dim..(r + 1) * q_dim), &mut sc.q_row)?;
-                        if seq_len as usize <= topk {
-                            self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens)?;
-                            self.k.paged_attn_decode(
-                                &mut sc.attn_row,
-                                &sc.q_row,
-                                &kv_pool.k_pools[il],
-                                &kv_pool.v_pools[il],
-                                &sc.bt,
-                                &sc.seq_lens,
-                                1,
-                                max_blocks_seq,
-                                bs,
-                                lq as u32,
-                                lkv as u32,
-                                hd as u32,
-                                scale,
-                                0,
-                                0.0,
-                                kv_code,
-                            )?;
-                        } else {
+            let w_scale = 1.0 / ((idim * ih) as f32).sqrt();
+            match mode {
+                AttnMode::Single { start } => {
+                    let max_blocks_seq = (start + rows).div_ceil(self.block_size) as u32;
+                    if start + rows <= topk {
+                        // Entire chunk fits inside top_k: dense paged attention is mathematically exact.
+                        false
+                    } else {
+                        if rows == 1 {
+                            let seq_len = (start + 1) as u32;
                             self.k.dsa_index_multihead_score_fp8_row(
                                 &mut sc.idx_scores,
                                 &sc.idx_q,
@@ -2069,12 +1970,12 @@ impl RankCtx<'_> {
                                 idim as u32,
                                 w_scale,
                                 0,
-                                r as u32,
+                                0,
                             )?;
                             self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, seq_len, topk as u32)?;
                             self.k.paged_attn_dsa_sparse(
-                                &mut sc.attn_row,
-                                &sc.q_row,
+                                &mut sc.attn_out,
+                                &sc.q,
                                 &kv_pool.k_pools[il],
                                 &kv_pool.v_pools[il],
                                 &sc.bt,
@@ -2088,56 +1989,320 @@ impl RankCtx<'_> {
                                 0.0,
                                 kv_code,
                             )?;
+                        } else if start + 1 > topk
+                            && Kernels::dsa_rows_supported(ih as u32, idim as u32, lq as u32, lkv as u32, hd as u32)
+                        {
+                            self.k.dsa_index_score_rows_fp8(
+                                &mut sc.idx_scores,
+                                &sc.idx_q,
+                                &sc.idx_w,
+                                ipool,
+                                &sc.bt,
+                                rows as u32,
+                                self.score_cap as u32,
+                                (start + 1) as u32,
+                                0,
+                                bs,
+                                ih as u32,
+                                idim as u32,
+                                w_scale,
+                            )?;
+                            self.k.dsa_topk_select_rows(
+                                &mut sc.idx_sel,
+                                &sc.idx_scores,
+                                rows as u32,
+                                self.score_cap as u32,
+                                (start + 1) as u32,
+                                topk as u32,
+                                topk as u32,
+                                0,
+                                None,
+                            )?;
+                            self.k.paged_attn_dsa_sparse_rows(
+                                &mut sc.attn_out,
+                                &mut sc.dsa_part,
+                                &sc.q,
+                                &kv_pool.k_pools[il],
+                                &kv_pool.v_pools[il],
+                                &sc.bt,
+                                &sc.idx_sel,
+                                topk as u32,
+                                topk as u32,
+                                rows as u32,
+                                0,
+                                1,
+                                bs,
+                                lq as u32,
+                                lkv as u32,
+                                hd as u32,
+                                scale,
+                                0.0,
+                                kv_code,
+                                0,
+                                None,
+                            )?;
+                        } else {
+                            // Straddling chunk (some rows <= top_k, some > top_k) or non-batched shape: exact per-row loop.
+                            for r in 0..rows {
+                                let seq_len = (start + r + 1) as u32;
+                                self.s().memcpy_dtod(&sc.q.slice(r * q_dim..(r + 1) * q_dim), &mut sc.q_row)?;
+                                if seq_len as usize <= topk {
+                                    self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens.slice_mut(0..1))?;
+                                    self.k.paged_attn_decode(
+                                        &mut sc.attn_row,
+                                        &sc.q_row,
+                                        &kv_pool.k_pools[il],
+                                        &kv_pool.v_pools[il],
+                                        &sc.bt,
+                                        &sc.seq_lens,
+                                        1,
+                                        max_blocks_seq,
+                                        bs,
+                                        lq as u32,
+                                        lkv as u32,
+                                        hd as u32,
+                                        scale,
+                                        0,
+                                        0.0,
+                                        kv_code,
+                                    )?;
+                                } else {
+                                    self.k.dsa_index_multihead_score_fp8_row(
+                                        &mut sc.idx_scores,
+                                        &sc.idx_q,
+                                        &sc.idx_w,
+                                        ipool,
+                                        &sc.bt,
+                                        seq_len,
+                                        bs,
+                                        ih as u32,
+                                        idim as u32,
+                                        w_scale,
+                                        0,
+                                        r as u32,
+                                    )?;
+                                    self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, seq_len, topk as u32)?;
+                                    self.k.paged_attn_dsa_sparse(
+                                        &mut sc.attn_row,
+                                        &sc.q_row,
+                                        &kv_pool.k_pools[il],
+                                        &kv_pool.v_pools[il],
+                                        &sc.bt,
+                                        &sc.idx_sel,
+                                        topk as u32,
+                                        bs,
+                                        lq as u32,
+                                        lkv as u32,
+                                        hd as u32,
+                                        scale,
+                                        0.0,
+                                        kv_code,
+                                    )?;
+                                }
+                                self.s().memcpy_dtod(
+                                    &sc.attn_row,
+                                    &mut sc.attn_out.slice_mut(r * q_dim..(r + 1) * q_dim),
+                                )?;
+                            }
                         }
-                        self.s().memcpy_dtod(&sc.attn_row, &mut sc.attn_out.slice_mut(r * q_dim..(r + 1) * q_dim))?;
+                        true
                     }
                 }
-                true
+                AttnMode::DecodeBatch { seq_lens, max_len, max_blocks_seq, bt_rows } => {
+                    if max_len as usize <= topk {
+                        // Every sequence in the batch fits inside top_k: single batched dense paged decode.
+                        false
+                    } else if Kernels::dsa_rows_supported(ih as u32, idim as u32, lq as u32, lkv as u32, hd as u32) {
+                        let s_stride = max_len;
+                        // Rows with seq_lens[r] <= topk are skipped by score_seqs, filled with 0..seq_len by topk_select_rows,
+                        // and clamped to min(topk, seq_lens[r]) by paged_attn_dsa_sparse_rows.
+                        self.k.dsa_index_score_seqs_fp8(
+                            &mut sc.idx_scores,
+                            &sc.idx_q,
+                            &sc.idx_w,
+                            ipool,
+                            &sc.bt,
+                            &sc.seq_lens,
+                            rows as u32,
+                            max_len,
+                            max_blocks_seq,
+                            s_stride,
+                            topk as u32,
+                            bs,
+                            ih as u32,
+                            idim as u32,
+                            w_scale,
+                        )?;
+                        self.k.dsa_topk_select_rows(
+                            &mut sc.idx_sel,
+                            &sc.idx_scores,
+                            rows as u32,
+                            s_stride,
+                            0,
+                            topk as u32,
+                            topk as u32,
+                            0,
+                            Some(&sc.seq_lens),
+                        )?;
+                        self.k.paged_attn_dsa_sparse_rows(
+                            &mut sc.attn_out,
+                            &mut sc.dsa_part,
+                            &sc.q,
+                            &kv_pool.k_pools[il],
+                            &kv_pool.v_pools[il],
+                            &sc.bt,
+                            &sc.idx_sel,
+                            topk as u32,
+                            topk as u32,
+                            rows as u32,
+                            0,
+                            1,
+                            bs,
+                            lq as u32,
+                            lkv as u32,
+                            hd as u32,
+                            scale,
+                            0.0,
+                            kv_code,
+                            max_blocks_seq,
+                            Some(&sc.seq_lens),
+                        )?;
+                        true
+                    } else {
+                        // Non-batched shape fallback: preserve `sc.bt`/`sc.seq_lens` for subsequent layers.
+                        for r in 0..rows {
+                            let sl = seq_lens[r];
+                            let bt_r = self.s().clone_htod(bt_rows[r].as_slice())?;
+                            self.s().memcpy_dtod(&sc.q.slice(r * q_dim..(r + 1) * q_dim), &mut sc.q_row)?;
+                            if sl as usize <= topk {
+                                let sl_dev = self.s().clone_htod(&[sl])?;
+                                self.k.paged_attn_decode(
+                                    &mut sc.attn_row,
+                                    &sc.q_row,
+                                    &kv_pool.k_pools[il],
+                                    &kv_pool.v_pools[il],
+                                    &bt_r,
+                                    &sl_dev,
+                                    1,
+                                    bt_rows[r].len() as u32,
+                                    bs,
+                                    lq as u32,
+                                    lkv as u32,
+                                    hd as u32,
+                                    scale,
+                                    0,
+                                    0.0,
+                                    kv_code,
+                                )?;
+                            } else {
+                                self.k.dsa_index_multihead_score_fp8_row(
+                                    &mut sc.idx_scores,
+                                    &sc.idx_q,
+                                    &sc.idx_w,
+                                    ipool,
+                                    &bt_r,
+                                    sl,
+                                    bs,
+                                    ih as u32,
+                                    idim as u32,
+                                    w_scale,
+                                    0,
+                                    r as u32,
+                                )?;
+                                self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, sl, topk as u32)?;
+                                self.k.paged_attn_dsa_sparse(
+                                    &mut sc.attn_row,
+                                    &sc.q_row,
+                                    &kv_pool.k_pools[il],
+                                    &kv_pool.v_pools[il],
+                                    &bt_r,
+                                    &sc.idx_sel,
+                                    topk as u32,
+                                    bs,
+                                    lq as u32,
+                                    lkv as u32,
+                                    hd as u32,
+                                    scale,
+                                    0.0,
+                                    kv_code,
+                                )?;
+                            }
+                            self.s()
+                                .memcpy_dtod(&sc.attn_row, &mut sc.attn_out.slice_mut(r * q_dim..(r + 1) * q_dim))?;
+                        }
+                        true
+                    }
+                }
             }
         } else {
             false
         };
 
         if !used_sparse {
-            if rows == 1 {
-                let seq_len = (start + 1) as u32;
-                self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens)?;
-                self.k.paged_attn_decode(
-                    &mut sc.attn_out,
-                    &sc.q,
-                    &kv_pool.k_pools[il],
-                    &kv_pool.v_pools[il],
-                    &sc.bt,
-                    &sc.seq_lens,
-                    1,
-                    max_blocks_seq,
-                    bs,
-                    lq as u32,
-                    lkv as u32,
-                    hd as u32,
-                    scale,
-                    0,
-                    0.0,
-                    kv_code,
-                )?;
-            } else {
-                self.k.paged_attn_prefill(
-                    &mut sc.attn_out,
-                    &sc.q,
-                    &kv_pool.k_pools[il],
-                    &kv_pool.v_pools[il],
-                    &sc.bt,
-                    start as u32,
-                    rows as u32,
-                    bs,
-                    lq as u32,
-                    lkv as u32,
-                    hd as u32,
-                    scale,
-                    0,
-                    0.0,
-                    kv_code,
-                )?;
+            match mode {
+                AttnMode::Single { start } => {
+                    let max_blocks_seq = (start + rows).div_ceil(self.block_size) as u32;
+                    if rows == 1 {
+                        let seq_len = (start + 1) as u32;
+                        self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens.slice_mut(0..1))?;
+                        self.k.paged_attn_decode(
+                            &mut sc.attn_out,
+                            &sc.q,
+                            &kv_pool.k_pools[il],
+                            &kv_pool.v_pools[il],
+                            &sc.bt,
+                            &sc.seq_lens,
+                            1,
+                            max_blocks_seq,
+                            bs,
+                            lq as u32,
+                            lkv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                            0.0,
+                            kv_code,
+                        )?;
+                    } else {
+                        self.k.paged_attn_prefill(
+                            &mut sc.attn_out,
+                            &sc.q,
+                            &kv_pool.k_pools[il],
+                            &kv_pool.v_pools[il],
+                            &sc.bt,
+                            start as u32,
+                            rows as u32,
+                            bs,
+                            lq as u32,
+                            lkv as u32,
+                            hd as u32,
+                            scale,
+                            0,
+                            0.0,
+                            kv_code,
+                        )?;
+                    }
+                }
+                AttnMode::DecodeBatch { max_blocks_seq, .. } => {
+                    self.k.paged_attn_decode(
+                        &mut sc.attn_out,
+                        &sc.q,
+                        &kv_pool.k_pools[il],
+                        &kv_pool.v_pools[il],
+                        &sc.bt,
+                        &sc.seq_lens,
+                        rows as u32,
+                        max_blocks_seq,
+                        bs,
+                        lq as u32,
+                        lkv as u32,
+                        hd as u32,
+                        scale,
+                        0,
+                        0.0,
+                        kv_code,
+                    )?;
+                }
             }
         }
 
@@ -2654,6 +2819,18 @@ impl MiniMaxM3Backend {
         }
     }
 
+    fn build_rope_host_positions(&self, starts: &[usize]) -> (Vec<f32>, Vec<f32>) {
+        let half = self.cfg.rope_dim / 2;
+        let mut cos = Vec::with_capacity(starts.len() * half);
+        let mut sin = Vec::with_capacity(starts.len() * half);
+        for &pos in starts {
+            let (c, s) = self.build_rope_host(pos, 1);
+            cos.extend_from_slice(&c);
+            sin.extend_from_slice(&s);
+        }
+        (cos, sin)
+    }
+
     fn run_chunk(
         &mut self,
         seq: SeqId,
@@ -2741,7 +2918,7 @@ impl MiniMaxM3Backend {
                 k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].attn_norm, c.eps, rows as u32, n as u32)?;
                 let ipool = self.idx_pools[gi][il].as_mut();
                 let attn_dst = if attn_sharded { Some(&mut self.ar_attn[gi]) } else { None };
-                rc.attention(sc, &mut self.kv_pools[gi], ipool, il, rows, start, attn_dst)?;
+                rc.attention(sc, &mut self.kv_pools[gi], ipool, il, rows, AttnMode::Single { start }, attn_dst)?;
                 if !attn_sharded {
                     k.add_assign(&mut sc.x, &sc.attn_proj, (rows * n) as u32)?;
                 }
@@ -2813,6 +2990,212 @@ impl MiniMaxM3Backend {
         Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
+    /// True batched single-token decode across `items.len() > 1` distinct sequences (with `items.len() <= max_rows`
+    /// and no `embed_overrides`). Shares dense projections, router, shared expert, `UnifiedMoeLayer` (single PCIe H2D
+    /// pass per tiered layer + `BM=16` `launch_grouped`), all-reduce, and LM head across all `B` rows.
+    fn run_decode_batch(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let rows = items.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "minimax-m3: decode batch of {rows} rows (max {})", self.max_rows);
+        let mut tokens = Vec::with_capacity(rows);
+        let mut starts = Vec::with_capacity(rows);
+        let mut seq_lens = Vec::with_capacity(rows);
+        for it in items {
+            ensure!(it.tokens.len() == 1, "minimax-m3: decode batch expects 1 token per item, got {}", it.tokens.len());
+            ensure!(it.embed_overrides.is_empty(), "minimax-m3: decode batch does not accept embed_overrides");
+            let t = it.tokens[0];
+            ensure!((t as usize) < self.cfg.vocab, "minimax-m3: token {t} >= vocab {}", self.cfg.vocab);
+            ensure!(
+                it.start_pos < self.max_context,
+                "minimax-m3: context {} exceeds max_context {}",
+                it.start_pos + 1,
+                self.max_context
+            );
+            let st = self.seqs.get_mut(&it.seq).with_context(|| {
+                format!("minimax-m3: sequence {} starts at {} without cached positions", it.seq, it.start_pos)
+            })?;
+            if it.start_pos > st.len {
+                bail!(
+                    "minimax-m3: sequence {} has {} cached positions, asked to continue at {}",
+                    it.seq,
+                    st.len,
+                    it.start_pos
+                );
+            }
+            st.len = st.len.min(it.start_pos);
+            tokens.push(t);
+            starts.push(it.start_pos);
+            seq_lens.push((it.start_pos + 1) as u32);
+        }
+
+        let max_len = seq_lens.iter().copied().max().unwrap_or(0);
+        let max_blocks_seq = max_len.div_ceil(self.block_size as u32).max(1);
+        let mut bt_rows = Vec::with_capacity(rows);
+        let mut bt_flat = vec![0u32; rows * max_blocks_seq as usize];
+        let mut slots = Vec::with_capacity(rows);
+        for (r, it) in items.iter().enumerate() {
+            let bt = self.ensure_seq_blocks(it.seq, it.start_pos + 1)?;
+            let row_slots = self.kv_pools[0].build_slots(&bt, it.start_pos, 1)?;
+            slots.push(row_slots[0]);
+            let copy_len = bt.len().min(max_blocks_seq as usize);
+            let off = r * max_blocks_seq as usize;
+            bt_flat[off..off + copy_len].copy_from_slice(&bt[..copy_len]);
+            bt_rows.push(bt);
+        }
+        let (cos, sin) = self.build_rope_host_positions(&starts);
+        let res = self.run_decode_batch_inner(
+            items,
+            &tokens,
+            &seq_lens,
+            max_len,
+            max_blocks_seq,
+            &bt_rows,
+            &bt_flat,
+            &slots,
+            &cos,
+            &sin,
+        )?;
+        for it in items {
+            if let Some(st) = self.seqs.get_mut(&it.seq) {
+                st.len = it.start_pos + 1;
+            }
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode_batch_inner(
+        &mut self,
+        items: &[ForwardItem],
+        tokens: &[u32],
+        seq_lens: &[u32],
+        max_len: u32,
+        max_blocks_seq: u32,
+        bt_rows: &[Vec<u32>],
+        bt_flat: &[u32],
+        slots: &[u32],
+        cos: &[f32],
+        sin: &[f32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = tokens.len();
+        let n = c.hidden;
+        let half = c.rope_dim / 2;
+        let t0 = std::time::Instant::now();
+        let prof = self.prof;
+
+        // Upload per-step batched inputs + embedding lookup on every rank.
+        for gi in 0..w {
+            bind_ctx(&self.devs[gi].ctx, gi)?;
+            let d = &self.devs[gi];
+            let k = &self.tp.kernels[gi];
+            let sc = &mut self.scs[gi];
+            let s = &d.s;
+            s.memcpy_htod(tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            s.memcpy_htod(slots, &mut sc.slots.slice_mut(0..rows))?;
+            s.memcpy_htod(seq_lens, &mut sc.seq_lens.slice_mut(0..rows))?;
+            s.memcpy_htod(bt_flat, &mut sc.bt.slice_mut(0..bt_flat.len()))?;
+            s.memcpy_htod(cos, &mut sc.cos.slice_mut(0..rows * half))?;
+            s.memcpy_htod(sin, &mut sc.sin.slice_mut(0..rows * half))?;
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+        }
+
+        let attn_sharded = self.devs[0].attn_sharded;
+        for il in 0..c.n_layers {
+            // ---- Attention sublayer (MSA, batched across B sequences) ----
+            for gi in 0..w {
+                bind_ctx(&self.devs[gi].ctx, gi)?;
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].attn_norm, c.eps, rows as u32, n as u32)?;
+                let ipool = self.idx_pools[gi][il].as_mut();
+                let attn_dst = if attn_sharded { Some(&mut self.ar_attn[gi]) } else { None };
+                rc.attention(
+                    sc,
+                    &mut self.kv_pools[gi],
+                    ipool,
+                    il,
+                    rows,
+                    AttnMode::DecodeBatch { seq_lens, max_len, max_blocks_seq, bt_rows },
+                    attn_dst,
+                )?;
+                if !attn_sharded {
+                    k.add_assign(&mut sc.x, &sc.attn_proj, (rows * n) as u32)?;
+                }
+            }
+            if attn_sharded {
+                self.tp.all_reduce_sum(&mut self.ar_attn, (rows * n) as u32)?;
+                for gi in 0..w {
+                    bind_ctx(&self.devs[gi].ctx, gi)?;
+                    let k = &self.tp.kernels[gi];
+                    k.add_assign(&mut self.scs[gi].x, &self.ar_attn[gi], (rows * n) as u32)?;
+                }
+            }
+
+            // ---- FFN / MoE sublayer (batched M = B) ----
+            let is_moe = c.is_moe(il);
+            for gi in 0..w {
+                bind_ctx(&self.devs[gi].ctx, gi)?;
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].ffn_norm, c.eps, rows as u32, n as u32)?;
+                match &d.layers[il].ffn {
+                    FfnW::Dense { gate, up, down, n_ff } => {
+                        rc.dense_ffn(sc, gate, up, down, *n_ff, rows)?;
+                        k.add_assign(&mut sc.x, &sc.ffn_out, (rows * n) as u32)?;
+                    }
+                    FfnW::Moe(mw) => {
+                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w)?;
+                    }
+                }
+            }
+            if is_moe {
+                self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+                for gi in 0..w {
+                    bind_ctx(&self.devs[gi].ctx, gi)?;
+                    let k = &self.tp.kernels[gi];
+                    k.add_assign(&mut self.scs[gi].x, &self.ar_ffn[gi], (rows * n) as u32)?;
+                }
+            }
+        }
+
+        if !items.iter().any(|it| it.need_logits) {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+        // ---- head (rank 0, batched M = B) ----
+        bind_ctx(&self.devs[0].ctx, 0)?;
+        let d = &self.devs[0];
+        let k = &self.tp.kernels[0];
+        let sc = &mut self.scs[0];
+        k.rms_norm(&mut sc.headn, &sc.x, &d.output_norm, c.eps, rows as u32, n as u32)?;
+        let lm = d.lm.as_ref().unwrap_or(&d.token_embd);
+        let mut lm_done = false;
+        if let Some(can) = &d.canon {
+            lm_done = can.try_matmul(k, lm, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        if !lm_done {
+            lm.matmul(k, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows * c.vocab))?;
+        d.s.synchronize()?;
+        if prof {
+            eprintln!("[minimax-m3] decode batch of {rows} rows: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(out
+            .chunks_exact(c.vocab)
+            .zip(items.iter())
+            .filter(|(_, it)| it.need_logits)
+            .map(|(row, _)| row.to_vec())
+            .collect())
+    }
+
     fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
         if let Some(st) = self.seqs.get_mut(&it.seq) {
             if start > st.len {
@@ -2851,6 +3234,31 @@ impl Backend for MiniMaxM3Backend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let all_single_decode = items.len() > 1 && {
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            items.iter().all(|it| {
+                it.tokens.len() == 1
+                    && it.embed_overrides.is_empty()
+                    && seen.insert(it.seq)
+                    && self.seqs.get(&it.seq).is_some_and(|st| it.start_pos <= st.len)
+            })
+        };
+        if all_single_decode {
+            let mut res = Vec::with_capacity(items.len());
+            for chunk in items.chunks(self.max_rows) {
+                if chunk.len() == 1 {
+                    let it = &chunk[0];
+                    let want = if it.need_logits { Rows::Last } else { Rows::None };
+                    let mut rows = self.run_item(it, &it.tokens, it.start_pos, want)?;
+                    if it.need_logits {
+                        res.push(rows.pop().context("minimax-m3: no logits row")?);
+                    }
+                } else {
+                    res.extend(self.run_decode_batch(chunk)?);
+                }
+            }
+            return Ok(res);
+        }
         let mut res = Vec::new();
         for it in items {
             ensure!(!it.tokens.is_empty(), "minimax-m3: empty chunk");
