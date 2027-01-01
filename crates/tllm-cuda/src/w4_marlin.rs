@@ -407,6 +407,7 @@ pub struct W4MarlinKernels {
     i8_rep_iq4nl: CudaFunction,
     i8_rep_mxfp4: CudaFunction,
     i8_m1: [CudaFunction; 20],
+    i8_m1x: [Option<(CudaFunction, usize, u32)>; 20],
     i8_m16: [CudaFunction; 20],
     i8_m32: [CudaFunction; 20],
 }
@@ -505,6 +506,29 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8_m1_q4_0")?,
                 m_i8.load_function("tllm_i8_m1_iq4nl")?,
                 m_i8.load_function("tllm_i8_m1_mxfp4")?,
+            ],
+            // Split-CTA zero-atomic `m=1` kernels: `(fn, cols_per_cta, shared_mem_bytes)`.
+            i8_m1x: [
+                Some((m_i8.load_function("tllm_i8_m1x4_q8_0")?, 16, 7 * 16 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_q4k")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_iq3s")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_iq3xxs")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_iq4xs")?, 32, 7 * 32 * 4)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some((m_i8.load_function("tllm_i8_m1x2_nvfp4")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_q5_0")?, 32, 7 * 32 * 4)),
+                None,
+                Some((m_i8.load_function("tllm_i8_m1x2_q5k")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_q6k")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_q4_0")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_iq4nl")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_mxfp4")?, 32, 7 * 32 * 4)),
             ],
             i8_m16: [
                 m_i8.load_function("tllm_i8tc_q8_0_m16_at")?,
@@ -730,6 +754,32 @@ impl W4MarlinKernels {
         m: usize,
         split_k: usize,
     ) -> Result<()> {
+        if m == 1 && (w.kind as usize) < self.i8_m1x.len() {
+            static M1X_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static M1X_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *M1X_ON.get_or_init(|| std::env::var("TLLM_I8TC_M1X").is_ok_and(|v| v != "0")) {
+                if let Some((ref f, cols_per_cta, smem)) = self.i8_m1x[w.kind as usize] {
+                    let gx = w.n_pad / cols_per_cta;
+                    if gx >= 48 || *M1X_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1X_ALL").is_ok_and(|v| v != "0")) {
+                        let cfg = LaunchConfig {
+                            grid_dim: (gx as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: smem,
+                        };
+                        let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
+                        let mut lb = s.launch_builder(f);
+                        lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
+                        if let Some(ref p2) = w.p2 {
+                            lb.arg(p2);
+                        }
+                        lb.arg(&k_i).arg(&n_i);
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+                        unsafe { lb.launch(cfg) }?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if m == 1
             && (w.kind as usize) < self.i8_m1.len()
             && (w.n_pad / 64 >= 80 || std::env::var("TLLM_I8TC_M1_ALL").is_ok_and(|v| v != "0"))
