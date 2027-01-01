@@ -1826,6 +1826,10 @@ impl Glm5Backend {
             }
             let total_i8_need: u64 = layer_i8_need.iter().sum();
             let min_tiered_slots = cfg.top_k.clamp(1, n_local) as u64;
+            let even_slots = std::env::var("TLLM_GLM5_EVEN_SLOTS").is_ok_and(|v| v != "0");
+            if even_slots && total_i8_need > budget {
+                budget = 0;
+            }
             let mut repack_tmp =
                 if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
                     Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
@@ -1894,13 +1898,11 @@ impl Glm5Backend {
                             headroom as f64 / (1u64 << 20) as f64,
                             cur_free as f64 / (1u64 << 20) as f64
                         );
-                        let pool_budget = cur_free.saturating_sub(headroom).saturating_sub(slot_bytes);
+                        let pool_budget = cur_free.saturating_sub(headroom);
                         let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
                         let n_slots = match tiered_slots_override {
                             Some(ov) => ov.clamp(1, n_local),
-                            None => {
-                                ((per_layer_budget / slot_bytes.max(1)).saturating_sub(1) as usize).clamp(1, n_local)
-                            }
+                            None => (per_layer_budget / slot_bytes.max(1)).clamp(1, n_local as u64) as usize,
                         };
                         if !tiered_logged {
                             tiered_logged = true;

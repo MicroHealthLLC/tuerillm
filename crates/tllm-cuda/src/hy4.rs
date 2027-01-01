@@ -2136,6 +2136,33 @@ fn gather_engram_host_rows(
     if hi <= lo {
         return Ok(());
     }
+    let chunk_rows = row_ids.len();
+    if chunk_rows >= 32 {
+        let n_thr = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)).min(chunk_rows / 8);
+        let per = chunk_rows.div_ceil(n_thr);
+        std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(n_thr);
+            for (ids_c, out_c) in row_ids.chunks(per).zip(out.chunks_mut(per * cols)) {
+                handles.push(sc.spawn(move || -> Result<()> {
+                    for (i, &r) in ids_c.iter().enumerate() {
+                        let r = r as usize;
+                        if r >= lo && r < hi {
+                            let src = raw
+                                .get(r * row_bytes..(r + 1) * row_bytes)
+                                .with_context(|| format!("hy_v4_flash: Engram row {r} out of range"))?;
+                            tllm_core::ops::dequant_gguf_row(ty, src, &mut out_c[i * cols..(i + 1) * cols])?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| anyhow::anyhow!("hy_v4_flash: Engram gather worker panicked"))??;
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+        return Ok(());
+    }
     for (i, &r) in row_ids.iter().enumerate() {
         let r = r as usize;
         if r >= lo && r < hi {
@@ -5315,19 +5342,51 @@ impl Hy4Backend {
                         && self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
                     if use_hy4_engram || use_dsv4_engram {
                         let len = (rows * ec.n_cols() * ec.head_dim) as u32;
-                        for gi in 0..w {
-                            let ctx = Ctx {
-                                c,
-                                d: &self.devs[gi],
-                                k: &self.tp.kernels[gi],
-                                h,
-                                ratio_list: &self.ratio_list,
-                                score_cap: self.score_cap,
-                                mla_tstride: self.mla_tstride,
-                            };
-                            ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                        let all_host = self.devs.iter().all(|d| matches!(d.engram, Some(EngramShard::Host { .. })));
+                        if all_host {
+                            if let Some(EngramShard::Host { gguf, tensor_name, ty, cols, row_bytes, .. }) =
+                                &self.devs[0].engram
+                            {
+                                ensure!(
+                                    *cols == ec.head_dim,
+                                    "hy_v4_flash: Engram head_dim mismatch ({cols} != {})",
+                                    ec.head_dim
+                                );
+                                let t = gguf.tensor(tensor_name)?;
+                                let raw = gguf.tensor_bytes(t)?;
+                                let total_rows = raw.len() / (*row_bytes).max(1);
+                                let mut host_emb = vec![0.0f32; len as usize];
+                                gather_engram_host_rows(
+                                    *ty,
+                                    raw,
+                                    &h.eng_rows[e],
+                                    *cols,
+                                    *row_bytes,
+                                    0,
+                                    total_rows,
+                                    &mut host_emb,
+                                )?;
+                                for gi in 0..w {
+                                    self.devs[gi]
+                                        .s
+                                        .memcpy_htod(&host_emb, &mut self.ar_emb[gi].slice_mut(0..host_emb.len()))?;
+                                }
+                            }
+                        } else {
+                            for gi in 0..w {
+                                let ctx = Ctx {
+                                    c,
+                                    d: &self.devs[gi],
+                                    k: &self.tp.kernels[gi],
+                                    h,
+                                    ratio_list: &self.ratio_list,
+                                    score_cap: self.score_cap,
+                                    mla_tstride: self.mla_tstride,
+                                };
+                                ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                            }
+                            self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
                         }
-                        self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
                         for gi in 0..w {
                             let ctx = Ctx {
                                 c,
@@ -5599,19 +5658,51 @@ impl Hy4Backend {
                         && self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
                     if use_hy4_engram || use_dsv4_engram {
                         let len = (rows * ec.n_cols() * ec.head_dim) as u32;
-                        for gi in 0..w {
-                            let ctx = Ctx {
-                                c,
-                                d: &self.devs[gi],
-                                k: &self.tp.kernels[gi],
-                                h,
-                                ratio_list: &self.ratio_list,
-                                score_cap: self.score_cap,
-                                mla_tstride: self.mla_tstride,
-                            };
-                            ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                        let all_host = self.devs.iter().all(|d| matches!(d.engram, Some(EngramShard::Host { .. })));
+                        if all_host {
+                            if let Some(EngramShard::Host { gguf, tensor_name, ty, cols, row_bytes, .. }) =
+                                &self.devs[0].engram
+                            {
+                                ensure!(
+                                    *cols == ec.head_dim,
+                                    "hy_v4_flash: Engram head_dim mismatch ({cols} != {})",
+                                    ec.head_dim
+                                );
+                                let t = gguf.tensor(tensor_name)?;
+                                let raw = gguf.tensor_bytes(t)?;
+                                let total_rows = raw.len() / (*row_bytes).max(1);
+                                let mut host_emb = vec![0.0f32; len as usize];
+                                gather_engram_host_rows(
+                                    *ty,
+                                    raw,
+                                    &h.eng_rows[e],
+                                    *cols,
+                                    *row_bytes,
+                                    0,
+                                    total_rows,
+                                    &mut host_emb,
+                                )?;
+                                for gi in 0..w {
+                                    self.devs[gi]
+                                        .s
+                                        .memcpy_htod(&host_emb, &mut self.ar_emb[gi].slice_mut(0..host_emb.len()))?;
+                                }
+                            }
+                        } else {
+                            for gi in 0..w {
+                                let ctx = Ctx {
+                                    c,
+                                    d: &self.devs[gi],
+                                    k: &self.tp.kernels[gi],
+                                    h,
+                                    ratio_list: &self.ratio_list,
+                                    score_cap: self.score_cap,
+                                    mla_tstride: self.mla_tstride,
+                                };
+                                ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                            }
+                            self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
                         }
-                        self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
                         for gi in 0..w {
                             let ctx = Ctx {
                                 c,

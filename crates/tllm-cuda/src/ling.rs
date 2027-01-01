@@ -1291,6 +1291,10 @@ impl LingBackend {
         }
         let total_i8_need: u64 = layer_i8_need.iter().sum();
         let min_tiered_slots = c.top_k.clamp(1, c.n_experts) as u64;
+        let even_slots = std::env::var("TLLM_LING_EVEN_SLOTS").is_ok_and(|v| v != "0");
+        if even_slots && total_i8_need > budget {
+            budget = 0;
+        }
         let mut repack_tmp =
             if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
                 Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
