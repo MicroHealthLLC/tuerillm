@@ -128,6 +128,7 @@ fn main(
             s = s >> 1u;
         }
         let gmax = smem[0];
+        workgroupBarrier();
 
         var sum_e: f32 = 0.0;
         for (var i: u32 = tid; i < n_exp; i = i + 64u) {
@@ -256,6 +257,7 @@ fn main(
             s = s >> 1u;
         }
         let gmax = smem[0];
+        workgroupBarrier();
 
         var sum_e: f32 = 0.0;
         for (var i: u32 = tid; i < n_exp; i = i + 64u) {

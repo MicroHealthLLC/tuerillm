@@ -191,6 +191,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let ix = 1.0 / sqrt(rx[0] / fn_v + eps);
     let ik = 1.0 / sqrt(rk[0] / fn_v + eps);
     let iv = 1.0 / sqrt(rv[0] / fn_v + eps);
+    // Ensure all threads have read rx[0] before rx is reused for the dot reduction.
+    workgroupBarrier();
 
     var dot = 0.0;
     for (var d: u32 = lid.x; d < n; d = d + 256u) {
