@@ -357,10 +357,10 @@ fn nvfp4_native() -> bool {
     !std::env::var("TLLM_D2_NVFP4_Q8").is_ok_and(|v| v != "0")
 }
 
-/// `TLLM_D2_NVFP4_DP4A=0` turns the dp4a decode GEMV for native NVFP4 matrices off (generic GEMV instead).
+/// `TLLM_D2_NVFP4_DP4A=1` opts into the legacy dp4a decode GEMV for native NVFP4 matrices (default off: TLLM-INT8 TC wins cleanly at B=1/5/32).
 fn nvfp4_dp4a() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("TLLM_D2_NVFP4_DP4A").map(|v| v != "0").unwrap_or(true))
+    *C.get_or_init(|| std::env::var("TLLM_D2_NVFP4_DP4A").is_ok_and(|v| v != "0"))
 }
 
 fn prof_on() -> bool {

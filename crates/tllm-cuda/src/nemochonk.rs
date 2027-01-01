@@ -727,6 +727,10 @@ fn nc_supports_i8_moe(ty: tllm_gguf::GgmlType, n_in: usize) -> bool {
     crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && crate::w4_marlin::W4MarlinKernels::supports_i8_moe(ty, n_in)
 }
 
+fn is_3d_exp_dims(dims: &[u64]) -> bool {
+    dims.len() >= 3 && dims[3..].iter().all(|&d| d == 1)
+}
+
 /// Repack experts `[lo, hi)` of one 3-D GGUF tensor directly into a single-copy `Resident`
 /// [`UnifiedI8Matrix`]. Peak temporary VRAM is bounded to one raw expert (`tmp`).
 fn load_resident_i8_matrix(
@@ -739,7 +743,7 @@ fn load_resident_i8_matrix(
     tmp: &mut CudaSlice<u8>,
 ) -> Result<UnifiedI8Matrix> {
     let t = g.tensor(name)?;
-    if t.dims.len() != 3 {
+    if !is_3d_exp_dims(&t.dims) {
         bail!("{name}: expected a 3-D expert tensor, got {:?}", t.dims);
     }
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
@@ -788,7 +792,7 @@ fn load_tiered_i8_matrix(
     tmp: &mut CudaSlice<u8>,
 ) -> Result<(UnifiedI8Matrix, tllm_gguf::GgmlType)> {
     let t = g.tensor(name)?;
-    if t.dims.len() != 3 {
+    if !is_3d_exp_dims(&t.dims) {
         bail!("{name}: expected a 3-D expert tensor, got {:?}", t.dims);
     }
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
@@ -919,7 +923,7 @@ impl NcExpertLoadCtx {
             let d_name = format!("{p}.ffn_down_exps.weight");
             let g_name = format!("{p}.ffn_gate_exps.weight");
             if let (Ok(u_t), Ok(d_t)) = (g.tensor(&u_name), g.tensor(&d_name)) {
-                if u_t.dims.len() == 3 && d_t.dims.len() == 3 {
+                if is_3d_exp_dims(&u_t.dims) && is_3d_exp_dims(&d_t.dims) {
                     let (u_in, u_out) = (u_t.dims[0] as usize, u_t.dims[1] as usize);
                     let (d_in, d_out) = (d_t.dims[0] as usize, d_t.dims[1] as usize);
                     peak_per_raw = peak_per_raw
@@ -927,13 +931,13 @@ impl NcExpertLoadCtx {
                         .max(d_t.ty.bytes_for((d_in * d_out) as u64));
                     let g_t_opt = g.tensor(&g_name).ok();
                     if let Some(g_t) = g_t_opt {
-                        if g_t.dims.len() == 3 {
+                        if is_3d_exp_dims(&g_t.dims) {
                             peak_per_raw = peak_per_raw
                                 .max(g_t.ty.bytes_for((g_t.dims[0] as usize * g_t.dims[1] as usize) as u64));
                         }
                     }
                     let gate_ok = g_t_opt.is_none_or(|g_t| {
-                        g_t.dims.len() == 3
+                        is_3d_exp_dims(&g_t.dims)
                             && g_t.dims[2] as usize == cfg.n_experts
                             && nc_supports_i8_moe(g_t.ty, g_t.dims[0] as usize)
                     });

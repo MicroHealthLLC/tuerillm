@@ -53,6 +53,7 @@ fn main() -> Result<()> {
         (GgmlType::Q3K, "tllm_repack_q3k_i8tc", "tllm_i8_moe_q3k_acc", 8),
         (GgmlType::IQ1S, "tllm_repack_iq1s_i8tc", "tllm_i8_moe_iq1s_acc", 9),
         (GgmlType::IQ1M, "tllm_repack_iq1m_i8tc", "tllm_i8_moe_iq1m_acc", 10),
+        (GgmlType::Q2_0, "tllm_repack_q2_0_i8tc", "tllm_i8_moe_q2_0_acc", 11),
     ];
 
     for (ty, rep_name, moe_name, kind) in cases {
@@ -65,6 +66,7 @@ fn main() -> Result<()> {
             7 => (kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             8 => (kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
             5 | 6 | 9 | 10 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            11 => (kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
             _ => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
         };
         let f_rep = mod_d.load_function(rep_name)?;
@@ -213,6 +215,7 @@ fn main() -> Result<()> {
             7 => (kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             8 => (kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
             5 | 6 | 9 | 10 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            11 => (kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
             _ => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
         };
         // Allocate distinct DRAM buffers per expert (zero L2 aliasing) for true cold-DRAM BW!

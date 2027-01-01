@@ -435,23 +435,7 @@ struct Experts {
 
 /// True when `TLLM-INT8` MoE kernels (`launch_m1` / `launch_grouped`) support `(ty, n_in)`.
 fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
-    crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
-        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty, n_in)
-        && matches!(
-            ty,
-            GgmlType::Q8_0
-                | GgmlType::Q4K
-                | GgmlType::IQ3S
-                | GgmlType::IQ3XXS
-                | GgmlType::IQ4XS
-                | GgmlType::IQ2XXS
-                | GgmlType::IQ2XS
-                | GgmlType::IQ2S
-                | GgmlType::Q2K
-                | GgmlType::Q3K
-                | GgmlType::IQ1S
-                | GgmlType::IQ1M
-        )
+    crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && crate::w4_marlin::W4MarlinKernels::supports_i8_moe(ty, n_in)
 }
 
 fn i8_expert_bytes(ty: GgmlType, n_in: usize, n_out: usize, n_local: usize) -> usize {
