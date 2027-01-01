@@ -3866,10 +3866,17 @@ impl NemoChonkBackend {
                 }
             }
             let extra = net_extra.saturating_add(peak_one);
-            let fits = peak_one > 0
-                && tp.ctxs[gi]
-                    .mem_get_info()
-                    .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+            let free_now = tp.ctxs[gi].mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            let reserve_dense: u64 = 1u64 << 30; // 1 GiB (each repack frees raw w.bytes immediately)
+            let fits = peak_one > 0 && free_now > (extra as u64).saturating_add(reserve_dense);
+            if !fits && peak_one > 0 {
+                tracing::info!(
+                    rank = gi,
+                    free_mib = free_now >> 20,
+                    need_mib = ((extra as u64).saturating_add(reserve_dense)) >> 20,
+                    "NemoChonk: skipping canonical dense repack (insufficient VRAM headroom)"
+                );
+            }
             if fits {
                 let mut n_rep = 0usize;
                 let t0 = std::time::Instant::now();
