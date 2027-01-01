@@ -50,10 +50,18 @@ mod ssm;
 pub(crate) const PARAM_SLOT: u64 = 256;
 pub(crate) const PARAM_SLOTS: usize = 8192;
 /// Layers recorded between intermediate submits of a single-token decode graph (`TLLM_WGPU_SUBMIT_EVERY`, 0 = one
-/// submit per token). Overlaps host recording with GPU execution.
-pub(crate) fn submit_every() -> usize {
-    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("TLLM_WGPU_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+/// submit per token). Defaults to 0 on Metal UMA (one command buffer per token) and 4 elsewhere to overlap host
+/// recording with GPU execution.
+pub(crate) fn submit_every(device: &wgpu::Device) -> usize {
+    static E: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *E.get_or_init(|| std::env::var("TLLM_WGPU_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok())) {
+        return v;
+    }
+    if crate::metal_mem::recommended_working_set(device).is_some() {
+        0
+    } else {
+        4
+    }
 }
 
 /// Maximum prompt tokens executed in one GPU command buffer (caps scratch VRAM to ~32 MiB).
@@ -3040,7 +3048,7 @@ impl GpuDecoder {
             let mut final_norm_done = false;
             let fuse_norms = !self.fused.no_fuse;
             let flush_every = if m == 1 && d.dory.is_none() && self.moe_hot.iter().all(|&h| h == usize::MAX) {
-                submit_every()
+                submit_every(r.device)
             } else {
                 0
             };

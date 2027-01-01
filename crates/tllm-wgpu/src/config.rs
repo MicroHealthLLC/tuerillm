@@ -90,6 +90,20 @@ pub enum Family {
     /// Google Gemma 4 (`gemma4`: E2B / E4B): Per-Layer Embeddings, per-layer head dim (sliding 256 / global 512),
     /// shared-KV tail layers, V-norm, sandwich norms, per-layer FFN width and a logit softcap.
     Gemma4,
+    /// MiniMax-M3.1-Flash (`minimax-m3`): GQA (dense phase 1, exact for `seq_len <= idx_top_k`) with optional
+    /// QK-norm and partial NEOX RoPE, SwiGLU-OAI activation, leading dense FFN layers, and softmax/sigmoid MoE
+    /// (+ optional shared expert).
+    MiniMaxM3,
+    /// GLM-5.3-Flash (`glm5-next` / `glm5_next`): 4-stream Sinkhorn hyper-connections, Kimi-Delta-Attention (with
+    /// optional low-rank `ssm_f_b`/`ssm_g_b` adapters and `ssm_a` sign normalization) interleaved with absorbed-MLA
+    /// (NoPE + optional `attn_gate`), leading dense SwiGLU layers, and group-limited sigmoid/sqrt-softplus MoE
+    /// (+ shared expert).
+    Glm5,
+    /// Tencent Hy4.1-Flash (`hy_v4_flash` / `hy-v4-flash`): 4-stream identity hyper-connections (iHC), per-layer
+    /// head counts across SWA-512 and global sparse IndexPool MLA layers with attention sinks and optional grouped
+    /// low-rank output projection, Engram n-gram layers (host-mmap or embedded), optional sandwich norms, and
+    /// LatentMoE (`ffn_routed_{down,norm,up}`, routed-only SwiGLU clamp, sqrt-softplus/sigmoid routing + shared expert).
+    Hy4,
 }
 
 /// Dory2.0 loop / layer metadata (`dory2.*` GGUF keys; llama.cpp `src/models/dory2.cpp`).
@@ -170,6 +184,15 @@ impl Family {
             "nemochonk" => Self::NemoChonk,
             "bailingmoe3" => Self::Ling,
             "gemma4" => Self::Gemma4,
+            a if matches!(
+                a.to_ascii_lowercase().as_str(),
+                "minimax-m3" | "minimax_m3" | "minimax_m3_flash" | "minimax-m3-flash"
+            ) =>
+            {
+                Self::MiniMaxM3
+            }
+            a if matches!(a.to_ascii_lowercase().as_str(), "glm5-next" | "glm5_next") => Self::Glm5,
+            a if matches!(a.to_ascii_lowercase().as_str(), "hy_v4_flash" | "hy-v4-flash") => Self::Hy4,
             _ => Self::Generic,
         }
     }
@@ -206,6 +229,24 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemochonk"
             | "bailingmoe3"
             | "gemma4"
+            | "minimax-m3"
+            | "minimax_m3"
+            | "minimax_m3_flash"
+            | "minimax-m3-flash"
+            | "glm5-next"
+            | "glm5_next"
+            | "hy_v4_flash"
+            | "hy-v4-flash"
+    ) || matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "minimax-m3"
+            | "minimax_m3"
+            | "minimax_m3_flash"
+            | "minimax-m3-flash"
+            | "glm5-next"
+            | "glm5_next"
+            | "hy_v4_flash"
+            | "hy-v4-flash"
     )
 }
 
@@ -356,7 +397,11 @@ impl DesktopModelConfig {
 
         let head_dim = u("attention.key_length").map(|x| x as usize).unwrap_or_else(|| hidden / n_q_heads.max(1));
         let v_head_dim = u("attention.value_length").map(|x| x as usize).unwrap_or(head_dim);
-        let rope_dim = u("rope.dimension_count").map(|x| x as usize).unwrap_or(head_dim).min(head_dim);
+        let rope_dim = if matches!(family, Family::Glm5 | Family::Hy4) {
+            u("rope.dimension_count").unwrap_or(64) as usize
+        } else {
+            u("rope.dimension_count").map(|x| x as usize).unwrap_or(head_dim).min(head_dim)
+        };
         if arch == Arch::DeepSeek2 && g.has_tensor("blk.0.attn_kv_a_mqa.weight") {
             n_kv_heads_per_layer = vec![n_q_heads; n_layers];
         }
@@ -441,6 +486,17 @@ impl DesktopModelConfig {
                     (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
                 }
             },
+            Family::Glm5 => match g.arch_key("attention.recurrent_layers") {
+                Some(Value::Array(a)) if a.len() >= n_layers => {
+                    a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
+                }
+                _ => match kv_raw {
+                    Some(Value::Array(a)) if a.len() >= n_layers => {
+                        a.iter().take(n_layers).map(|v| v.as_u64().unwrap_or(0) == 0).collect()
+                    }
+                    _ => (0..n_layers).map(|i| (i + 1) % 4 != 0).collect(),
+                },
+            },
             Family::Qwen35 => {
                 let interval = u("full_attention_interval").unwrap_or(4).max(1) as usize;
                 (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
@@ -456,11 +512,18 @@ impl DesktopModelConfig {
 
         let rope_kind = match family {
             Family::Lfm2 | Family::Qwen35 | Family::Qwen4 | Family::Mimo2 => RopeKind::Neox,
-            Family::Ling => RopeKind::Norm,
+            Family::Ling | Family::Glm5 | Family::Hy4 => RopeKind::Norm,
             Family::MuseGlimmer | Family::DeepSeek41 => RopeKind::Norm,
             Family::Ripple => RopeKind::Neox,
             Family::Inkling2 | Family::NemotronH | Family::Dory2 | Family::NemoChonk => RopeKind::None,
             Family::Gemma4 => RopeKind::Neox,
+            Family::MiniMaxM3 => {
+                if b("rope.neox").unwrap_or(true) {
+                    RopeKind::Neox
+                } else {
+                    RopeKind::Norm
+                }
+            }
             Family::Generic => {
                 if matches!(
                     arch_str,
@@ -498,7 +561,13 @@ impl DesktopModelConfig {
             | "lfm2"
             | "lfm2moe"
             | "mistral-contrastive"
-            | "mistral_contrastive" => 1_000_000.0,
+            | "mistral_contrastive"
+            | "minimax-m3"
+            | "minimax_m3"
+            | "minimax_m3_flash"
+            | "minimax-m3-flash"
+            | "glm5-next"
+            | "glm5_next" => 1_000_000.0,
             _ => 10_000.0,
         };
         let rope_base = f("rope.freq_base").unwrap_or(default_rope_base);
@@ -512,7 +581,8 @@ impl DesktopModelConfig {
             .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
             .context("missing vocab_size")? as usize;
 
-        let mut max_context = u("context_length").unwrap_or(8192) as usize;
+        let mut max_context =
+            u("context_length").unwrap_or(if family == Family::MiniMaxM3 { 1_048_576 } else { 8192 }) as usize;
         // Ling-3.3 selects `indexer.top_k` keys per MLA query with a learned indexer (DSA). Until that indexer is
         // ported the graph attends over every key, which is exactly equal while the context fits in `top_k`.
         if family == Family::Ling {
@@ -520,11 +590,25 @@ impl DesktopModelConfig {
                 max_context = max_context.min(top_k as usize);
             }
         }
+        // MiniMax-M3 phase 1 runs dense causal GQA, exact while `seq_len <= idx_top_k`.
+        // Real GGUFs encode `attention.indexer.top_k` in blocks when `block_size > 1` (e.g. 16 * 128 = 2048).
+        // Phase 2 TODO: sparse indexer scoring & top-k selection for `seq_len > idx_top_k`.
+        if family == Family::MiniMaxM3 {
+            if let Some(raw_top_k) = u("attention.indexer.top_k") {
+                let block_size = u("attention.indexer.block_size").unwrap_or(1).max(1) as usize;
+                let eff = (raw_top_k as usize).saturating_mul(block_size);
+                if eff > 0 {
+                    max_context = max_context.min(eff);
+                }
+            }
+        }
         let is_layernorm = g.arch_key("attention.layer_norm_epsilon").is_some()
             && g.arch_key("attention.layer_norm_rms_epsilon").is_none();
         let norm_kind = if is_layernorm { NormKind::LayerNorm } else { NormKind::RmsNorm };
-        let eps =
-            f("attention.layer_norm_rms_epsilon").or_else(|| f("attention.layer_norm_epsilon")).unwrap_or(1e-5) as f32;
+        let default_eps = if matches!(family, Family::MiniMaxM3 | Family::Glm5) { 1e-6 } else { 1e-5 };
+        let eps = f("attention.layer_norm_rms_epsilon")
+            .or_else(|| f("attention.layer_norm_epsilon"))
+            .unwrap_or(default_eps) as f32;
         let post_norm_eps = if family == Family::MuseGlimmer { 1e-8 } else { eps };
 
         let act_kind = match arch_str {
@@ -538,15 +622,17 @@ impl DesktopModelConfig {
         let scale_embd_sqrt = matches!(arch, Arch::Gemma | Arch::Gemma4);
         let embd_rms_norm = family == Family::MuseGlimmer;
         let embd_scale = f("embedding_scale").unwrap_or(1.0) as f32;
-        let swiglu_clamp = match g.arch_key("swiglu_clamp") {
-            Some(Value::Array(a)) => a.first().and_then(Value::as_f64).unwrap_or(0.0),
-            Some(v) => v.as_f64().unwrap_or(0.0),
-            None => match g.arch_key("swiglu_clamp_exp") {
-                Some(Value::Array(a)) => a.first().and_then(Value::as_f64).unwrap_or(0.0),
-                Some(v) => v.as_f64().unwrap_or(0.0),
-                None => f("ffn_clamp_threshold").unwrap_or(0.0),
-            },
-        } as f32;
+        let default_clamp = if family == Family::MiniMaxM3 { 7.0 } else { 0.0 };
+        let first_clamp = |k: &str| match g.arch_key(k) {
+            Some(Value::Array(a)) => a.first().and_then(Value::as_f64),
+            Some(v) => v.as_f64(),
+            None => None,
+        };
+        let swiglu_clamp = first_clamp("swiglu_clamp")
+            .or_else(|| first_clamp("swiglu_limit"))
+            .or_else(|| first_clamp("swiglu_clamp_exp"))
+            .or_else(|| f("ffn_clamp_threshold"))
+            .unwrap_or(default_clamp) as f32;
         let vres_blend: Vec<f32> = match g.arch_key("attention.value_residual_blend") {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().unwrap_or(-1.0) as f32).collect(),
             _ => vec![],
@@ -559,6 +645,17 @@ impl DesktopModelConfig {
         let sliding_window = u("attention.sliding_window").unwrap_or(0) as usize;
         let mut is_swa: Vec<bool> = match g.arch_key("attention.sliding_window_pattern") {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            _ if family == Family::Hy4 => {
+                let idx_types: Vec<bool> = match g.arch_key("attention.indexer.types") {
+                    Some(Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+                    _ => Vec::new(),
+                };
+                if idx_types.len() >= n_layers {
+                    (0..n_layers).map(|il| sliding_window > 0 && !idx_types[il]).collect()
+                } else {
+                    vec![sliding_window > 0; n_layers]
+                }
+            }
             _ => (0..n_layers_all)
                 .map(|il| {
                     if sliding_window == 0 {
@@ -592,9 +689,23 @@ impl DesktopModelConfig {
         let n_experts_used = g.arch_key("expert_used_count").and_then(u64_or_first_nonzero).unwrap_or(0) as usize;
         let gating_raw = u("expert_gating_func").unwrap_or(1);
         // llama.cpp hard-codes sigmoid gating for Nemotron-H (the GGUF carries no `expert_gating_func`).
-        let moe_gating = if gating_raw == 4 && family == Family::DeepSeek41 {
+        let moe_gating = if family == Family::MiniMaxM3 {
+            let has_any_bias = (0..n_layers).any(|i| {
+                g.has_tensor(&format!("blk.{i}.exp_probs_b.bias"))
+                    || g.has_tensor(&format!("blk.{i}.ffn_gate_inp.bias"))
+            });
+            match u("expert_gating_func") {
+                Some(1) => MoeGating::Softmax,
+                Some(2) => MoeGating::Sigmoid,
+                _ if has_any_bias || n_experts > 0 => MoeGating::Sigmoid,
+                _ => MoeGating::Softmax,
+            }
+        } else if gating_raw == 4 && matches!(family, Family::DeepSeek41 | Family::Glm5 | Family::Hy4) {
             MoeGating::SqrtSoftplus
-        } else if gating_raw == 2 || arch == Arch::NemoChonk || matches!(family, Family::Inkling2 | Family::NemotronH) {
+        } else if gating_raw == 2
+            || arch == Arch::NemoChonk
+            || matches!(family, Family::Inkling2 | Family::NemotronH | Family::Glm5)
+        {
             MoeGating::Sigmoid
         } else {
             MoeGating::Softmax
@@ -606,7 +717,9 @@ impl DesktopModelConfig {
             | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
-        let expert_weights_scale = f("expert_weights_scale").unwrap_or(0.0) as f32;
+        let expert_weights_scale = f("expert_weights_scale")
+            .unwrap_or(if matches!(family, Family::MiniMaxM3 | Family::Glm5) { 1.0 } else { 0.0 })
+            as f32;
         let pooling_type = u("pooling_type").unwrap_or(1) as u32;
         let eos_token_id = g.get_u64("tokenizer.ggml.eos_token_id").unwrap_or(2) as u32;
         let kind = if matches!(arch, Arch::GgufEmbed | Arch::MistralContrastive) {
@@ -726,7 +839,7 @@ impl DesktopModelConfig {
             }
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, deepseek41, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, deepseek41, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4, minimax-m3, glm5-next, hy_v4_flash.",
                 self.arch_raw
             );
         }
@@ -751,5 +864,177 @@ mod pending_port_tests {
         }
         assert!(pending_port_note("llama").is_none());
         assert!(pending_port_note("mystery_arch").is_none());
+    }
+
+    #[test]
+    fn minimax_m3_arch_aliases_and_config_parsing() {
+        for arch in ["minimax-m3", "minimax_m3", "minimax_m3_flash", "minimax-m3-flash", "MiniMax-M3"] {
+            assert!(is_supported_architecture(arch), "{arch} should be supported");
+            assert_eq!(Family::from_arch(arch), Family::MiniMaxM3, "{arch} family");
+        }
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-mm3-cfg-{}", crate::test_uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mm3.gguf");
+        let a = "minimax-m3";
+        let bytes = tllm_gguf::write::Builder::new()
+            .kv("general.architecture", Value::String(a.into()))
+            .kv(&format!("{a}.block_count"), Value::U32(5))
+            .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+            .kv(&format!("{a}.embedding_length"), Value::U32(64))
+            .kv(&format!("{a}.vocab_size"), Value::U32(32))
+            .kv(&format!("{a}.context_length"), Value::U32(8192))
+            .kv(&format!("{a}.attention.head_count"), Value::U32(4))
+            .kv(
+                &format!("{a}.attention.head_count_kv"),
+                Value::Array(vec![Value::U32(2), Value::U32(1), Value::U32(2), Value::U32(4), Value::U32(2)]),
+            )
+            .kv(&format!("{a}.attention.key_length"), Value::U32(16))
+            .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(16))
+            .kv(&format!("{a}.attention.indexer.block_size"), Value::U32(128))
+            .kv(&format!("{a}.rope.dimension_count"), Value::U32(8))
+            .kv(&format!("{a}.expert_count"), Value::U32(8))
+            .kv(&format!("{a}.expert_used_count"), Value::U32(2))
+            .kv(&format!("{a}.expert_weights_norm"), Value::Bool(false))
+            .kv(&format!("{a}.expert_weights_scale"), Value::F32(2.0))
+            .kv(&format!("{a}.swiglu_limit"), Value::F32(5.5))
+            .build();
+        std::fs::write(&path, bytes).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let cfg = DesktopModelConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.family, Family::MiniMaxM3);
+        assert_eq!(cfg.n_layers, 4);
+        assert_eq!(cfg.n_kv_heads_per_layer, vec![2, 1, 2, 4]);
+        assert_eq!(cfg.max_context, 2048);
+        assert_eq!(cfg.rope_kind, RopeKind::Neox);
+        assert_eq!(cfg.rope_base, 1_000_000.0);
+        assert_eq!(cfg.eps, 1e-6);
+        assert_eq!(cfg.moe_gating, MoeGating::Sigmoid);
+        assert!(!cfg.moe_norm_weights);
+        assert_eq!(cfg.expert_weights_scale, 2.0);
+        assert_eq!(cfg.swiglu_clamp, 5.5);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glm5_arch_aliases_and_config_parsing() {
+        for arch in ["glm5-next", "glm5_next", "Glm5-Next"] {
+            assert!(is_supported_architecture(arch), "{arch} should be supported");
+            assert_eq!(Family::from_arch(arch), Family::Glm5, "{arch} family");
+        }
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-glm5-cfg-{}", crate::test_uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = "glm5-next";
+        let make = |name: &str, mut b: tllm_gguf::write::Builder| {
+            let p = dir.join(name);
+            b = b
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(5))
+                .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+                .kv(&format!("{a}.embedding_length"), Value::U32(64))
+                .kv(&format!("{a}.vocab_size"), Value::U32(32))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(4));
+            std::fs::write(&p, b.build()).unwrap();
+            let g = Gguf::open(&p).unwrap();
+            DesktopModelConfig::from_gguf(&g).unwrap()
+        };
+
+        // 1) Explicit `attention.recurrent_layers`, NoPE, sqrt-softplus, groups.
+        let cfg1 = make(
+            "rec.gguf",
+            tllm_gguf::write::Builder::new()
+                .kv(
+                    &format!("{a}.attention.recurrent_layers"),
+                    Value::Array(vec![
+                        Value::Bool(true),
+                        Value::Bool(false),
+                        Value::Bool(true),
+                        Value::Bool(false),
+                        Value::Bool(true),
+                    ]),
+                )
+                .kv(&format!("{a}.rope.dimension_count"), Value::U32(0))
+                .kv(&format!("{a}.expert_count"), Value::U32(288))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.expert_group_count"), Value::U32(8))
+                .kv(&format!("{a}.expert_group_used_count"), Value::U32(4))
+                .kv(&format!("{a}.expert_gating_func"), Value::U32(4)),
+        );
+        assert_eq!(cfg1.family, Family::Glm5);
+        assert_eq!(cfg1.arch, Arch::Glm5);
+        assert_eq!(cfg1.n_layers, 4);
+        assert_eq!(cfg1.is_recurrent, vec![true, false, true, false]);
+        assert_eq!(cfg1.rope_dim, 0);
+        assert_eq!(cfg1.eps, 1e-6);
+        assert_eq!(cfg1.rope_base, 1_000_000.0);
+        assert_eq!(cfg1.moe_gating, MoeGating::SqrtSoftplus);
+        assert_eq!(cfg1.expert_groups, 8);
+        assert_eq!(cfg1.expert_groups_used, 4);
+        assert!(cfg1.moe_norm_weights);
+        assert_eq!(cfg1.expert_weights_scale, 1.0);
+
+        // 2) `attention.head_count_kv` array fallback (`0` = KDA), default sigmoid gating.
+        let cfg2 = make(
+            "kv.gguf",
+            tllm_gguf::write::Builder::new().kv(
+                &format!("{a}.attention.head_count_kv"),
+                Value::Array(vec![Value::U32(0), Value::U32(0), Value::U32(1), Value::U32(0), Value::U32(1)]),
+            ),
+        );
+        assert_eq!(cfg2.is_recurrent, vec![true, true, false, true]);
+        assert_eq!(cfg2.moe_gating, MoeGating::Sigmoid);
+
+        // 3) 3:1 fallback (every 4th layer is MLA).
+        let cfg3 = make("fb.gguf", tllm_gguf::write::Builder::new());
+        assert_eq!(cfg3.is_recurrent, vec![true, true, true, false]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hy4_arch_aliases_and_config_parsing() {
+        for arch in ["hy_v4_flash", "hy-v4-flash", "HY_V4_FLASH"] {
+            assert!(is_supported_architecture(arch), "{arch} should be supported");
+            assert_eq!(Family::from_arch(arch), Family::Hy4, "{arch} family");
+        }
+        let dir = std::env::temp_dir().join(format!("tllm-wgpu-hy4-cfg-{}", crate::test_uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hy4.gguf");
+        let a = "hy_v4_flash";
+        let bytes = tllm_gguf::write::Builder::new()
+            .kv("general.architecture", Value::String(a.into()))
+            .kv(&format!("{a}.block_count"), Value::U32(43))
+            .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+            .kv(&format!("{a}.embedding_length"), Value::U32(64))
+            .kv(&format!("{a}.vocab_size"), Value::U32(32))
+            .kv(&format!("{a}.attention.sliding_window"), Value::U32(512))
+            .kv(&format!("{a}.attention.head_count"), Value::Array(vec![Value::U32(32); 43]))
+            .kv(
+                &format!("{a}.attention.indexer.types"),
+                Value::Array((0..43).map(|i| Value::Bool(i % 4 == 3)).collect()),
+            )
+            .kv(&format!("{a}.rope.dimension_count"), Value::U32(64))
+            .kv(&format!("{a}.expert_count"), Value::U32(512))
+            .kv(&format!("{a}.expert_used_count"), Value::U32(16))
+            .kv(&format!("{a}.expert_gating_func"), Value::U32(4))
+            .kv(&format!("{a}.expert_weights_norm"), Value::Bool(true))
+            .kv(&format!("{a}.expert_weights_scale"), Value::F32(0.0))
+            .build();
+        std::fs::write(&p, bytes).unwrap();
+        let g = Gguf::open(&p).unwrap();
+        let cfg = DesktopModelConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.family, Family::Hy4);
+        assert_eq!(cfg.arch, Arch::Hy4);
+        assert_eq!(cfg.n_layers, 42);
+        assert_eq!(cfg.sliding_window, 512);
+        assert!(cfg.is_swa[0]);
+        assert!(!cfg.is_swa[3]);
+        assert_eq!(cfg.rope_kind, RopeKind::Norm);
+        assert_eq!(cfg.rope_dim, 64);
+        assert_eq!(cfg.moe_gating, MoeGating::SqrtSoftplus);
+        assert_eq!(cfg.n_experts, 512);
+        assert_eq!(cfg.n_experts_used, 16);
+        assert!(cfg.moe_norm_weights);
+        assert_eq!(cfg.expert_weights_scale, 0.0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

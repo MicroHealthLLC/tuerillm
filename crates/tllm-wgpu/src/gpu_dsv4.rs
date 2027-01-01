@@ -22,6 +22,7 @@ use crate::expert_arena::{
     PRED_ROWS,
 };
 use crate::expert_predict::MAX_LEAD;
+use crate::gpu_decode::fused::{FusedPipes, GluAct};
 use crate::gpu_decode::{
     check_kquant_align, f32_buf, scratch_buf, staging_buf, CopyParams, MoeCache, Pipes, Rec, PARAM_SLOT, PARAM_SLOTS,
 };
@@ -227,6 +228,7 @@ pub(crate) struct DsGpuDecoder {
     desc: DsDesc,
     dims: Dims,
     base: Pipes,
+    fused: FusedPipes,
     ip: DsPipes,
     layers: Vec<LayerBufs>,
     out_norm: wgpu::Buffer,
@@ -570,6 +572,7 @@ impl DsGpuDecoder {
         Some(Self {
             dims,
             base: Pipes::new(device),
+            fused: FusedPipes::new(device, &accel.pipelines),
             ip: DsPipes::new(device),
             layers,
             out_norm: fb("ds_out_norm", &desc.output_norm),
@@ -1452,9 +1455,18 @@ impl<'a, 'r> Gb<'a, 'r> {
             bytemuck::bytes_of(&pj0),
             ((n_slots as u32).div_ceil(64), 1, 1),
         )?;
-        self.mul_mat_id(&l.gate, &s.xn, &s.moe_jobs, &s.moe_g, n_slots)?;
-        self.mul_mat_id(&l.up, &s.xn, &s.moe_jobs, &s.moe_u, n_slots)?;
-        self.swiglu(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
+        let act = GluAct::SiluClamp(desc.swiglu_clamp);
+        let fused_moe = match (self.accel.expert_banks.get(&l.gate), self.accel.expert_banks.get(&l.up)) {
+            (Some(gb), Some(ub)) => {
+                self.d.fused.glu_moe(&mut self.r, pl, (gb, ub), &s.xn, &s.moe_jobs, &s.moe_mid, n_slots, act)?
+            }
+            _ => false,
+        };
+        if !fused_moe {
+            self.mul_mat_id(&l.gate, &s.xn, &s.moe_jobs, &s.moe_g, n_slots)?;
+            self.mul_mat_id(&l.up, &s.xn, &s.moe_jobs, &s.moe_u, n_slots)?;
+            self.swiglu(&s.moe_g, &s.moe_u, &s.moe_mid, n_slots * l.n_ff)?;
+        }
         let pj1 = MoePackJobsParams { n_tokens: m as u32, top_k: top_k as u32, mode: 1, _p: 0 };
         self.r.dispatch(
             &pl.moe.pack_jobs,
@@ -1474,9 +1486,27 @@ impl<'a, 'r> Gb<'a, 'r> {
             (g.0, g.1, 1),
         )?;
         if let (true, Some((sg, su, sd))) = (with_shared, &l.shared) {
-            self.mm(sg, &s.xn, &s.sh_g, m)?;
-            self.mm(su, &s.xn, &s.sh_u, m)?;
-            self.swiglu(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            let fused_sh = if sg.n_in == su.n_in && sg.n_out == su.n_out {
+                match (self.accel.weights.get(&sg.name), self.accel.weights.get(&su.name)) {
+                    (Some(gw), Some(uw)) => self.d.fused.glu(
+                        &mut self.r,
+                        &self.accel.pipelines,
+                        (gw, uw),
+                        &s.xn,
+                        &s.sh_mid,
+                        (sg.n_in, sg.n_out, m),
+                        act,
+                    )?,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !fused_sh {
+                self.mm(sg, &s.xn, &s.sh_g, m)?;
+                self.mm(su, &s.xn, &s.sh_u, m)?;
+                self.swiglu(&s.sh_g, &s.sh_u, &s.sh_mid, m * sg.n_out)?;
+            }
             self.mm(sd, &s.sh_mid, &s.sh_out, m)?;
             self.add(&s.fo, &s.sh_out, m * n)?;
         }

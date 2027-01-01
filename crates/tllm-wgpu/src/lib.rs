@@ -26,9 +26,14 @@ pub(crate) mod gpu_dsv4;
 mod gpu_dsv4_shaders;
 pub(crate) mod gpu_gemma4;
 mod gpu_gemma4_shaders;
+pub(crate) mod gpu_glm5;
+pub(crate) mod gpu_hy4;
+mod gpu_hy4_shaders;
 pub(crate) mod gpu_inkling;
 pub(crate) mod gpu_ling;
 mod gpu_ling_shaders;
+pub(crate) mod gpu_minimax_m3;
+mod gpu_minimax_m3_shaders;
 pub(crate) mod gpu_qwen4;
 #[cfg(test)]
 mod gpu_qwen4_bench;

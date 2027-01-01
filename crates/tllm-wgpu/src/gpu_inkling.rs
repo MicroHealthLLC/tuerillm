@@ -71,9 +71,17 @@ fn attn_gqa_chunk() -> usize {
     })
 }
 /// Layers recorded between intermediate submits of a decode graph (`TLLM_WGPU_INK_SUBMIT_EVERY`, 0 = one submit).
-fn submit_every() -> usize {
-    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("TLLM_WGPU_INK_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+/// Defaults to 0 on Metal UMA (one command buffer per token) and 2 elsewhere.
+fn submit_every(device: &wgpu::Device) -> usize {
+    static E: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(v) = *E.get_or_init(|| std::env::var("TLLM_WGPU_INK_SUBMIT_EVERY").ok().and_then(|v| v.parse().ok())) {
+        return v;
+    }
+    if crate::metal_mem::recommended_working_set(device).is_some() {
+        0
+    } else {
+        2
+    }
 }
 
 /// Shortest attended range that is worth splitting (`TLLM_WGPU_INK_ATTN_SPLIT_MIN` overrides; tests force `1`).
@@ -4091,7 +4099,8 @@ impl<'a, 'r> Gb<'a, 'r> {
         let mut st = GState { nblocks: 0, prelude: 0, prelude_n: 0, bank_n: 0, bank_out: usize::MAX };
         // Decode: hand finished layers to the GPU while the host keeps recording the rest (record time is
         // otherwise dead time before the single submit).
-        let flush_every = if m == 1 && d.moe_hot.iter().all(|&h| h == usize::MAX) { submit_every() } else { 0 };
+        let flush_every =
+            if m == 1 && d.moe_hot.iter().all(|&h| h == usize::MAX) { submit_every(self.r.device) } else { 0 };
         let mut n_layers = 0usize;
         for (si, step) in d.steps.clone().into_iter().enumerate() {
             match step {

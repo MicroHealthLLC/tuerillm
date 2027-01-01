@@ -17,7 +17,9 @@
 //! type, so the dense (`matvec`) and grouped (`mul_mat_id`) variants cannot drift apart.
 
 mod q4_moe;
+#[cfg(test)]
 pub(crate) use q4_moe::q4_moe_decode_wgsl;
+pub(crate) use q4_moe::q4_moe_decode_wgsl_with;
 
 /// Quant types with generated kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,16 +102,22 @@ impl QKind {
     }
 
     /// Kernels of this kind read weights as `array<vec4<u32>>` (`w4`, 16-byte loads) instead of `array<u32>`.
+    /// Only kinds whose block byte size is a multiple of 16 bytes (Q4_K=144, Q5_K=176, BF16=64, F16=64, F32=128)
+    /// are safe here: WGSL rounds `array<vec4<u32>>` length down to a multiple of 16 bytes, and every block,
+    /// row stride, and expert stride stays 16-byte aligned.
     fn vec4_weights(self) -> bool {
-        self == QKind::Q4K
+        matches!(self, QKind::Q4K | QKind::Q5K | QKind::BF16 | QKind::F16 | QKind::F32)
     }
 
     /// Item source for kernels that bind weights as `array<u32>` (`w_u32`) rather than the `vec4` layout.
     fn item_src_u32(self) -> &'static str {
-        if self == QKind::Q4K {
-            Q4K_ITEM_U32
-        } else {
-            self.item_src()
+        match self {
+            QKind::Q4K => Q4K_ITEM_U32,
+            QKind::Q5K => Q5K_ITEM_U32,
+            QKind::BF16 => BF16_ITEM_U32,
+            QKind::F16 => F16_ITEM_U32,
+            QKind::F32 => F32_ITEM_U32,
+            _ => self.item_src(),
         }
     }
 
@@ -390,8 +398,8 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
-/// F32: 8 weights = 2 `vec4<f32>` per item, 4 items per 32-weight block (4-byte aligned).
-const F32_ITEM: &str = r#"
+/// F32: 8 weights = 2 `vec4<u32>` loads (32 contiguous bytes) per item, 4 items per 128-byte block.
+const F32_ITEM_U32: &str = r#"
 fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
     let bw = (b >> 2u) + j * 8u;
     let q0 = vec4<f32>(
@@ -406,6 +414,21 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
         bitcast<f32>(w_u32[bw + 6u]),
         bitcast<f32>(w_u32[bw + 7u]),
     );
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
+const F32_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let v0 = (b >> 4u) + j * 2u;
+    let q0 = bitcast<vec4<f32>>(w4[v0]);
+    let q1 = bitcast<vec4<f32>>(w4[v0 + 1u]);
     let xo = j * 2u;
     var s = vec4<f32>(0.0);
     s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
@@ -580,7 +603,8 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 "#;
 
 /// Q5_K: like Q4_K plus the high bit from `qh` (same maths as `MATVEC_Q5_K_WGSL`).
-const Q5K_ITEM: &str = r#"
+/// `u32`-weight Q5_K item (used where the kernel binds `w_u32`, e.g. `small_matvec_wgsl` / `q4_moe`).
+const Q5K_ITEM_U32: &str = r#"
 fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
     let bw = b >> 2u;
     let c = j >> 1u;
@@ -632,6 +656,75 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
         }
     }
     return (dd.x * f32(sc)) * dq - (dd.y * f32(mn)) * sx;
+}
+"#;
+
+const Q5K_ITEM: &str = r#"
+// 176-byte Q5_K blocks (11 x vec4<u32>): hdr(16 B) + qh(32 B = 2 vec4) + qs(128 B = 8 vec4).
+// One work item = one 16-byte `vec4<u32>` of `qs` (16 low + 16 high nibbles) plus the matching `vec4<u32>` of `qh`.
+fn q5k_sc_mn(k: u32, s0: u32, s1: u32, s2: u32) -> vec2<u32> {
+    let q4 = sc_byte(k + 4u, s0, s1, s2);
+    let qm = sc_byte(k - 4u, s0, s1, s2);
+    let q0 = sc_byte(k, s0, s1, s2);
+    let lo = vec2<u32>(q0 & 63u, q4 & 63u);
+    let hi = vec2<u32>((q4 & 0x0fu) | ((qm >> 6u) << 4u), (q4 >> 4u) | ((q0 >> 6u) << 4u));
+    return select(hi, lo, k < 4u);
+}
+
+fn q5k_row(xb: u32, qv: vec4<u32>, hv: vec4<u32>, sh: u32) -> vec4<f32> {
+    let m = 0x0f0f0f0fu;
+    let hm = 0x01010101u;
+    let one = vec4<f32>(1.0);
+    let xl0 = x4[xb];
+    let xl1 = x4[xb + 1u];
+    let xl2 = x4[xb + 2u];
+    let xl3 = x4[xb + 3u];
+    let xh0 = x4[xb + 8u];
+    let xh1 = x4[xb + 9u];
+    let xh2 = x4[xb + 10u];
+    let xh3 = x4[xb + 11u];
+    let dql = dot(vec4<f32>(unpack4xU8((qv.x & m) | (((hv.x >> sh) & hm) << 4u))), xl0)
+        + dot(vec4<f32>(unpack4xU8((qv.y & m) | (((hv.y >> sh) & hm) << 4u))), xl1)
+        + dot(vec4<f32>(unpack4xU8((qv.z & m) | (((hv.z >> sh) & hm) << 4u))), xl2)
+        + dot(vec4<f32>(unpack4xU8((qv.w & m) | (((hv.w >> sh) & hm) << 4u))), xl3);
+    let shh = sh + 1u;
+    let dqh = dot(vec4<f32>(unpack4xU8(((qv.x >> 4u) & m) | (((hv.x >> shh) & hm) << 4u))), xh0)
+        + dot(vec4<f32>(unpack4xU8(((qv.y >> 4u) & m) | (((hv.y >> shh) & hm) << 4u))), xh1)
+        + dot(vec4<f32>(unpack4xU8(((qv.z >> 4u) & m) | (((hv.z >> shh) & hm) << 4u))), xh2)
+        + dot(vec4<f32>(unpack4xU8(((qv.w >> 4u) & m) | (((hv.w >> shh) & hm) << 4u))), xh3);
+    let sxl = dot(xl0 + xl1 + xl2 + xl3, one);
+    let sxh = dot(xh0 + xh1 + xh2 + xh3, one);
+    return vec4<f32>(dql, sxl, dqh, sxh);
+}
+
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let v0 = b >> 4u;
+    let hdr = w4[v0];
+    let hv = w4[v0 + 1u + (j & 1u)];
+    let qv = w4[v0 + 3u + j];
+    let dd = unpack2x16float(hdr.x);
+    let c = j >> 1u;
+    let sh = 2u * c;
+    let a = q5k_sc_mn(sh, hdr.y, hdr.z, hdr.w);
+    let bb = q5k_sc_mn(sh + 1u, hdr.y, hdr.z, hdr.w);
+    let ka = vec4<f32>(dd.x * f32(a.x), dd.y * f32(a.y), dd.x * f32(bb.x), dd.y * f32(bb.y));
+    let xo = c * 16u + (j & 1u) * 4u;
+    var r = vec4<f32>(0.0);
+    let t0 = q5k_row(xi.x + xo, qv, hv, sh);
+    r.x = ka.x * t0.x - ka.y * t0.y + ka.z * t0.z - ka.w * t0.w;
+    if (nr > 1u) {
+        let t1 = q5k_row(xi.y + xo, qv, hv, sh);
+        r.y = ka.x * t1.x - ka.y * t1.y + ka.z * t1.z - ka.w * t1.w;
+    }
+    if (nr > 2u) {
+        let t2 = q5k_row(xi.z + xo, qv, hv, sh);
+        r.z = ka.x * t2.x - ka.y * t2.y + ka.z * t2.z - ka.w * t2.w;
+    }
+    if (nr > 3u) {
+        let t3 = q5k_row(xi.w + xo, qv, hv, sh);
+        r.w = ka.x * t3.x - ka.y * t3.y + ka.z * t3.z - ka.w * t3.w;
+    }
+    return r;
 }
 "#;
 
@@ -761,9 +854,8 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
-/// BF16: 8 weights = 4 `u32` words (16 contiguous bytes) per item, 4 items per 32-weight block.
-/// Blocks are 64 bytes so every `w_u32` load is 4-byte aligned when `n_in % 32 == 0`.
-const BF16_ITEM: &str = r#"
+/// BF16: 8 weights = 1 `vec4<u32>` load (16 contiguous bytes) per item, 4 items per 64-byte block.
+const BF16_ITEM_U32: &str = r#"
 fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
     let bw = (b >> 2u) + j * 4u;
     let w0 = w_u32[bw];
@@ -792,12 +884,52 @@ fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
 }
 "#;
 
-/// F16: 8 weights = 4 `u32` words (16 contiguous bytes) per item, 4 items per 32-weight block.
-const F16_ITEM: &str = r#"
+const BF16_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let wv = w4[(b >> 4u) + j];
+    let q0 = vec4<f32>(
+        bitcast<f32>((wv.x & 0xffffu) << 16u),
+        bitcast<f32>(wv.x & 0xffff0000u),
+        bitcast<f32>((wv.y & 0xffffu) << 16u),
+        bitcast<f32>(wv.y & 0xffff0000u),
+    );
+    let q1 = vec4<f32>(
+        bitcast<f32>((wv.z & 0xffffu) << 16u),
+        bitcast<f32>(wv.z & 0xffff0000u),
+        bitcast<f32>((wv.w & 0xffffu) << 16u),
+        bitcast<f32>(wv.w & 0xffff0000u),
+    );
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
+/// F16: 8 weights = 1 `vec4<u32>` load (16 contiguous bytes) per item, 4 items per 64-byte block.
+const F16_ITEM_U32: &str = r#"
 fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
     let bw = (b >> 2u) + j * 4u;
     let q0 = vec4<f32>(unpack2x16float(w_u32[bw]), unpack2x16float(w_u32[bw + 1u]));
     let q1 = vec4<f32>(unpack2x16float(w_u32[bw + 2u]), unpack2x16float(w_u32[bw + 3u]));
+    let xo = j * 2u;
+    var s = vec4<f32>(0.0);
+    s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
+    if (nr > 1u) { s.y = dot(q0, x4[xi.y + xo]) + dot(q1, x4[xi.y + xo + 1u]); }
+    if (nr > 2u) { s.z = dot(q0, x4[xi.z + xo]) + dot(q1, x4[xi.z + xo + 1u]); }
+    if (nr > 3u) { s.w = dot(q0, x4[xi.w + xo]) + dot(q1, x4[xi.w + xo + 1u]); }
+    return s;
+}
+"#;
+
+const F16_ITEM: &str = r#"
+fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {
+    let wv = w4[(b >> 4u) + j];
+    let q0 = vec4<f32>(unpack2x16float(wv.x), unpack2x16float(wv.y));
+    let q1 = vec4<f32>(unpack2x16float(wv.z), unpack2x16float(wv.w));
     let xo = j * 2u;
     var s = vec4<f32>(0.0);
     s.x = dot(q0, x4[xi.x + xo]) + dot(q1, x4[xi.x + xo + 1u]);
@@ -1205,100 +1337,83 @@ const TREE_BODY: &str = r#"
 }
 "#;
 
-/// Subgroup-reduction body shared by the dense / `mul_mat_id` and fused-GLU kernels. One 64-thread workgroup owns
-/// [`SG_OUT_PER_WG`] output rows: *every* subgroup computes all of them over its own slice of the K range
-/// (`item = sgi * lanes + lane`, stride 64), so each activation vector is loaded once per lane and reused for all
-/// rows (llama.cpp `mul_mat_vec` `NUM_ROWS` + K-split), then the per-subgroup partials meet in a tiny workgroup
-/// array. `streams` is 1 for a plain matvec and 2 for gate+up.
+/// Zero-barrier subgroup-reduction body shared by the dense / `mul_mat_id` and fused-GLU kernels. One 64-thread
+/// workgroup covers [`SG_OUT_PER_WG`] output rows (`@PAIRS@` row pairs of [`SG_ROWS`] rows each); each subgroup owns
+/// its own row pair(s) independently (`pr = sgi; pr < @PAIRS@; pr += nsg`), reduces with `subgroupAdd`, and lane 0
+/// writes directly -- zero `workgroupBarrier()` and zero workgroup shared memory. Subgroup-size agnostic via
+/// `@builtin(subgroup_size)` (SIMD32: 2 subgroups x 1 pair each; wave64: 1 subgroup x 2 pairs; SIMD16: 2 of 4 subgroups
+/// active, 1 pair each). `streams` is 1 for a plain matvec and 2 for gate+up.
 ///
 /// Activation rows (`nr <= 4`) are processed one after another with the *single-row* `item_dot1`, never as a
 /// 4-wide inlined variant: the multi-row item inlined 8x (4 weight rows x gate/up) made the compiler budget
 /// registers for the worst case and cut occupancy 4-5x on NVIDIA (fused gate/up Q4_K 116 -> 620 GB/s once removed).
 /// A multi-row call re-streams the same weights from L2 per activation row, which is cheap next to the occupancy loss.
 fn sg_body(streams: usize) -> String {
-    let rows = SG_OUT_PER_WG as usize;
+    let sgr = SG_ROWS as usize;
     let mut b = String::new();
     b.push_str(
         "
     let lanes = min(sg_size, 64u);
     let sgi = lidx / lanes;
     let nsg = 64u / lanes;
+    let row_bytes = n_blk * @BB@u;
     let total = n_blk * @IPB@u;
+    for (var pr = sgi; pr < @PAIRS@u; pr = pr + nsg) {
+        let o = o_lin + pr * @SGR@u;
+        if (o < params.n_out) {
 ",
     );
-    for r in 0..rows {
-        b.push_str(&format!(
-            "    let o{r} = o_lin + {r}u;
-    let rb{r} = @RBBASE@ + min(o{r}, params.n_out - 1u) * n_blk * @BB@u;
-"
-        ));
+    for r in 0..sgr {
+        if r == 0 {
+            b.push_str("            let rb0 = @RBBASE@ + o * row_bytes;\n");
+        } else {
+            b.push_str(&format!(
+                "            let o{r} = min(o + {r}u, params.n_out - 1u);\n            let rb{r} = @RBBASE@ + o{r} * row_bytes;\n"
+            ));
+        }
     }
-    b.push_str("    for (var rr = 0u; rr < nr; rr = rr + 1u) {\n        let xr = xo[rr];\n        let obr = ob[rr];\n");
-    for r in 0..rows {
-        b.push_str(&format!("        var a{r} = 0.0;\n"));
+    b.push_str("            for (var rr = 0u; rr < nr; rr = rr + 1u) {\n                let xr = xo[rr];\n                let obr = ob[rr];\n");
+    for r in 0..sgr {
+        b.push_str(&format!("                var a{r} = 0.0;\n"));
         if streams == 2 {
-            b.push_str(&format!("        var c{r} = 0.0;\n"));
+            b.push_str(&format!("                var c{r} = 0.0;\n"));
         }
     }
     b.push_str(
-        "        var item = sgi * lanes + lane;
-        while (item < total) {
-            let sb = item / @IPB@u;
-            let j = item % @IPB@u;
-            let xi = vec4<u32>(xr + sb * @BE4@u);
+        "                var item = lane;
+                while (item < total) {
+                    let sb = item / @IPB@u;
+                    let j = item % @IPB@u;
+                    let xi = vec4<u32>(xr + sb * @BE4@u);
+                    let sb_off = sb * @BB@u;
 ",
     );
-    for r in 0..rows {
-        b.push_str(&format!("            a{r} = a{r} + item_dot1(rb{r} + sb * @BB@u, j, xi).x;\n"));
+    for r in 0..sgr {
+        b.push_str(&format!("                    a{r} = a{r} + item_dot1(rb{r} + sb_off, j, xi).x;\n"));
         if streams == 2 {
-            b.push_str(&format!("            c{r} = c{r} + item_dot1_b(rb{r} + sb * @BB@u, j, xi).x;\n"));
+            b.push_str(&format!("                    c{r} = c{r} + item_dot1_b(rb{r} + sb_off, j, xi).x;\n"));
         }
     }
-    b.push_str("            item = item + 64u;\n        }\n");
-    for r in 0..rows {
-        b.push_str(&format!("        let t{r} = subgroupAdd(a{r});\n"));
+    b.push_str("                    item = item + lanes;\n                }\n");
+    for r in 0..sgr {
+        b.push_str(&format!("                let t{r} = subgroupAdd(a{r});\n"));
         if streams == 2 {
-            b.push_str(&format!("        let u{r} = subgroupAdd(c{r});\n"));
+            b.push_str(&format!("                let u{r} = subgroupAdd(c{r});\n"));
         }
     }
-    // Single-subgroup workgroup (wave64): no cross-subgroup step.
-    b.push_str("        if (nsg == 1u) {\n            if (lane == 0u) {\n");
-    for r in 0..rows {
+    b.push_str("                if (lane == 0u) {\n");
+    for r in 0..sgr {
         let v =
             if streams == 2 { format!("glu_act(vec4<f32>(t{r}), vec4<f32>(u{r})).x") } else { format!("t{r}@ESC@") };
-        b.push_str(&format!("                if (o{r} < params.n_out) {{ out[obr + o{r}] = {v}; }}\n"));
-    }
-    b.push_str("            }\n        } else {\n            if (lane == 0u) {\n");
-    for r in 0..rows {
-        b.push_str(&format!("                sg_part[sgi * {rows}u + {r}u] = t{r};\n"));
-        if streams == 2 {
-            b.push_str(&format!("                sg_part_u[sgi * {rows}u + {r}u] = u{r};\n"));
+        if r == 0 {
+            b.push_str(&format!("                    out[obr + o] = {v};\n"));
+        } else {
+            b.push_str(&format!("                    if (o + {r}u < params.n_out) {{ out[obr + o + {r}u] = {v}; }}\n"));
         }
     }
-    b.push_str("            }\n            workgroupBarrier();\n");
-    b.push_str(&format!("            if (lidx < {rows}u) {{\n                var acc = 0.0;\n"));
-    if streams == 2 {
-        b.push_str("                var accu = 0.0;\n");
-    }
-    b.push_str(&format!(
-        "                for (var g = 0u; g < nsg; g = g + 1u) {{\n                    acc = acc + sg_part[g * {rows}u + lidx];\n"
-    ));
-    if streams == 2 {
-        b.push_str(&format!("                    accu = accu + sg_part_u[g * {rows}u + lidx];\n"));
-    }
-    b.push_str("                }\n                let o = o_lin + lidx;\n                if (o < params.n_out) {\n");
-    if streams == 2 {
-        b.push_str("                    out[obr + o] = glu_act(vec4<f32>(acc), vec4<f32>(accu)).x;\n");
-    } else {
-        b.push_str("                    out[obr + o] = acc@ESC@;\n");
-    }
-    b.push_str("                }\n            }\n            workgroupBarrier();\n        }\n    }\n}\n");
+    b.push_str("                }\n            }\n        }\n    }\n}\n");
     b
 }
-
-/// Workgroup scratch for [`sg_body`]: one partial per (subgroup, row); at most 16 subgroups of >= 4 lanes.
-const SG_PART_DECL: &str = "\nvar<workgroup> sg_part: array<f32, 64>;\n";
-const SG_PART_U_DECL: &str = "var<workgroup> sg_part_u: array<f32, 64>;\n";
 
 const ITEM_DOT_SIG: &str = "fn item_dot(b: u32, j: u32, xi: vec4<u32>, nr: u32) -> vec4<f32> {";
 
@@ -1358,8 +1473,6 @@ fn matvec_wgsl_gen(kind: QKind, layout: Layout, reduce: Reduce) -> String {
     }
     if reduce == Reduce::Tree {
         s.push_str("\nvar<workgroup> smem: array<vec4<f32>, 64>;\n");
-    } else {
-        s.push_str(SG_PART_DECL);
     }
     s.push_str(helpers_for(kind));
     if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
@@ -1753,9 +1866,6 @@ fn glu_matvec_wgsl_gen(kind: QKind, reduce: Reduce, layout: Layout) -> String {
     }
     if reduce == Reduce::Tree {
         s.push_str("\nvar<workgroup> smem_g: array<vec4<f32>, 64>;\nvar<workgroup> smem_u: array<vec4<f32>, 64>;\n");
-    } else {
-        s.push_str(SG_PART_DECL);
-        s.push_str(SG_PART_U_DECL);
     }
     if matches!(kind, QKind::NVFP4 | QKind::MXFP4) {
         s.push_str(NVFP4_HELPERS);
@@ -1950,10 +2060,30 @@ mod tests {
                 let sg = matvec_wgsl(kind, layout, Reduce::Subgroup);
                 validate(&format!("{kind:?}/{layout:?}/subgroup"), &sg, true);
                 assert!(sg.contains("subgroupAdd") && !tree.contains("subgroupAdd"));
-                // Only the cross-subgroup join (K-split: before and after the partial-sum read) and the one-time
-                // shared-table fill may barrier.
+                assert!(!sg.contains("sg_part"), "{kind:?}/{layout:?}/subgroup must not allocate sg_part");
+                // Zero workgroup barriers in the subgroup reduction; only a one-time shared-table fill may barrier.
                 let init_barriers = usize::from(sg.contains("_init(tid"));
-                assert!(sg.matches("workgroupBarrier").count() <= 2 + init_barriers);
+                assert_eq!(sg.matches("workgroupBarrier").count(), init_barriers);
+            }
+        }
+        // GLU subgroup kernels are also zero-barrier and free of sg_part / sg_part_u.
+        for kind in ALL {
+            let glu = glu_matvec_wgsl(kind, Reduce::Subgroup);
+            validate(&format!("{kind:?}/glu/subgroup"), &glu, true);
+            assert!(glu.contains("subgroupAdd"));
+            assert!(!glu.contains("sg_part"));
+            let init_barriers = usize::from(glu.contains("_init(tid"));
+            assert_eq!(glu.matches("workgroupBarrier").count(), init_barriers);
+        }
+        // q4_moe subgroup and tree fallback kernels both validate cleanly with naga.
+        for t in [4u32, 8, 16, 32, 64] {
+            for (kg, ku) in [(QKind::Q3K, Some(QKind::Q3K)), (QKind::Q2K, Some(QKind::Q3K)), (QKind::Q4K, None)] {
+                let fb = q4_moe_decode_wgsl(kg, ku, t);
+                validate(&format!("q4_moe/{kg:?}/{ku:?}/T{t}/tree"), &fb, false);
+                assert!(!fb.contains("subgroupAdd") && !fb.contains("subgroupShuffleDown"));
+                let sg = q4_moe_decode_wgsl_with(kg, ku, t, true);
+                validate(&format!("q4_moe/{kg:?}/{ku:?}/T{t}/sg"), &sg, true);
+                assert!(sg.contains("subgroupAdd"));
             }
         }
         for ty in crate::gemm_shaders::GEMM_TYPES {

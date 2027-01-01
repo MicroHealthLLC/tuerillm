@@ -27,9 +27,21 @@ struct P {
 @group(0) @binding(2) var<storage, read> w_u32: array<u32>;
 "#;
 
+/// Generate the decode kernel with the portable tree-reduction fallback (safe on adapters without
+/// `wgpu::Features::SUBGROUP`). Use [`q4_moe_decode_wgsl_with`] to opt into the subgroup-accelerated kernel.
+#[cfg(test)]
+pub(crate) fn q4_moe_decode_wgsl(kg: QKind, ku: Option<QKind>, t: u32) -> String {
+    q4_moe_decode_wgsl_with(kg, ku, t, false)
+}
+
 /// Generate the decode kernel. `ku = Some(kind)` makes it the fused gate/up (+ SiLU * up) kernel with a second weight
 /// binding; bindings are `(params, x4, w[, w2], jobs, out)`.
-pub(crate) fn q4_moe_decode_wgsl(kg: QKind, ku: Option<QKind>, t: u32) -> String {
+///
+/// When `use_subgroups` is `true` (requires `wgpu::Features::SUBGROUP`; naga enables subgroup builtins from the device
+/// feature alone and rejects `enable subgroups;`), rows that fit within one subgroup (`T <= sg_size && sg_size % T == 0`)
+/// reduce with `subgroupAdd` (`T == sg_size`) or `subgroupShuffleDown` (`T < sg_size`) with **zero** barriers and no
+/// shared memory. Wider `T` splits across subgroups using `subgroupAdd` + a single `workgroupBarrier()`.
+pub(crate) fn q4_moe_decode_wgsl_with(kg: QKind, ku: Option<QKind>, t: u32, use_subgroups: bool) -> String {
     let (be, bb, ipb) = kg.geom();
     let mut s = String::from(HEAD);
     if ku.is_some() {
@@ -41,6 +53,8 @@ pub(crate) fn q4_moe_decode_wgsl(kg: QKind, ku: Option<QKind>, t: u32) -> String
          @group(0) @binding({}) var<storage, read_write> out: array<f32>;\n",
         jb + 1
     ));
+    // For the subgroup path, `T <= sg_size` uses registers only; `red_g`/`red_u` are only touched when `T > sg_size`
+    // (or non-power-of-2 `sg_size`).
     s.push_str("var<workgroup> red_g: array<f32, 256>;\n");
     if ku.is_some() {
         s.push_str("var<workgroup> red_u: array<f32, 256>;\n");
@@ -58,15 +72,21 @@ pub(crate) fn q4_moe_decode_wgsl(kg: QKind, ku: Option<QKind>, t: u32) -> String
         }
         None => (0, 0),
     };
-    s.push_str(
-        r#"
+    if use_subgroups {
+        s.push_str(
+            r#"
 const T: u32 = @T@u;
 const ROWS: u32 = 256u / T;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let r = lid.x / T;
-    let t = lid.x % T;
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+) {
+    let r = lidx / T;
+    let t = lidx % T;
     let o = wg.x * ROWS + r;
     let g = wg.z;
     let jb = g * 10u;
@@ -76,7 +96,29 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let n_blk = params.n_in / @BE@u;
     var ag = 0.0;
 "#,
-    );
+        );
+    } else {
+        s.push_str(
+            r#"
+const T: u32 = @T@u;
+const ROWS: u32 = 256u / T;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lidx = lid.x;
+    let r = lidx / T;
+    let t = lidx % T;
+    let o = wg.x * ROWS + r;
+    let g = wg.z;
+    let jb = g * 10u;
+    let eid = jobs[jb];
+    let xs4 = params.n_in / 4u;
+    let xo = jobs[jb + 2u] * xs4;
+    let n_blk = params.n_in / @BE@u;
+    var ag = 0.0;
+"#,
+        );
+    }
     if ku.is_some() {
         s.push_str("    var au = 0.0;\n");
     }
@@ -109,21 +151,100 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 "#,
         );
     }
-    s.push_str("    }\n    red_g[lid.x] = ag;\n");
-    if ku.is_some() {
-        s.push_str("    red_u[lid.x] = au;\n");
-    }
-    s.push_str("    workgroupBarrier();\n    for (var s: u32 = T / 2u; s > 0u; s = s >> 1u) {\n        if (t < s) {\n            red_g[lid.x] = red_g[lid.x] + red_g[lid.x + s];\n");
-    if ku.is_some() {
-        s.push_str("            red_u[lid.x] = red_u[lid.x] + red_u[lid.x + s];\n");
-    }
-    s.push_str("        }\n        workgroupBarrier();\n    }\n    if (t == 0u && o < params.n_out) {\n");
-    if ku.is_some() {
-        s.push_str("        let gv = red_g[lid.x];\n        out[jobs[jb + 6u] * params.n_out + o] = gv / (1.0 + exp(-gv)) * red_u[lid.x];\n");
+    s.push_str("    }\n");
+    let write_out = |g_var: &str, u_var: &str, indent: &str| {
+        if ku.is_some() {
+            format!("{indent}out[jobs[jb + 6u] * params.n_out + o] = {g_var} / (1.0 + exp(-{g_var})) * {u_var};\n")
+        } else {
+            format!("{indent}out[jobs[jb + 6u] * params.n_out + o] = {g_var};\n")
+        }
+    };
+    if use_subgroups {
+        s.push_str("    let lanes = min(sg_size, 256u);\n");
+        s.push_str("    if (T <= lanes && (lanes % T) == 0u) {\n");
+        s.push_str("        if (T == lanes) {\n");
+        s.push_str("            ag = subgroupAdd(ag);\n");
+        if ku.is_some() {
+            s.push_str("            au = subgroupAdd(au);\n");
+        }
+        s.push_str("        } else {\n");
+        s.push_str("            var delta: u32 = T / 2u;\n");
+        s.push_str("            while (delta > 0u) {\n");
+        s.push_str("                ag = ag + subgroupShuffleDown(ag, delta);\n");
+        if ku.is_some() {
+            s.push_str("                au = au + subgroupShuffleDown(au, delta);\n");
+        }
+        s.push_str("                delta = delta >> 1u;\n");
+        s.push_str("            }\n");
+        s.push_str("        }\n");
+        s.push_str("        if (t == 0u && o < params.n_out) {\n");
+        s.push_str(&write_out("ag", "au", "            "));
+        s.push_str("        }\n");
+        s.push_str("    } else if (T > lanes && (T % lanes) == 0u) {\n");
+        s.push_str("        let sg_ag = subgroupAdd(ag);\n");
+        if ku.is_some() {
+            s.push_str("        let sg_au = subgroupAdd(au);\n");
+        }
+        s.push_str("        let sgi = lidx / lanes;\n");
+        s.push_str("        if (lane == 0u) {\n");
+        s.push_str("            red_g[sgi] = sg_ag;\n");
+        if ku.is_some() {
+            s.push_str("            red_u[sgi] = sg_au;\n");
+        }
+        s.push_str("        }\n");
+        s.push_str("        workgroupBarrier();\n");
+        s.push_str("        if (t == 0u && o < params.n_out) {\n");
+        s.push_str("            let n_sg = T / lanes;\n");
+        s.push_str("            let base_sg = r * n_sg;\n");
+        s.push_str("            var sum_g = 0.0;\n");
+        if ku.is_some() {
+            s.push_str("            var sum_u = 0.0;\n");
+        }
+        s.push_str("            for (var k: u32 = 0u; k < n_sg; k = k + 1u) {\n");
+        s.push_str("                sum_g = sum_g + red_g[base_sg + k];\n");
+        if ku.is_some() {
+            s.push_str("                sum_u = sum_u + red_u[base_sg + k];\n");
+        }
+        s.push_str("            }\n");
+        s.push_str(&write_out("sum_g", "sum_u", "            "));
+        s.push_str("        }\n");
+        s.push_str("    } else {\n");
+        s.push_str("        red_g[lidx] = ag;\n");
+        if ku.is_some() {
+            s.push_str("        red_u[lidx] = au;\n");
+        }
+        s.push_str("        workgroupBarrier();\n");
+        s.push_str("        if (t == 0u && o < params.n_out) {\n");
+        s.push_str("            var sum_g = 0.0;\n");
+        if ku.is_some() {
+            s.push_str("            var sum_u = 0.0;\n");
+        }
+        s.push_str("            for (var k: u32 = 0u; k < T; k = k + 1u) {\n");
+        s.push_str("                sum_g = sum_g + red_g[lidx + k];\n");
+        if ku.is_some() {
+            s.push_str("                sum_u = sum_u + red_u[lidx + k];\n");
+        }
+        s.push_str("            }\n");
+        s.push_str(&write_out("sum_g", "sum_u", "            "));
+        s.push_str("        }\n");
+        s.push_str("    }\n}\n");
     } else {
-        s.push_str("        out[jobs[jb + 6u] * params.n_out + o] = red_g[lid.x];\n");
+        s.push_str("    red_g[lidx] = ag;\n");
+        if ku.is_some() {
+            s.push_str("    red_u[lidx] = au;\n");
+        }
+        s.push_str("    workgroupBarrier();\n    for (var s: u32 = T / 2u; s > 0u; s = s >> 1u) {\n        if (t < s) {\n            red_g[lidx] = red_g[lidx] + red_g[lidx + s];\n");
+        if ku.is_some() {
+            s.push_str("            red_u[lidx] = red_u[lidx] + red_u[lidx + s];\n");
+        }
+        s.push_str("        }\n        workgroupBarrier();\n    }\n    if (t == 0u && o < params.n_out) {\n");
+        if ku.is_some() {
+            s.push_str("        let gv = red_g[lidx];\n        out[jobs[jb + 6u] * params.n_out + o] = gv / (1.0 + exp(-gv)) * red_u[lidx];\n");
+        } else {
+            s.push_str("        out[jobs[jb + 6u] * params.n_out + o] = red_g[lidx];\n");
+        }
+        s.push_str("    }\n}\n");
     }
-    s.push_str("    }\n}\n");
     s.replace("@T@", &t.to_string())
         .replace("@BE4@", &(be / 4).to_string())
         .replace("@BE@", &be.to_string())

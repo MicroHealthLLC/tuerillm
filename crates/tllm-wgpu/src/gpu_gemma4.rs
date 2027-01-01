@@ -145,7 +145,7 @@ struct G4Pipes {
 }
 
 impl G4Pipes {
-    fn new(device: &wgpu::Device, need_512: bool) -> Self {
+    fn new(device: &wgpu::Device, need_512: bool, use_subgroups: bool) -> Self {
         // `spec`: one bool per storage binding (`true` = read-only); binding 0 is the uniform block.
         let layout = |label: &str, spec: &[bool]| {
             let mut entries = vec![wgpu::BindGroupLayoutEntry {
@@ -201,8 +201,15 @@ impl G4Pipes {
         let l_add_rms2 = layout("g4-add-rms2", &[f, t, t, t, t, t, f]);
         // The 512-wide prefill kernel shares the (q, k, v ro; out rw) layout of the stock prefill attention.
         let l_p512 = layout("g4-prefill512", &[t, t, t, f]);
+        let qkv_sg;
+        let qkv_src: &str = if use_subgroups {
+            qkv_sg = g4_qkv_sg_wgsl();
+            &qkv_sg
+        } else {
+            G4_QKV_WGSL
+        };
         Self {
-            qkv: make("g4-qkv", G4_QKV_WGSL, &l_qkv),
+            qkv: make("g4-qkv", qkv_src, &l_qkv),
             attn_split: make("g4-attn-split", G4_ATTN_SPLIT_WGSL, &l_attn_split),
             attn_combine: make("g4-attn-combine", G4_ATTN_COMBINE_WGSL, &l_attn_combine),
             ple_gate: make("g4-ple-gate", G4_PLE_GATE_WGSL, &l_ple_gate),
@@ -568,7 +575,7 @@ impl Gemma4GpuDecoder {
             dims,
             base: Pipes::new(device),
             fused: FusedPipes::new(device, &accel.pipelines),
-            gp: G4Pipes::new(device, need_512),
+            gp: G4Pipes::new(device, need_512, accel.pipelines.sg.is_some()),
             layers,
             out_norm: fb("g4_out_norm", &desc.output_norm),
             ple_norm: fb("g4_ple_norm", &desc.ple_proj_norm),
@@ -1302,6 +1309,7 @@ impl Gb<'_, '_> {
             self.add(&s.ple_in, &s.ple_raw, m * n_layers * n_ple)?;
         }
         self.rms(&s.x, &d.layers[0].attn_norm, &s.xn, m, n, desc.eps)?;
+        let every = crate::gpu_decode::submit_every(self.r.device);
         for (il, l) in desc.layers.iter().enumerate() {
             let lb = &d.layers[il];
             self.matmul(&l.wq, &s.xn, &s.q, m)?;
@@ -1330,7 +1338,6 @@ impl Gb<'_, '_> {
             });
             if let (Some(p), Some(post)) = (&l.ple, &lb.ple_post) {
                 if self.ple_fused(il, p, post, &lb.post_ffn, l.out_scale, next)? {
-                    let every = crate::gpu_decode::submit_every();
                     if m == 1 && every > 0 && (il + 1) % every == 0 && il + 1 < n_layers {
                         self.r.flush_submit();
                     }
@@ -1362,7 +1369,6 @@ impl Gb<'_, '_> {
             } else {
                 self.add_rms(&s.x, &s.f, &lb.post_ffn, l.out_scale, next)?;
             }
-            let every = crate::gpu_decode::submit_every();
             if m == 1 && every > 0 && (il + 1) % every == 0 && il + 1 < n_layers {
                 self.r.flush_submit();
             }

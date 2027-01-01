@@ -31,7 +31,7 @@ use crate::gpu_inkling::{ink_route_fused_wgsl, INK_GROUP_JOBS_WGSL};
 use crate::gpu_qwen4_rec::{skip_set, BgCache, Q4Rec};
 use crate::gpu_qwen4_shaders::*;
 use crate::gpu_sample::{GpuSampler, SampleReq};
-use crate::kquant_shaders::{q4_moe_decode_wgsl, QKind};
+use crate::kquant_shaders::{q4_moe_decode_wgsl_with, QKind};
 use crate::moe_shaders::{MoeCombineParams, MoeRouteParams, MulMatIdParams, MOE_JOB_STRIDE};
 use crate::shaders::{tiled_workgroups, ElemParams, MatvecParams};
 use crate::tile_gemm::TileRec;
@@ -974,7 +974,9 @@ impl Qwen4GpuDecoder {
                             device,
                             wgpu::ShaderModuleDescriptor {
                                 label: Some("q4-moe"),
-                                source: wgpu::ShaderSource::Wgsl(q4_moe_decode_wgsl(ka, kb, t).into()),
+                                source: wgpu::ShaderSource::Wgsl(
+                                    q4_moe_decode_wgsl_with(ka, kb, t, accel.pipelines.sg.is_some()).into(),
+                                ),
                             },
                         );
                         let lay = if kb.is_some() { &l_moe2 } else { &l_moe1 };
@@ -1030,13 +1032,16 @@ impl Qwen4GpuDecoder {
             bg_cache: std::cell::RefCell::new(HashMap::new()),
             skip: std::cell::OnceCell::new(),
             no_q8mv: std::env::var_os("TLLM_Q4_NO_Q8MV").is_some(),
-            flush_every: std::env::var("TLLM_Q4_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(8, |v| {
-                if v == 0 {
-                    usize::MAX
-                } else {
-                    v
-                }
-            }),
+            flush_every: std::env::var("TLLM_Q4_FLUSH").ok().and_then(|v| v.parse::<usize>().ok()).map_or_else(
+                || if crate::metal_mem::recommended_working_set(device).is_some() { usize::MAX } else { 8 },
+                |v| {
+                    if v == 0 {
+                        usize::MAX
+                    } else {
+                        v
+                    }
+                },
+            ),
             desc,
         })
     }
@@ -2404,7 +2409,7 @@ impl<'a, 'r> Gb<'a, 'r> {
             self.hc_mix(&l.ffn_hc, &lb.ffn_hc, Some(&s.blk), 0, m)?;
             self.moe(il, &l.moe, lb)?;
             pending = Some(&s.moe_out);
-            if il + 1 < desc.layers.len() && (il == 1 || (il + 1) % d.flush_every == 0) {
+            if d.flush_every != usize::MAX && il + 1 < desc.layers.len() && (il == 1 || (il + 1) % d.flush_every == 0) {
                 self.flush();
             }
         }

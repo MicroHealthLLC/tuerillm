@@ -27,10 +27,19 @@ pub(crate) mod dory2_test;
 mod gemma4;
 #[cfg(test)]
 pub(crate) mod gemma4_test;
+mod glm5;
+#[cfg(test)]
+pub(crate) use glm5::tests as glm5_test;
+mod hy4;
+#[cfg(test)]
+pub(crate) use hy4::tests as hy4_test;
 mod inkling2;
 mod ling;
 #[cfg(test)]
 pub(crate) mod ling_test;
+mod minimax_m3;
+#[cfg(test)]
+pub(crate) use minimax_m3::tests as minimax_m3_test;
 pub(crate) mod mimo2;
 #[cfg(test)]
 pub(crate) mod mimo2_test;
@@ -50,9 +59,15 @@ pub(crate) use deepseek41::{ds_rope_freqs, DsDesc};
 pub use deepseek41_synth::build_synthetic_deepseek41_gguf;
 pub(crate) use dory2::Dory2Model;
 pub(crate) use gemma4::{G4PleDesc, Gemma4Desc};
+pub(crate) use glm5::{Glm5Desc, Glm5FfnDesc, Glm5MixDesc, Glm5QDesc};
+pub(crate) use hy4::{
+    hy4_rope_freqs, Hy4AttnOutDesc, Hy4Desc, Hy4FfnDesc, Hy4GroupedOutADesc, Hy4HcDesc, Hy4HcHeadDesc, Hy4HcKind,
+    HY_V4_FLASH_ENGRAM_EPS,
+};
 pub use inkling2::{build_synthetic_inkling2_loop_gguf, build_synthetic_inkling2_nvfp4_gguf};
 pub(crate) use inkling2::{InkDesc, InkLayerDesc, InkLoopDesc, InkWRef};
 pub(crate) use ling::{LingDesc, LingFfnDesc, LingMixDesc, LingQDesc};
+pub(crate) use minimax_m3::{MmDesc, MmFfnDesc};
 pub(crate) use nemo_desc::{NemoDesc, NemoFfnDesc, NemoGdpDesc, NemoIdxDesc, NemoMixDesc, NemoMoeDesc, HC_FLOATS};
 pub(crate) use qwen4::{Q4Desc, Q4Hc, Q4Layer, Q4Mix, Q4Moe, Q4Ple};
 
@@ -1341,6 +1356,10 @@ pub struct CpuGgufBackend {
     nemochonk: Option<nemochonk::NemoModel>,
     /// Ling-3.2-Air (`bailingmoe3`): Kimi-Delta-Attention + absorbed MLA + group-limited MoE.
     ling: Option<ling::LingModel>,
+    /// MiniMax-M3.1-Flash (`minimax-m3`): dense GQA (phase 1) + SwiGLU-OAI + dense/MoE FFN.
+    minimax_m3: Option<minimax_m3::MiniMaxM3Model>,
+    glm5: Option<glm5::Glm5Model>,
+    hy4: Option<hy4::Hy4Model>,
     /// Dory2.0 loop machinery; `layers` stay physical while `kv_dims` / `initial_recurrent` / `SeqState` are per *virtual* layer.
     dory2: Option<Dory2Model>,
     /// Per-sequence Dory2 loop count `K`.
@@ -1493,6 +1512,32 @@ impl CpuGgufBackend {
             ling_model = Some(m);
         }
 
+        let mut minimax_m3_model = None;
+        if cfg.family == Family::MiniMaxM3 {
+            let m = minimax_m3::MiniMaxM3Model::load(&gguf, &cfg, &plan, &mut next_bank_id, defer_ram)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = vec![None; cfg.n_layers];
+            minimax_m3_model = Some(m);
+        }
+
+        let mut glm5_model = None;
+        if cfg.family == Family::Glm5 {
+            let m = glm5::Glm5Model::load(&gguf, &cfg, &plan, &mut next_bank_id, defer_ram)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = m.initial.clone();
+            has_recurrent = true;
+            snapshot_bytes = m.snapshot_bytes;
+            glm5_model = Some(m);
+        }
+
+        let mut hy4_model = None;
+        if cfg.family == Family::Hy4 {
+            let m = hy4::Hy4Model::load(&gguf, &cfg, &plan, &mut next_bank_id, defer_ram)?;
+            kv_dims = m.kv_dims.clone();
+            initial_recurrent = vec![None; cfg.n_layers];
+            hy4_model = Some(m);
+        }
+
         for i in 0..if inkling2_model.is_some()
             || dory2_model.is_some()
             || qwen4_model.is_some()
@@ -1500,6 +1545,9 @@ impl CpuGgufBackend {
             || nemo_model.is_some()
             || ling_model.is_some()
             || gemma4_model.is_some()
+            || minimax_m3_model.is_some()
+            || glm5_model.is_some()
+            || hy4_model.is_some()
         {
             0
         } else {
@@ -1708,7 +1756,10 @@ impl CpuGgufBackend {
                 | Family::NemoChonk
                 | Family::Ling
                 | Family::DeepSeek41
-                | Family::Gemma4 => (
+                | Family::Gemma4
+                | Family::MiniMaxM3
+                | Family::Glm5
+                | Family::Hy4 => (
                     None,
                     None,
                     load_opt_f32_vec(&gguf, &format!("{p}.ffn_norm.weight"))?,
@@ -1808,7 +1859,10 @@ impl CpuGgufBackend {
                 | Family::NemoChonk
                 | Family::Ling
                 | Family::DeepSeek41
-                | Family::Gemma4 => (None, None),
+                | Family::Gemma4
+                | Family::MiniMaxM3
+                | Family::Glm5
+                | Family::Hy4 => (None, None),
                 Family::MuseGlimmer | Family::Ripple | Family::Generic | Family::Mimo2 => {
                     let w = load_opt_f32_vec(&gguf, &format!("{p}.post_ffw_norm.weight"))?
                         .or(load_opt_f32_vec(&gguf, &format!("{p}.ffn_post_norm.weight"))?)
@@ -1873,6 +1927,9 @@ impl CpuGgufBackend {
             dsv41: dsv41_model,
             nemochonk: nemo_model,
             ling: ling_model,
+            minimax_m3: minimax_m3_model,
+            glm5: glm5_model,
+            hy4: hy4_model,
             dory2: dory2_model,
             seq_loops: HashMap::new(),
             has_vres,
@@ -1974,6 +2031,9 @@ impl CpuGgufBackend {
         }
         self.kv_caches.remove(&seq);
         self.seq_loops.remove(&seq);
+        if let Some(m) = self.hy4.as_mut() {
+            m.free_hist(seq);
+        }
         if let Some(q) = self.qwen4.as_mut() {
             q.free_seq(seq);
         }
@@ -2836,6 +2896,15 @@ impl CpuGgufBackend {
         if self.ling.is_some() {
             return self.forward_ling(it, accel, all_logits);
         }
+        if self.minimax_m3.is_some() {
+            return self.forward_minimax_m3(it, accel, all_logits);
+        }
+        if self.glm5.is_some() {
+            return self.forward_glm5(it, accel, all_logits);
+        }
+        if self.hy4.is_some() {
+            return self.forward_hy4(it, accel, all_logits);
+        }
         if self.gemma4.is_some() {
             return self.forward_gemma4(it, accel, all_logits);
         }
@@ -3364,6 +3433,9 @@ impl Backend for CpuGgufBackend {
         }
         if let Some(cache) = self.kv_caches.get_mut(&seq) {
             cache.truncate(new_computed_len, &self.kv_dims, self.has_recurrent, &self.initial_recurrent);
+        }
+        if let Some(m) = self.hy4.as_mut() {
+            m.truncate_hist(seq, new_computed_len);
         }
     }
 

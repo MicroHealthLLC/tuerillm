@@ -163,16 +163,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     for (var r: u32 = tid; r < p.lat; r = r + 256u) {
         cache[dst + r] = kva[src + r] * inv * w[r];
     }
-    for (var i: u32 = tid; i < p.half; i = i + 256u) {
-        var a = 2u * i;
-        var b = 2u * i + 1u;
-        if (p.neox != 0u) { a = i; b = i + p.half; }
-        let c = cs[(p.pos0 + t) * p.half + i];
-        let s = sn[(p.pos0 + t) * p.half + i];
-        let x0 = kva[src + p.lat + a];
-        let x1 = kva[src + p.lat + b];
-        cache[dst + p.lat + a] = x0 * c - x1 * s;
-        cache[dst + p.lat + b] = x0 * s + x1 * c;
+    if (p.half != 0u) {
+        for (var i: u32 = tid; i < p.half; i = i + 256u) {
+            var a = 2u * i;
+            var b = 2u * i + 1u;
+            if (p.neox != 0u) { a = i; b = i + p.half; }
+            let c = cs[(p.pos0 + t) * p.half + i];
+            let s = sn[(p.pos0 + t) * p.half + i];
+            let x0 = kva[src + p.lat + a];
+            let x1 = kva[src + p.lat + b];
+            cache[dst + p.lat + a] = x0 * c - x1 * s;
+            cache[dst + p.lat + b] = x0 * s + x1 * c;
+        }
     }
 }
 "#;
@@ -209,16 +211,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         qabs[dst + r] = acc;
     }
-    for (var i: u32 = tid; i < p.half; i = i + 256u) {
-        var a = 2u * i;
-        var b = 2u * i + 1u;
-        if (p.neox != 0u) { a = i; b = i + p.half; }
-        let c = cs[(p.pos0 + t) * p.half + i];
-        let s = sn[(p.pos0 + t) * p.half + i];
-        let x0 = q[src + p.nope + a];
-        let x1 = q[src + p.nope + b];
-        qabs[dst + p.lat + a] = x0 * c - x1 * s;
-        qabs[dst + p.lat + b] = x0 * s + x1 * c;
+    if (p.half != 0u) {
+        for (var i: u32 = tid; i < p.half; i = i + 256u) {
+            var a = 2u * i;
+            var b = 2u * i + 1u;
+            if (p.neox != 0u) { a = i; b = i + p.half; }
+            let c = cs[(p.pos0 + t) * p.half + i];
+            let s = sn[(p.pos0 + t) * p.half + i];
+            let x0 = q[src + p.nope + a];
+            let x1 = q[src + p.nope + b];
+            qabs[dst + p.lat + a] = x0 * c - x1 * s;
+            qabs[dst + p.lat + b] = x0 * s + x1 * c;
+        }
     }
 }
 "#;
@@ -310,10 +314,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 }
 "#;
 
-/// MLA value expansion + head gate: `ctx[t][h][d] = sigmoid(gate[t][h]) * sum_r v_b[h][d][r] * olat[t][h][r]`.
+/// MLA value expansion + optional head gate:
+/// - `p.no_gate == 0u` (Ling default): `ctx[t][h][d] = sigmoid(gate[t][h]) * sum_r v_b[h][d][r] * olat[t][h][r]`.
+/// - `p.no_gate != 0u` (No-gate MLA): `ctx[t][h][d] = sum_r v_b[h][d][r] * olat[t][h][r]` without reading `gate`.
+///
 /// One workgroup per `(token, head)`; `v_b` is `[head][v][lat]`.
 pub const LING_MLA_VB_WGSL: &str = r#"
-struct P { nh: u32, lat: u32, vh: u32, p3: u32 };
+struct P { nh: u32, lat: u32, vh: u32, no_gate: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> olat: array<f32>;
 @group(0) @binding(2) var<storage, read> vb: array<f32>;
@@ -331,7 +338,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         so[r] = olat[ob + r];
     }
     workgroupBarrier();
-    let g = 1.0 / (1.0 + exp(-gate[t * p.nh + h]));
+    var g = 1.0;
+    if (p.no_gate == 0u) {
+        g = 1.0 / (1.0 + exp(-gate[t * p.nh + h]));
+    }
     for (var d: u32 = tid; d < p.vh; d = d + 256u) {
         let row = (h * p.vh + d) * p.lat;
         var acc = 0.0;

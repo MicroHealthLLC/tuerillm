@@ -114,6 +114,25 @@ fn main(
 }
 "#;
 
+pub(crate) fn g4_qkv_sg_wgsl() -> String {
+    let mut s = G4_QKV_WGSL.to_string();
+    for (from, to) in [
+        ("var<workgroup> red: array<f32, 128>;", "var<workgroup> red: array<f32, 32>;"),
+        (
+            "    @builtin(local_invocation_id) lid: vec3<u32>,\n)",
+            "    @builtin(local_invocation_id) lid: vec3<u32>,\n    @builtin(subgroup_size) sg_size: u32,\n    @builtin(subgroup_invocation_id) lane: u32,\n)",
+        ),
+        (
+            "    red[tid] = ss;\n    workgroupBarrier();\n    var s: u32 = 64u;\n    while (s > 0u) {\n        if (tid < s) {\n            red[tid] = red[tid] + red[tid + s];\n        }\n        workgroupBarrier();\n        s = s >> 1u;\n    }\n    let inv = inverseSqrt(red[0] / f32(hd) + params.eps);",
+            "    let sg_sum = subgroupAdd(ss);\n    if (lane == 0u) {\n        red[tid / sg_size] = sg_sum;\n    }\n    workgroupBarrier();\n    var tot: f32 = 0.0;\n    let n_sg = (128u + sg_size - 1u) / sg_size;\n    for (var k: u32 = 0u; k < n_sg; k = k + 1u) {\n        tot = tot + red[k];\n    }\n    let inv = inverseSqrt(tot / f32(hd) + params.eps);",
+        ),
+    ] {
+        assert!(s.contains(from), "G4_QKV_WGSL template changed: {from}");
+        s = s.replace(from, to);
+    }
+    s
+}
+
 /// Split-KV decode attention for head sizes up to 512 (one workgroup per `(query head, split)`; online softmax over
 /// blocks of 128 positions). `K` is read as `vec4`s (8 lanes per cached position), thread `t < hd / 4` owns the four
 /// output dims `4t..4t+4` (one `vec4` load of `V` per position). With `direct != 0` it writes the final output,
@@ -708,4 +727,29 @@ pub(crate) fn g4_attn_prefill_512_wgsl() -> String {
         s = s.replace(from, to);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(name: &str, src: &str, subgroups: bool) {
+        let m = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let mut v = if subgroups {
+            let mut v =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SUBGROUP);
+            v.subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+                .subgroup_operations(naga::valid::SubgroupOperationSet::all());
+            v
+        } else {
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        };
+        v.validate(&m).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+
+    #[test]
+    fn g4_qkv_variants_validate() {
+        validate("g4-qkv", G4_QKV_WGSL, false);
+        validate("g4-qkv-sg", &g4_qkv_sg_wgsl(), true);
+    }
 }

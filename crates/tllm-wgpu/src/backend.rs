@@ -22,8 +22,11 @@ use crate::gpu_decode::GpuDecoder;
 use crate::gpu_decode::NemoGpuDecoder;
 use crate::gpu_dsv4::DsGpuDecoder;
 use crate::gpu_gemma4::Gemma4GpuDecoder;
+use crate::gpu_glm5::Glm5GpuDecoder;
+use crate::gpu_hy4::Hy4GpuDecoder;
 use crate::gpu_inkling::InklingGpuDecoder;
 use crate::gpu_ling::LingGpuDecoder;
+use crate::gpu_minimax_m3::MiniMaxM3GpuDecoder;
 use crate::gpu_qwen4::Qwen4GpuDecoder;
 use crate::gpu_sample::SampleReq;
 use crate::metal_mem::{upload_weight, Backing};
@@ -943,6 +946,12 @@ pub struct WgpuBackend {
     pub(crate) nemo_decoder: Option<NemoGpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Ling-3.2-Air (`bailingmoe3`).
     pub(crate) ling_decoder: Option<LingGpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for MiniMax-M3.1-Flash (`minimax-m3`).
+    pub(crate) mm_decoder: Option<MiniMaxM3GpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for GLM-5.3-Flash (`glm5-next`).
+    pub(crate) glm5_decoder: Option<Glm5GpuDecoder>,
+    /// GPU-resident single-command-buffer forward graph for Tencent Hy4.1-Flash (`hy_v4_flash`).
+    pub(crate) hy4_decoder: Option<Hy4GpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Gemma 4 (`gemma4`).
     pub(crate) g4_decoder: Option<Gemma4GpuDecoder>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
@@ -1034,7 +1043,13 @@ impl WgpuBackend {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
         } else if let Some(d) = &self.ds_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
-        } else if self.q4_decoder.is_some() || self.nemo_decoder.is_some() || self.g4_decoder.is_some() {
+        } else if self.q4_decoder.is_some()
+            || self.nemo_decoder.is_some()
+            || self.g4_decoder.is_some()
+            || self.mm_decoder.is_some()
+            || self.glm5_decoder.is_some()
+            || self.hy4_decoder.is_some()
+        {
             format!("GPU graph{mapped}")
         } else if let Some(d) = &self.ink_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
@@ -1560,7 +1575,7 @@ impl WgpuBackend {
         // madvise(WILLNEED) the dense trunk (not the routed experts) so the first token does not page it in
         // 16 KiB at a time; the experts page in on demand, exactly like llama.cpp's mmap path.
         if let Some(fv) = file_views.as_ref().filter(|f| f.no_copy) {
-            let mut left = 4u64 << 30;
+            let mut left = if is_uma { uma_usable } else { 4u64 << 30 };
             for t in gguf.tensors.iter().filter(|t| !t.name.contains("_exps") && fv.tensor(t).is_some()) {
                 if t.n_bytes() as u64 > left {
                     break;
@@ -1627,6 +1642,18 @@ impl WgpuBackend {
         if g4_decoder.is_some() {
             tracing::info!("Gemma4 GPU-resident graph enabled (decode, prefill, verify)");
         }
+        let mm_decoder = MiniMaxM3GpuDecoder::new(&inner, &accel);
+        if mm_decoder.is_some() {
+            tracing::info!("MiniMax-M3 GPU-resident graph enabled (decode, prefill, verify)");
+        }
+        let glm5_decoder = Glm5GpuDecoder::new(&inner, &accel);
+        if glm5_decoder.is_some() {
+            tracing::info!("GLM-5 GPU-resident graph enabled (decode, prefill, verify)");
+        }
+        let hy4_decoder = Hy4GpuDecoder::new(&inner, &accel);
+        if hy4_decoder.is_some() {
+            tracing::info!("Hy4.1 GPU-resident graph enabled (decode, prefill, verify)");
+        }
         let mut gpu_note = String::new();
         // The self-check runs a CPU reference forward, which would page a whole larger-than-RAM file in.
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
@@ -1637,6 +1664,9 @@ impl WgpuBackend {
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
             && g4_decoder.is_none()
+            && mm_decoder.is_none()
+            && glm5_decoder.is_none()
+            && hy4_decoder.is_none()
         {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
         }
@@ -1648,6 +1678,9 @@ impl WgpuBackend {
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
             && g4_decoder.is_none()
+            && mm_decoder.is_none()
+            && glm5_decoder.is_none()
+            && hy4_decoder.is_none()
         {
             // No GPU graph: the CPU path keeps its RAM-tier experts after all.
             inner.fill_ram_experts()?;
@@ -1659,6 +1692,9 @@ impl WgpuBackend {
             && nemo_decoder.is_none()
             && ling_decoder.is_none()
             && g4_decoder.is_none()
+            && mm_decoder.is_none()
+            && glm5_decoder.is_none()
+            && hy4_decoder.is_none()
             && gpu_note.is_empty()
         {
             let why = crate::gpu_decode::reject_reason();
@@ -1680,6 +1716,9 @@ impl WgpuBackend {
             ds_decoder,
             nemo_decoder,
             ling_decoder,
+            mm_decoder,
+            glm5_decoder,
+            hy4_decoder,
             g4_decoder,
             drafter: None,
             loop_draft: None,
@@ -1790,6 +1829,9 @@ impl WgpuBackend {
             || self.q4_decoder.is_some()
             || self.nemo_decoder.is_some()
             || self.ling_decoder.is_some()
+            || self.mm_decoder.is_some()
+            || self.glm5_decoder.is_some()
+            || self.hy4_decoder.is_some()
             || self.ds_decoder.is_some()
             || self.g4_decoder.is_some()
     }
@@ -1804,6 +1846,9 @@ impl WgpuBackend {
                 || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.ling_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.mm_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.glm5_decoder.as_ref().is_some_and(|d| d.can_sample())
+                || self.hy4_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.g4_decoder.as_ref().is_some_and(|d| d.can_sample()))
     }
 
@@ -1814,6 +1859,12 @@ impl WgpuBackend {
         } else if let Some(d) = self.nemo_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.ling_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.mm_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.glm5_decoder.as_mut() {
+            d.set_sample_request(Some(req));
+        } else if let Some(d) = self.hy4_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.q4_decoder.as_mut() {
             d.set_sample_request(Some(req));
@@ -1830,6 +1881,12 @@ impl WgpuBackend {
         } else if let Some(d) = self.nemo_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.ling_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.mm_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.glm5_decoder.as_mut() {
+            d.take_sample_result()
+        } else if let Some(d) = self.hy4_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.q4_decoder.as_mut() {
             d.take_sample_result()
@@ -1848,6 +1905,12 @@ impl WgpuBackend {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.ling_decoder.as_ref() {
             d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.mm_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.glm5_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
+        } else if let Some(d) = self.hy4_decoder.as_ref() {
+            d.read_logits_row(&self.accel)
         } else if let Some(d) = self.q4_decoder.as_ref() {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.ink_decoder.as_ref() {
@@ -1860,6 +1923,21 @@ impl WgpuBackend {
     /// Whether the Ling GPU-resident graph is active.
     pub fn ling_decode_active(&self) -> bool {
         self.ling_decoder.is_some()
+    }
+
+    /// Whether the MiniMax-M3 GPU-resident graph is active.
+    pub fn minimax_m3_decode_active(&self) -> bool {
+        self.mm_decoder.is_some()
+    }
+
+    /// Whether the GLM-5 GPU-resident graph is active.
+    pub fn glm5_decode_active(&self) -> bool {
+        self.glm5_decoder.is_some()
+    }
+
+    /// Whether the Hy4.1 GPU-resident graph is active.
+    pub fn hy4_decode_active(&self) -> bool {
+        self.hy4_decoder.is_some()
     }
 
     /// Whether the DeepSeek-V4.1 GPU graph is active.
@@ -1984,6 +2062,15 @@ impl WgpuBackend {
         if let Some(d) = self.ling_decoder.as_mut() {
             d.free_seq(seq);
         }
+        if let Some(d) = self.mm_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.glm5_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.hy4_decoder.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(d) = self.g4_decoder.as_mut() {
             d.free_seq(seq);
         }
@@ -2048,6 +2135,51 @@ impl WgpuBackend {
         if let Some(dec) = self.ling_decoder.as_mut() {
             if !it.tokens.is_empty() {
                 // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.mm_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU copy of the KV cache is authoritative: there is no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.glm5_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU copy of the KV / recurrent state is authoritative: there is no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    &self.accel,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                    &it.embed_overrides,
+                );
+            }
+        }
+        if let Some(dec) = self.hy4_decoder.as_mut() {
+            if !it.tokens.is_empty() {
+                // The GPU copy of the KV cache is authoritative: there is no per-op fallback.
                 return dec.forward_tokens(
                     &mut self.inner,
                     &self.accel,
@@ -2198,6 +2330,9 @@ impl Backend for WgpuBackend {
                     || self.q4_decoder.is_some()
                     || self.nemo_decoder.is_some()
                     || self.ling_decoder.is_some()
+                    || self.mm_decoder.is_some()
+                    || self.glm5_decoder.is_some()
+                    || self.hy4_decoder.is_some()
                     || self.g4_decoder.is_some()
                     || self.decoder.as_ref().is_some_and(|d| d.can_continue(it.seq, it.start_pos)));
             if !eligible {
@@ -2300,6 +2435,15 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.ling_decoder.as_mut() {
             d.truncate_seq(&self.accel, seq, new_computed_len);
         }
+        if let Some(d) = self.mm_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
+        if let Some(d) = self.glm5_decoder.as_mut() {
+            d.truncate_seq(&self.accel, seq, new_computed_len);
+        }
+        if let Some(d) = self.hy4_decoder.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(d) = self.g4_decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
@@ -2331,6 +2475,15 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.ling_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.mm_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.glm5_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        if let Some(d) = self.hy4_decoder.as_mut() {
             d.free_seq(seq);
         }
         if let Some(d) = self.g4_decoder.as_mut() {
