@@ -14,10 +14,25 @@
  *       5 = IQ2_XXS (4.3125 bpw, 1-scale k=32, LUT {-43,-25,-8,8,25,43}, 0.125x in d)
  *       6 = IQ2_XS  (4.3125 bpw, per-16 scale, k=16 split, LUT, 0.125x in d)
  *       7 = IQ2_S   (4.3125 bpw, per-16 scale, k=16 split, LUT, 0.125x in d)
+ *       8 = Q2_K    (2.625 bpw, 84 B / 256 wt exact raw GGUF, q2 + per-16 sc/min)
+ *       9 = Q3_K    (3.4375 bpw, 110 B / 256 wt exact raw GGUF, q2+hm via hm4^0xFu)
+ *      10 = Q5_K    (5.5 bpw, 176 B / 256 wt exact raw GGUF, q5 + 6-bit sc/min)
+ *      11 = Q6_K    (6.5625 bpw, 210 B / 256 wt exact raw GGUF, q6-32 + per-16 i8 sc)
+ *      12 = Q4_0    (4.5 bpw, 18 B / 32 wt exact raw GGUF, q4-8)
+ *      13 = IQ4_NL  (4.5 bpw, 18 B / 32 wt exact raw GGUF, IQ4NL LUT16)
+ *      14 = IQ1_S   (3.3125 bpw, 3-plane p0=MAG|SGN, p1=SC, p2=D, {-9,-7,-1,+1,+7,+9})
+ *      15 = MXFP4   (4.25 bpw, 17 B / 32 wt exact raw GGUF, E8M0*0.5 + 2*E2M1 LUT16)
+ *      16 = NVFP4   (4.50 bpw, 36 B / 64 wt exact raw layout, UE4M3*0.5 + 2*E2M1 LUT16)
+ *      17 = FP8     (1.000x exact raw E4M3FN bytes + optional row_scale; branchless f16/f32)
  *   - Paths:
  *       `-DTLLM_INT8=1`                      -> `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) GEMV
  *       `-DTLLM_INT8=1 -DTLLM_USE_COOP_MAT=1`-> `GL_KHR_cooperative_matrix` INT8 `16x16x16` MMA
  *       `-DTLLM_INT8=1 -DTLLM_MOE_STREAM=1`  -> zero-repack expert-streaming MoE (`grid.y = n_pairs`)
+ *       `-DTLLM_INT8=1 -DTLLM_MOE_M1=1`      -> zero-sort `m=1` single-token MoE decode (`grid.y = top_k`)
+ *       `-DTLLM_INT8=1 -DTLLM_REPACK_IQ1S=1` -> `IQ1_S` raw 50 B/256 wt -> 3-plane repack
+ *       `-DTLLM_FP8=1`                       -> `FP8 (E4M3FN)` zero-atomic `m=1` GEMV
+ *       `-DTLLM_FP8=1 -DTLLM_FP8_QUANT=1`    -> per-row amax FP32 -> E4M3FN quantizer
+ *       `-DTLLM_FP8=1 -DTLLM_FP8_GEMM=1`     -> tiled GEMM (branchless E4M3FN -> f16 scaled by 2^-8)
  *
  * Legacy `TLLM-W4A16` build commands (unchanged):
  *   glslangValidator -V --target-env vulkan1.3 tllm_w4_w8.comp -o tllm_w4_w8.gemv.spv
@@ -31,8 +46,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
 #ifdef TLLM_INT8
 #extension GL_EXT_integer_dot_product : require
+#endif
+#ifdef TLLM_USE_ATOMIC_FLOAT
+#extension GL_EXT_shader_atomic_float : require
 #endif
 #ifdef TLLM_USE_COOP_MAT
 #extension GL_KHR_cooperative_matrix : require
@@ -49,6 +68,16 @@ const uint FMT_IQ4_XS  = 4u;
 const uint FMT_IQ2_XXS = 5u;
 const uint FMT_IQ2_XS  = 6u;
 const uint FMT_IQ2_S   = 7u;
+const uint FMT_Q2_K    = 8u;
+const uint FMT_Q3_K    = 9u;
+const uint FMT_Q5_K    = 10u;
+const uint FMT_Q6_K    = 11u;
+const uint FMT_Q4_0    = 12u;
+const uint FMT_IQ4_NL  = 13u;
+const uint FMT_IQ1_S   = 14u;
+const uint FMT_MXFP4   = 15u;
+const uint FMT_NVFP4   = 16u;
+const uint FMT_FP8     = 17u;
 
 const int LUT_IQ3XXS_S8[16] = int[16](-62,-52,-44,-36,-28,-20,-12,-4, 4,12,20,28,36,44,52,62);
 const int LUT_IQ4NL_S8[16]  = int[16](-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113);
@@ -61,9 +90,15 @@ layout(set = 0, binding = 2) readonly  buffer QBuf      { uint  Q[]; };       /*
 layout(set = 0, binding = 3) readonly  buffer RawQ8Buf  { uint8_t W8[]; };    /* raw Q8_0 (34 B/32 wt, zero repack) */
 layout(set = 0, binding = 4) readonly  buffer ScBuf     { uint8_t SC[]; };    /* SM (Q4_K) or SC (Q4C/IQ2*) */
 layout(set = 0, binding = 5) readonly  buffer DBuf      { float16_t D[]; };   /* DD (Q4_K: 2 f16/sb) or D (1 f16/sb) */
-#ifdef TLLM_MOE_STREAM
+#if defined(TLLM_MOE_STREAM) || defined(TLLM_MOE_M1)
 layout(set = 0, binding = 6) readonly  buffer EidBuf    { uint  eids[]; };
 layout(set = 0, binding = 7) readonly  buffer WtBuf     { float weights[]; };
+#endif
+#ifdef TLLM_REPACK_IQ1S
+layout(set = 0, binding = 6) readonly  buffer Iq1GridBuf { uint iq1_grid[]; };
+layout(set = 0, binding = 7) writeonly buffer OutMagSgn  { uint8_t out_mag_sgn[]; };
+layout(set = 0, binding = 8) writeonly buffer OutScBuf   { uint8_t out_sc[]; };
+layout(set = 0, binding = 9) writeonly buffer OutDBuf    { float16_t out_d[]; };
 #endif
 
 layout(push_constant) uniform Params {
@@ -72,9 +107,11 @@ layout(push_constant) uniform Params {
     uint N;
     uint fmt;
     uint top_k;
-    uint q_stride_u32;   /* per-expert stride in uints (Q4/Q4C/Q4_K) or bytes (Q8_0) */
+    uint q_stride_u32;   /* per-expert stride in uints (Q4/Q4C/Q4_K) or bytes (raw/IQ1_S) */
     uint sc_stride_b;    /* per-expert stride in bytes */
     uint d_stride_h;     /* per-expert stride in float16 elements */
+    uint x_per_pair;     /* MOE_M1: 0=shared token act, 1=per-slot act */
+    uint accum_out;      /* MOE_M1: 1=atomicAdd (with -DTLLM_USE_ATOMIC_FLOAT) */
 } p;
 
 int dec_i8_code(uint q) {
@@ -105,6 +142,81 @@ float ld_q8_scale(uint byte_off) {
     return float(unpackHalf2x16(bits).x);
 }
 
+uint ld_u16_w8(uint byte_off) {
+    return uint(W8[byte_off]) | (uint(W8[byte_off + 1u]) << 8);
+}
+
+uint vsub4_u8(uint a, uint b) {
+    uint m = 0x80808080u;
+    return ((a | m) - (b & 0x7F7F7F7Fu)) ^ ((a ^ ~b) & m);
+}
+
+uint byte_perm_sw(uint lo, uint hi, uint sel16) {
+    uint r = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint s = (sel16 >> (i * 4u)) & 7u;
+        uint src = (s < 4u) ? lo : hi;
+        r |= ((src >> ((s & 3u) * 8u)) & 0xFFu) << (i * 8u);
+    }
+    return r;
+}
+
+uint lut16_s8x4(uint q, uint lo0, uint lo1, uint hi0, uint hi1) {
+    uint sel = (q & 0x7u)
+             | (((q >>  8) & 0x7u) << 4)
+             | (((q >> 16) & 0x7u) << 8)
+             | (((q >> 24) & 0x7u) << 12);
+    uint a = byte_perm_sw(lo0, lo1, sel);
+    uint b = byte_perm_sw(hi0, hi1, sel);
+    uint m = ((q >> 3) & 0x01010101u) * 0xFFu;
+    return (a & ~m) | (b & m);
+}
+
+uint nvfp4_nibs_to_s8(uint q) {
+    return lut16_s8x4(q, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
+}
+
+uint iq4nl_nibs_to_s8(uint q) {
+    return lut16_s8x4(q, 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
+}
+
+uint iq2_apply_sign(uint mag, uint s4) {
+    uint m = (((s4 & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    return vsub4_u8(mag ^ m, m);
+}
+
+uint q2_4_to_u8(uint b) {
+    return (b & 3u) | (((b >> 2) & 3u) << 8) | (((b >> 4) & 3u) << 16) | (((b >> 6) & 3u) << 24);
+}
+
+/* CRITICAL: 4-bit mask fix (hm4 ^ 0xFu), NEVER (~hm4)! */
+uint q3_4_to_s8(uint b2, uint hm4) {
+    uint u = q2_4_to_u8(b2);
+    uint sub = (((hm4 ^ 0xFu) * 0x00204081u) & 0x01010101u) << 2;
+    return vsub4_u8(u, sub);
+}
+
+uint q5_hi_u8(uint h4) {
+    return (((h4 & 0xFu) * 0x00204081u) & 0x01010101u) << 4;
+}
+
+uint q6_to_s8(uint lo4, uint qh8) {
+    return vsub4_u8(lo4 | (q2_4_to_u8(qh8) << 4), 0x20202020u);
+}
+
+float e8m0_half_f32(uint e) {
+    return (e == 0u) ? (0.5 * 5.87747175e-39) : uintBitsToFloat((e - 1u) << 23);
+}
+
+float ue4m3_half_f32(uint x) {
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = (x >> 3) & 0xFu;
+    uint m = x & 7u;
+    float r = (e == 0u) ? (float(m) * (1.0 / 512.0))
+                        : (uintBitsToFloat((e + 120u) << 23) * (1.0 + float(m) * 0.125));
+    return r * 0.5;
+}
+
 float eval_group_dot(uint row, uint g, uint a_off, uint q_off_u32, uint w8_off_b, uint sc_off_b, uint d_off_h) {
     uint k_groups = p.K >> 5;
     uint k_sb     = p.K >> 8;
@@ -121,6 +233,162 @@ float eval_group_dot(uint row, uint g, uint a_off, uint q_off_u32, uint w8_off_b
             idot += dotPacked4x8EXT(ld_q8_word(bp + 2u + wi * 4u), int(act_q8[a_off + 2u + wi]));
         }
         return float(idot) * (da * dw);
+    }
+
+    if (p.fmt == FMT_Q2_K) {
+        uint half_i = ib >> 2, sh = (ib & 3u) * 2u;
+        uint blk = w8_off_b + (row * k_sb + sb) * 84u;
+        uint qp  = blk + 16u + half_i * 32u;
+        uint sm_lo = uint(W8[blk + ib * 2u]), sm_hi = uint(W8[blk + ib * 2u + 1u]);
+        float d = ld_q8_scale(blk + 80u), dmin = ld_q8_scale(blk + 82u);
+        int dot_lo = 0, dot_hi = 0, sum_lo = 0, sum_hi = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint e0 = i * 4u, b2_lo = 0u, b2_hi = 0u;
+            for (uint e = 0u; e < 4u; ++e) {
+                b2_lo |= uint((uint(W8[qp + e0 + e]) >> sh) & 3u) << (e * 2u);
+                b2_hi |= uint((uint(W8[qp + 16u + e0 + e]) >> sh) & 3u) << (e * 2u);
+            }
+            int alo = int(act_q8[a_off + 2u + i]), ahi = int(act_q8[a_off + 6u + i]);
+            dot_lo += dotPacked4x8EXT(int(q2_4_to_u8(b2_lo)), alo);
+            dot_hi += dotPacked4x8EXT(int(q2_4_to_u8(b2_hi)), ahi);
+            sum_lo += dotPacked4x8EXT(0x01010101, alo);
+            sum_hi += dotPacked4x8EXT(0x01010101, ahi);
+        }
+        float pos = float(dot_lo) * (d * float(sm_lo & 0xFu)) + float(dot_hi) * (d * float(sm_hi & 0xFu));
+        float neg = float(sum_lo) * (dmin * float(sm_lo >> 4)) + float(sum_hi) * (dmin * float(sm_hi >> 4));
+        return (pos - neg) * da;
+    }
+
+    if (p.fmt == FMT_Q3_K) {
+        uint half_i = ib >> 2, sh = (ib & 3u) * 2u, mbit = 1u << ib;
+        uint blk = w8_off_b + (row * k_sb + sb) * 110u;
+        uint qp  = blk + 32u + half_i * 32u;
+        uint sr  = blk + 96u;
+        uint a0  = uint(ld_q8_word(sr)), a1 = uint(ld_q8_word(sr + 4u)), tmp = uint(ld_q8_word(sr + 8u));
+        uint u[4] = uint[4](
+            (a0 & 0x0F0F0F0Fu) | ((tmp & 0x03030303u) << 4),
+            (a1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4),
+            ((a0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4),
+            ((a1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4)
+        );
+        uint idx0 = ib * 2u, idx1 = idx0 + 1u;
+        int sc_lo = int((u[idx0 >> 2] >> ((idx0 & 3u) * 8u)) & 0xFFu) - 32;
+        int sc_hi = int((u[idx1 >> 2] >> ((idx1 & 3u) * 8u)) & 0xFFu) - 32;
+        float d = ld_q8_scale(blk + 108u);
+        int dot_lo = 0, dot_hi = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint e0 = i * 4u, b2_lo = 0u, b2_hi = 0u, hm_lo = 0u, hm_hi = 0u;
+            for (uint e = 0u; e < 4u; ++e) {
+                b2_lo |= uint((uint(W8[qp + e0 + e]) >> sh) & 3u) << (e * 2u);
+                b2_hi |= uint((uint(W8[qp + 16u + e0 + e]) >> sh) & 3u) << (e * 2u);
+                if ((uint(W8[blk + e0 + e]) & mbit) != 0u)       hm_lo |= 1u << e;
+                if ((uint(W8[blk + 16u + e0 + e]) & mbit) != 0u) hm_hi |= 1u << e;
+            }
+            dot_lo += dotPacked4x8EXT(int(q3_4_to_s8(b2_lo, hm_lo)), int(act_q8[a_off + 2u + i]));
+            dot_hi += dotPacked4x8EXT(int(q3_4_to_s8(b2_hi, hm_hi)), int(act_q8[a_off + 6u + i]));
+        }
+        return float(dot_lo * sc_lo + dot_hi * sc_hi) * (da * d);
+    }
+
+    if (p.fmt == FMT_Q5_K) {
+        uint hbit = 1u << ib;
+        uint blk = w8_off_b + (row * k_sb + sb) * 176u;
+        float d = ld_q8_scale(blk), dmin = ld_q8_scale(blk + 2u);
+        uint sc_p = blk + 4u, sc, mn_u;
+        if (ib < 4u) { sc = uint(W8[sc_p + ib]) & 63u; mn_u = uint(W8[sc_p + ib + 4u]) & 63u; }
+        else {
+            sc   = (uint(W8[sc_p + ib + 4u]) & 0xFu) | ((uint(W8[sc_p + ib - 4u]) >> 6) << 4);
+            mn_u = (uint(W8[sc_p + ib + 4u]) >> 4)   | ((uint(W8[sc_p + ib]) >> 6) << 4);
+        }
+        uint qh = blk + 16u, qp = blk + 48u + (ib >> 1) * 32u, sft = (ib & 1u) * 4u;
+        int idot = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint e0 = i * 4u, lo4 = 0u, hi4 = 0u, hlo = 0u, hhi = 0u;
+            for (uint e = 0u; e < 4u; ++e) {
+                lo4 |= uint((uint(W8[qp + e0 + e]) >> sft) & 0xFu) << (e * 8u);
+                hi4 |= uint((uint(W8[qp + 16u + e0 + e]) >> sft) & 0xFu) << (e * 8u);
+                if ((uint(W8[qh + e0 + e]) & hbit) != 0u)       hlo |= 1u << e;
+                if ((uint(W8[qh + 16u + e0 + e]) & hbit) != 0u) hhi |= 1u << e;
+            }
+            idot += dotPacked4x8EXT(int(lo4 | q5_hi_u8(hlo)), int(act_q8[a_off + 2u + i]));
+            idot += dotPacked4x8EXT(int(hi4 | q5_hi_u8(hhi)), int(act_q8[a_off + 6u + i]));
+        }
+        return (float(idot) * (d * float(sc)) - float(sa) * (dmin * float(mn_u))) * da;
+    }
+
+    if (p.fmt == FMT_Q6_K) {
+        uint half_i = ib >> 2, sub = ib & 3u;
+        uint ql_off = half_i * 64u + ((sub & 1u) != 0u ? 32u : 0u), ql_sh = (sub >= 2u) ? 4u : 0u;
+        uint qh_off = 128u + half_i * 32u, qh_sh = sub * 2u;
+        uint blk = w8_off_b + (row * k_sb + sb) * 210u;
+        int sc_lo = int(int8_t(W8[blk + 192u + half_i * 8u + sub * 2u]));
+        int sc_hi = int(int8_t(W8[blk + 192u + half_i * 8u + sub * 2u + 1u]));
+        float d = ld_q8_scale(blk + 208u);
+        int dot_lo = 0, dot_hi = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint e0 = i * 4u, lo4 = 0u, hi4 = 0u, qhl = 0u, qhh = 0u;
+            for (uint e = 0u; e < 4u; ++e) {
+                lo4 |= uint((uint(W8[blk + ql_off + e0 + e]) >> ql_sh) & 0xFu) << (e * 8u);
+                hi4 |= uint((uint(W8[blk + ql_off + 16u + e0 + e]) >> ql_sh) & 0xFu) << (e * 8u);
+                qhl |= uint((uint(W8[blk + qh_off + e0 + e]) >> qh_sh) & 3u) << (e * 2u);
+                qhh |= uint((uint(W8[blk + qh_off + 16u + e0 + e]) >> qh_sh) & 3u) << (e * 2u);
+            }
+            dot_lo += dotPacked4x8EXT(int(q6_to_s8(lo4, qhl)), int(act_q8[a_off + 2u + i]));
+            dot_hi += dotPacked4x8EXT(int(q6_to_s8(hi4, qhh)), int(act_q8[a_off + 6u + i]));
+        }
+        return float(dot_lo * sc_lo + dot_hi * sc_hi) * (da * d);
+    }
+
+    if (p.fmt == FMT_Q4_0 || p.fmt == FMT_IQ4_NL || p.fmt == FMT_MXFP4) {
+        uint bsz = (p.fmt == FMT_MXFP4) ? 17u : 18u;
+        uint qoff = (p.fmt == FMT_MXFP4) ? 1u : 2u;
+        uint blk = w8_off_b + (row * k_groups + g) * bsz;
+        float dw = (p.fmt == FMT_MXFP4) ? e8m0_half_f32(uint(W8[blk])) : ld_q8_scale(blk);
+        int idot = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint w4 = uint(ld_q8_word(blk + qoff + i * 4u));
+            uint lo = w4 & 0x0F0F0F0Fu, hi = (w4 >> 4) & 0x0F0F0F0Fu, b0, b1;
+            if (p.fmt == FMT_Q4_0)        { b0 = vsub4_u8(lo, 0x08080808u); b1 = vsub4_u8(hi, 0x08080808u); }
+            else if (p.fmt == FMT_IQ4_NL) { b0 = iq4nl_nibs_to_s8(lo);      b1 = iq4nl_nibs_to_s8(hi); }
+            else                          { b0 = nvfp4_nibs_to_s8(lo);      b1 = nvfp4_nibs_to_s8(hi); }
+            idot += dotPacked4x8EXT(int(b0), int(act_q8[a_off + 2u + i]));
+            idot += dotPacked4x8EXT(int(b1), int(act_q8[a_off + 6u + i]));
+        }
+        return float(idot) * (da * dw);
+    }
+
+    if (p.fmt == FMT_NVFP4) {
+        uint blk = g >> 1, s0 = (g & 1u) * 2u, s1 = s0 + 1u;
+        uint sp = w8_off_b + (row * (k_groups >> 1) + blk) * 36u;
+        float sl = ue4m3_half_f32(uint(W8[sp + s0])), sh = ue4m3_half_f32(uint(W8[sp + s1]));
+        uint qlo = sp + 4u + s0 * 8u, qhi = sp + 4u + s1 * 8u;
+        int dot_lo = 0, dot_hi = 0;
+        for (uint i = 0u; i < 2u; ++i) {
+            uint wl = uint(ld_q8_word(qlo + i * 4u)), wh = uint(ld_q8_word(qhi + i * 4u));
+            dot_lo += dotPacked4x8EXT(int(nvfp4_nibs_to_s8( wl       & 0x0F0F0F0Fu)), int(act_q8[a_off + 2u + i]));
+            dot_lo += dotPacked4x8EXT(int(nvfp4_nibs_to_s8((wl >> 4) & 0x0F0F0F0Fu)), int(act_q8[a_off + 4u + i]));
+            dot_hi += dotPacked4x8EXT(int(nvfp4_nibs_to_s8( wh       & 0x0F0F0F0Fu)), int(act_q8[a_off + 6u + i]));
+            dot_hi += dotPacked4x8EXT(int(nvfp4_nibs_to_s8((wh >> 4) & 0x0F0F0F0Fu)), int(act_q8[a_off + 8u + i]));
+        }
+        return (float(dot_lo) * sl + float(dot_hi) * sh) * da;
+    }
+
+    if (p.fmt == FMT_IQ1_S) {
+        /* 3-plane canonical layout in W8 (p0=MAG|SGN), SC (p1), D (p2). */
+        uint mg = w8_off_b + (row * k_groups + g) * 8u;
+        uint sg = w8_off_b + p.N * k_groups * 8u + (row * k_groups + g) * 4u;
+        int idot = 0;
+        for (uint t = 0u; t < 4u; ++t) {
+            uint q16 = ld_u16_w8(mg + t * 2u);
+            uint sgb = uint(W8[sg + t]);
+            uint b0 = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u,  q16       & 0x3333u), sgb & 0xFu);
+            uint b1 = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+            idot += dotPacked4x8EXT(int(b0), int(act_q8[a_off + 2u + t]));
+            idot += dotPacked4x8EXT(int(b1), int(act_q8[a_off + 6u + t]));
+        }
+        float d_sb = float(D[d_off_h + row * k_sb + sb]);
+        float sw = d_sb * float(1u + 2u * (uint(SC[sc_off_b + row * k_groups + g]) & 0xFu));
+        return float(idot) * (da * sw);
     }
 
     uint qb = q_off_u32 + (row * k_groups + g) * 4u;
@@ -160,7 +428,51 @@ float eval_group_dot(uint row, uint g, uint a_off, uint q_off_u32, uint w8_off_b
     return float(dot_lo + dot_hi) * (da * d_sb * float(int(int8_t(SC[sc_idx]))));
 }
 
-#ifdef TLLM_USE_COOP_MAT
+#ifdef TLLM_REPACK_IQ1S
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+void main() {
+    uint g   = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint k_groups = p.K >> 5;
+    uint k_sb     = p.K >> 8;
+    if (row >= p.N || g >= k_groups) return;
+    uint sb = g >> 3, ib = g & 7u;
+    uint sp = (row * k_sb + sb) * 50u;
+    uint qh = ld_u16_w8(sp + 34u + ib * 2u);
+    uint mg = (row * k_groups + g) * 8u;
+    uint sg = p.N * k_groups * 8u + (row * k_groups + g) * 4u;
+    for (uint t = 0u; t < 4u; ++t) {
+        uint mp = 0u, spb = 0u;
+        for (uint e = 0u; e < 4u; ++e) {
+            uint j0 = t * 4u + e, j1 = 16u + j0;
+            uint l0 = j0 >> 3, r0 = j0 & 7u, l1 = j1 >> 3, r1 = j1 & 7u;
+            uint idx0 = uint(W8[sp + 2u + ib * 4u + l0]) | (((qh >> (3u * l0)) & 7u) << 8);
+            uint idx1 = uint(W8[sp + 2u + ib * 4u + l1]) | (((qh >> (3u * l1)) & 7u) << 8);
+            uint bp0 = idx0 * 8u + r0, bp1 = idx1 * 8u + r1;
+            int v0 = int((iq1_grid[bp0 >> 4] >> ((bp0 & 15u) * 2u)) & 3u);
+            int v1 = int((iq1_grid[bp1 >> 4] >> ((bp1 & 15u) * 2u)) & 3u);
+            if (v0 >= 2) v0 -= 4;
+            if (v1 >= 2) v1 -= 4;
+            int q0 = v0 * 8 + ((qh & 0x8000u) != 0u ? -1 : 1);
+            int q1 = v1 * 8 + ((qh & 0x8000u) != 0u ? -1 : 1);
+            uint s0 = (q0 < 0) ? 1u : 0u, s1 = (q1 < 0) ? 1u : 0u;
+            int a0 = (q0 < 0) ? -q0 : q0, a1 = (q1 < 0) ? -q1 : q1;
+            uint m0 = (a0 == 1) ? 0u : ((a0 == 7) ? 1u : 2u);
+            uint m1 = (a1 == 1) ? 0u : ((a1 == 7) ? 1u : 2u);
+            mp  |= (m0 << (e * 4u)) | (m1 << (e * 4u + 2u));
+            spb |= (s0 << e) | (s1 << (e + 4u));
+        }
+        out_mag_sgn[mg + t * 2u]      = uint8_t(mp & 0xFFu);
+        out_mag_sgn[mg + t * 2u + 1u] = uint8_t((mp >> 8) & 0xFFu);
+        out_mag_sgn[sg + t]           = uint8_t(spb);
+    }
+    uint sc = (qh >> 12) & 7u;
+    out_sc[row * k_groups + g] = uint8_t(sc | (sc << 4));
+    if (ib == 0u) {
+        out_d[row * k_sb + sb] = float16_t(ld_q8_scale(sp) * 0.125);
+    }
+}
+#elif defined(TLLM_USE_COOP_MAT)
 /*
  * `VK_KHR_cooperative_matrix` INT8 `16x16x16` MMA (Intel Arc/Xe2 XMX & AMD RDNA3/4 WMMA).
  * Reads `ActQ8` directly with zero FP16 activation cast and applies exact per-32 (or per-16
@@ -304,7 +616,7 @@ void main() {
     uint tok  = pair / p.top_k;
     float rw  = weights[pair];
     uint q_off_u32 = eid * p.q_stride_u32;
-    uint w8_off_b  = eid * p.q_stride_u32; /* byte stride when fmt == FMT_Q8_0 */
+    uint w8_off_b  = eid * p.q_stride_u32; /* byte stride for raw/Q8_0/IQ1_S */
     uint sc_off_b  = eid * p.sc_stride_b;
     uint d_off_h   = eid * p.d_stride_h;
     float acc = 0.0;
@@ -314,6 +626,30 @@ void main() {
     }
     float sum = subgroupAdd(acc);
     if (lane == 0u) out_y[pair * p.N + row] = sum * rw;
+#elif defined(TLLM_MOE_M1)
+    /* Zero-sort m=1 single-token MoE decode (matches CUDA `tllm_i8_moe_m1_*`). */
+    uint slot = gl_WorkGroupID.y;
+    uint eid  = eids[slot];
+    float rw  = weights[slot];
+    uint q_off_u32 = eid * p.q_stride_u32;
+    uint w8_off_b  = eid * p.q_stride_u32;
+    uint sc_off_b  = eid * p.sc_stride_b;
+    uint d_off_h   = eid * p.d_stride_h;
+    float acc = 0.0;
+    for (uint g = lane; g < k_groups; g += 32u) {
+        uint a_off = ((p.x_per_pair != 0u ? slot : 0u) * k_groups + g) * 10u;
+        acc += eval_group_dot(row, g, a_off, q_off_u32, w8_off_b, sc_off_b, d_off_h);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        float val = sum * rw;
+#ifdef TLLM_USE_ATOMIC_FLOAT
+        if (p.accum_out != 0u) atomicAdd(out_y[row], val);
+        else out_y[slot * p.N + row] = val;
+#else
+        out_y[slot * p.N + row] = val;
+#endif
+    }
 #else
     for (uint m = 0u; m < p.M; ++m) {
         float acc = 0.0;
@@ -325,6 +661,168 @@ void main() {
         if (lane == 0u) out_y[m * p.N + row] = sum;
     }
 #endif
+}
+#endif
+
+#elif defined(TLLM_FP8)
+/* ============================================================================================
+ * Phase 4-6c `TLLM-FP8` (E4M3FN) Vulkan Compute Paths (exact branchless f16/f32 fallback)
+ * ============================================================================================ */
+
+/* Exact branchless E4M3FN pair -> half2 bits scaled by 2^(-8) (all 254 finite values). */
+uint e4m3x2_to_h2bits_scaled_m8(uint pair) {
+    uint s = ((pair & 0x0080u) << 8) | ((pair & 0x8000u) << 16);
+    uint m = ((pair & 0x007Fu) << 7) | ((pair & 0x7F00u) << 15);
+    return s | m;
+}
+
+float e4m3_to_f32_exact(uint b) {
+    uint s = (b & 0x80u) << 24, mag = b & 0x7Fu;
+    if (mag == 0x7Fu) return uintBitsToFloat(0x7FC00000u);
+    if (mag < 8u) {
+        float sub = float(mag) * 0.001953125;
+        return (s != 0u) ? -sub : sub;
+    }
+    return uintBitsToFloat(s | ((mag + 0x3C0u) << 20));
+}
+
+uint f32_to_e4m3_rn_satfinite(float v) {
+    uint bits = floatBitsToUint(v);
+    uint s = (bits >> 24) & 0x80u, abits = bits & 0x7FFFFFFFu;
+    if (abits > 0x7F800000u) return s | 0x7Fu;
+    if (abits >= 0x43E00000u) return s | 0x7Eu;
+    if (abits < 0x3C800000u) {
+        return s | uint(roundEven(uintBitsToFloat(abits) * 512.0));
+    }
+    uint m_full = abits & 0x7FFFFFu, m_top = m_full >> 20, rem = m_full & 0xFFFFFu;
+    uint inc = (rem > 0x80000u || (rem == 0x80000u && (m_top & 1u) != 0u)) ? 1u : 0u;
+    uint res = (((abits >> 23) - 120u) << 3) + m_top + inc;
+    return s | (res > 0x7Eu ? 0x7Eu : res);
+}
+
+layout(push_constant) uniform Fp8Params {
+    uint M;
+    uint K;
+    uint N;
+    uint has_act_scale;
+    uint has_row_scale;
+} fp8p;
+
+#ifdef TLLM_FP8_QUANT
+layout(set = 0, binding = 0) writeonly buffer OutFp8Buf   { uint8_t out_fp8[]; };
+layout(set = 0, binding = 1) writeonly buffer OutScaleBuf { float   out_scale[]; };
+layout(set = 0, binding = 2) readonly  buffer XF32Buf     { float   x_f32[]; };
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+shared float sh_amax[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= fp8p.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    float amax = 0.0;
+    for (uint i = tid; i < fp8p.K; i += 128u) {
+        amax = max(amax, abs(x_f32[row * fp8p.K + i]));
+    }
+    float sm = subgroupMax(amax);
+    if (gl_SubgroupInvocationID == 0u) sh_amax[gl_SubgroupID] = sm;
+    barrier();
+    float m = sh_amax[0];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) m = max(m, sh_amax[s]);
+    if (tid == 0u) out_scale[row] = (m > 0.0) ? (m * (1.0 / 448.0)) : 0.0;
+    float inv_sc = (m > 0.0) ? (448.0 / m) : 0.0;
+    for (uint i = tid; i < fp8p.K; i += 128u) {
+        out_fp8[row * fp8p.K + i] = uint8_t(f32_to_e4m3_rn_satfinite(x_f32[row * fp8p.K + i] * inv_sc));
+    }
+}
+#elif defined(TLLM_FP8_GEMM)
+layout(set = 0, binding = 0) writeonly buffer OutBuf      { float   out_y[]; };
+layout(set = 0, binding = 1) readonly  buffer AFp8Buf     { uint8_t A_fp8[]; };
+layout(set = 0, binding = 2) readonly  buffer ActScaleBuf { float   act_sc[]; };
+layout(set = 0, binding = 3) readonly  buffer WFp8Buf     { uint8_t W_fp8[]; };
+layout(set = 0, binding = 4) readonly  buffer RowScaleBuf { float   row_sc[]; };
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+shared float16_t shA_f16[16 * 32];
+shared float16_t shB_f16[32 * 32];
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 16u, n0 = gl_WorkGroupID.x * 32u;
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint tr = gl_LocalInvocationID.y, tc = gl_LocalInvocationID.x * 2u;
+    float acc0 = 0.0, acc1 = 0.0;
+
+    for (uint k0 = 0u; k0 < fp8p.K; k0 += 32u) {
+        for (uint i = tid; i < 256u; i += 256u) {
+            uint e = i * 2u, r = e >> 5, c = e & 31u;
+            vec2 v = vec2(0.0);
+            if (m0 + r < fp8p.M && k0 + c + 1u < fp8p.K) {
+                uint off = (m0 + r) * fp8p.K + k0 + c;
+                uint pair = uint(A_fp8[off]) | (uint(A_fp8[off + 1u]) << 8);
+                v = unpackHalf2x16(e4m3x2_to_h2bits_scaled_m8(pair));
+            } else if (m0 + r < fp8p.M && k0 + c < fp8p.K) {
+                v.x = e4m3_to_f32_exact(uint(A_fp8[(m0 + r) * fp8p.K + k0 + c])) * (1.0 / 256.0);
+            }
+            shA_f16[e]      = float16_t(v.x);
+            shA_f16[e + 1u] = float16_t(v.y);
+        }
+        for (uint i = tid; i < 512u; i += 256u) {
+            uint e = i * 2u, n = e >> 5, k = e & 31u;
+            vec2 v = vec2(0.0);
+            if (n0 + n < fp8p.N && k0 + k + 1u < fp8p.K) {
+                uint off = (n0 + n) * fp8p.K + k0 + k;
+                uint pair = uint(W_fp8[off]) | (uint(W_fp8[off + 1u]) << 8);
+                v = unpackHalf2x16(e4m3x2_to_h2bits_scaled_m8(pair));
+            } else if (n0 + n < fp8p.N && k0 + k < fp8p.K) {
+                v.x = e4m3_to_f32_exact(uint(W_fp8[(n0 + n) * fp8p.K + k0 + k])) * (1.0 / 256.0);
+            }
+            shB_f16[k * 32u + n]        = float16_t(v.x);
+            shB_f16[(k + 1u) * 32u + n] = float16_t(v.y);
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; ++k) {
+            float a = float(shA_f16[tr * 32u + k]);
+            acc0 += a * float(shB_f16[k * 32u + tc]);
+            acc1 += a * float(shB_f16[k * 32u + tc + 1u]);
+        }
+        barrier();
+    }
+    if (m0 + tr < fp8p.M) {
+        float as = 65536.0 * (fp8p.has_act_scale != 0u ? act_sc[m0 + tr] : 1.0);
+        if (n0 + tc < fp8p.N) {
+            out_y[(m0 + tr) * fp8p.N + n0 + tc] = acc0 * as * (fp8p.has_row_scale != 0u ? row_sc[n0 + tc] : 1.0);
+        }
+        if (n0 + tc + 1u < fp8p.N) {
+            out_y[(m0 + tr) * fp8p.N + n0 + tc + 1u] = acc1 * as * (fp8p.has_row_scale != 0u ? row_sc[n0 + tc + 1u] : 1.0);
+        }
+    }
+}
+#else
+layout(set = 0, binding = 0) writeonly buffer OutBuf      { float   out_y[]; };
+layout(set = 0, binding = 1) readonly  buffer XF32Buf     { float   x_f32[]; };
+layout(set = 0, binding = 2) readonly  buffer WFp8Buf     { uint8_t W_fp8[]; };
+layout(set = 0, binding = 3) readonly  buffer RowScaleBuf { float   row_sc[]; };
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= fp8p.N) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint k2 = fp8p.K >> 1;
+    uint r_off = row * fp8p.K;
+    float acc = 0.0;
+    for (uint i = lane; i < k2; i += 32u) {
+        uint pair = uint(W_fp8[r_off + i * 2u]) | (uint(W_fp8[r_off + i * 2u + 1u]) << 8);
+        vec2 v = unpackHalf2x16(e4m3x2_to_h2bits_scaled_m8(pair));
+        acc += v.x * x_f32[i * 2u] + v.y * x_f32[i * 2u + 1u];
+    }
+    if ((fp8p.K & 1u) != 0u && lane == 0u) {
+        acc += e4m3_to_f32_exact(uint(W_fp8[r_off + fp8p.K - 1u])) * x_f32[fp8p.K - 1u] * (1.0 / 256.0);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        float val = sum * 256.0;
+        if (fp8p.has_row_scale != 0u) val *= row_sc[row];
+        out_y[row] = val;
+    }
 }
 #endif
 

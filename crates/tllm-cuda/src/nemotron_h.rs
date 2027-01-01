@@ -40,6 +40,7 @@ use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::QuantWeight;
 use crate::tp::{TpEventBarrier, TpGroup};
+use crate::unified_moe::{SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -1188,25 +1189,13 @@ fn upload_dense(
     Ok(w)
 }
 
-/// Repacked `TLLM-INT8` per-expert weights for `I8MoeKernels` grouped MoE.
-struct I8Bank {
-    kind: crate::w4_marlin::I8tcKind,
-    /// Kept alive so device pointers in `p0_ptrs`, `p1_ptrs`, `p2_ptrs` remain valid.
-    _weights: Vec<crate::w4_marlin::I8tcWeight>,
-    p0_ptrs: CudaSlice<u64>,
-    p1_ptrs: CudaSlice<u64>,
-    p2_ptrs: Option<CudaSlice<u64>>,
-}
-
-/// One MoE projection of every expert: a single slab of `Q8_0` rows plus the device pointer table.
+/// One MoE projection of every expert: a single slab of `Q8_0` / `Q5_0` / `MXFP4` rows plus the device pointer table.
 struct Bank {
     _bytes: CudaSlice<u8>,
     ptrs: CudaSlice<u64>,
     ty: GgmlType,
     /// Fragment-ordered `Q8_0` (`moe::repack_q8_frag`) for the tensor-core grouped kernels.
     frag: bool,
-    /// Optional `TLLM-INT8` grouped-MoE representation (`I8MoeKernels`).
-    i8: Option<I8Bank>,
 }
 
 struct I8BankPlan {
@@ -1256,8 +1245,10 @@ fn i8_bank_plan(
     }))
 }
 
+/// Repack experts `[exp_start, exp_start + exp_cnt)` of one MoE projection directly into a
+/// single-copy GPU-resident [`UnifiedI8Matrix`]. Peak temporary VRAM is bounded to one raw expert.
 #[allow(clippy::too_many_arguments)]
-fn load_i8_bank(
+fn load_resident_i8_matrix(
     s: &Arc<CudaStream>,
     w4k: &crate::w4_marlin::W4MarlinKernels,
     src: &Src,
@@ -1267,9 +1258,12 @@ fn load_i8_bank(
     exp_cnt: usize,
     n_exp_total: usize,
     plan: &I8BankPlan,
-) -> Result<Bank> {
-    let mut stage = s.alloc_zeros::<u8>(plan.stage_bytes)?;
+    stage: &mut CudaSlice<u8>,
+) -> Result<UnifiedI8Matrix> {
+    ensure!(stage.len() >= plan.stage_bytes, "expert staging buffer overflow");
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
     let mut weights = Vec::with_capacity(exp_cnt);
+    let mut global_indices = Vec::with_capacity(exp_cnt);
     for e in exp_start..exp_start + exp_cnt {
         let raw = src.expert(layer, up, e)?;
         ensure!(
@@ -1279,66 +1273,108 @@ fn load_i8_bank(
         let bytes: Cow<[u8]> = if plan.repack_ty == raw.ty { Cow::Borrowed(&raw.bytes) } else { to_q8_0(&raw, false)? };
         ensure!(bytes.len() + PAD <= stage.len(), "expert staging buffer overflow");
         s.memcpy_htod(&bytes[..], &mut stage.slice_mut(0..bytes.len()))?;
-        weights.push(w4k.repack_i8tc(s, &stage, plan.repack_ty, plan.n_in, plan.n_out)?);
+        let w = w4k.repack_i8tc(s, stage, plan.repack_ty, plan.n_in, plan.n_out)?;
+        kind = w.kind;
+        weights.push(w);
+        global_indices.push(e);
     }
-    let kind = weights[0].kind;
-    let mut p0_host = vec![0u64; n_exp_total];
-    let mut p1_host = vec![0u64; n_exp_total];
-    let has_p2 = weights[0].p2.is_some();
-    let mut p2_host = has_p2.then(|| vec![0u64; n_exp_total]);
-    for (local_e, w) in weights.iter().enumerate() {
-        let ge = exp_start + local_e;
-        p0_host[ge] = w.p0.device_ptr(s).0;
-        p1_host[ge] = w.p1.device_ptr(s).0;
-        if let (Some(ref mut h2), Some(ref p2)) = (&mut p2_host, &w.p2) {
-            h2[ge] = p2.device_ptr(s).0;
-        }
-    }
-    let p0_ptrs = s.clone_htod(&p0_host)?;
-    let p1_ptrs = s.clone_htod(&p1_host)?;
-    let p2_ptrs = p2_host.as_ref().map(|h| s.clone_htod(h)).transpose()?;
-    Ok(Bank {
-        _bytes: s.alloc_zeros::<u8>(16)?,
-        ptrs: s.alloc_zeros::<u64>(1)?,
-        ty: plan.repack_ty,
-        frag: false,
-        i8: Some(I8Bank { kind, _weights: weights, p0_ptrs, p1_ptrs, p2_ptrs }),
-    })
+    s.synchronize()?;
+    UnifiedI8Matrix::from_resident(s, kind, plan.n_in, plan.n_out, n_exp_total, weights, &global_indices)
 }
 
+/// Repack experts `[exp_start, exp_start + exp_cnt)` expert-by-expert into page-locked host
+/// `(p0, p1, p2)` bytes wrapped in [`UnifiedI8Matrix::from_tiered_bytes`].
+/// Peak VRAM is bounded to one expert (`stage` + one `I8tcWeight`).
 #[allow(clippy::too_many_arguments)]
-fn load_i8_bank_pair(
+fn load_tiered_i8_matrix(
     ctx: &Arc<cudarc::driver::CudaContext>,
     s: &Arc<CudaStream>,
     w4k: &crate::w4_marlin::W4MarlinKernels,
     src: &Src,
     layer: usize,
+    up: bool,
     exp_start: usize,
     exp_cnt: usize,
     n_exp_total: usize,
-    frag: bool,
-) -> Result<Option<(Bank, Bank)>> {
-    if exp_cnt == 0 || n_exp_total > 512 || exp_start + exp_cnt > n_exp_total {
-        return Ok(None);
+    n_slots: usize,
+    plan: &I8BankPlan,
+    stage: &mut CudaSlice<u8>,
+) -> Result<UnifiedI8Matrix> {
+    ensure!(stage.len() >= plan.stage_bytes, "expert staging buffer overflow");
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut b0 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut raw_p0 = Vec::new();
+    let mut raw_p1 = Vec::new();
+    let mut raw_p2: Option<Vec<u8>> = None;
+
+    for e in exp_start..exp_start + exp_cnt {
+        let raw = src.expert(layer, up, e)?;
+        ensure!(
+            raw.ty == plan.raw_ty && raw.n_in == plan.n_in && raw.n_out == plan.n_out,
+            "expert {e} of layer {layer} has a different type or shape"
+        );
+        let bytes: Cow<[u8]> = if plan.repack_ty == raw.ty { Cow::Borrowed(&raw.bytes) } else { to_q8_0(&raw, false)? };
+        ensure!(bytes.len() + PAD <= stage.len(), "expert staging buffer overflow");
+        s.memcpy_htod(&bytes[..], &mut stage.slice_mut(0..bytes.len()))?;
+        let w = w4k.repack_i8tc(s, stage, plan.repack_ty, plan.n_in, plan.n_out)?;
+        if e == exp_start {
+            kind = w.kind;
+            b0 = w.p0.len();
+            b1 = w.p1.len();
+            b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
+            raw_p0 = vec![0u8; n_exp_total * b0];
+            raw_p1 = vec![0u8; n_exp_total * b1];
+            raw_p2 = (b2 > 0).then(|| vec![0u8; n_exp_total * b2]);
+        } else {
+            ensure!(
+                w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
+                "layer {layer} expert {e}: repacked plane size mismatch"
+            );
+        }
+        s.memcpy_dtoh(&w.p0, &mut raw_p0[e * b0..(e + 1) * b0])?;
+        s.memcpy_dtoh(&w.p1, &mut raw_p1[e * b1..(e + 1) * b1])?;
+        if let (Some(p2), Some(dst2)) = (w.p2.as_ref(), raw_p2.as_mut()) {
+            s.memcpy_dtoh(p2, &mut dst2[e * b2..(e + 1) * b2])?;
+        }
     }
-    let (Some(up_plan), Some(dn_plan)) = (
-        i8_bank_plan(src, layer, true, exp_start, exp_cnt, frag)?,
-        i8_bank_plan(src, layer, false, exp_start, exp_cnt, frag)?,
-    ) else {
-        return Ok(None);
-    };
-    let need = up_plan
-        .est_bytes
-        .saturating_add(dn_plan.est_bytes)
-        .saturating_add(up_plan.stage_bytes.max(dn_plan.stage_bytes));
-    let fits = ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (need as u64).saturating_add(3u64 << 30));
-    if !fits {
-        return Ok(None);
-    }
-    let up = load_i8_bank(s, w4k, src, layer, true, exp_start, exp_cnt, n_exp_total, &up_plan)?;
-    let dn = load_i8_bank(s, w4k, src, layer, false, exp_start, exp_cnt, n_exp_total, &dn_plan)?;
     s.synchronize()?;
-    Ok(Some((up, dn)))
+    UnifiedI8Matrix::from_tiered_bytes(
+        ctx,
+        s,
+        kind,
+        plan.n_in,
+        plan.n_out,
+        n_exp_total,
+        n_slots,
+        b0,
+        b1,
+        b2,
+        &raw_p0,
+        &raw_p1,
+        raw_p2.as_deref(),
+    )
+}
+
+/// Estimate non-expert bytes required by a layer (for tiered VRAM headroom sizing).
+fn estimate_layer_dense_bytes(src: &Src, cfg: &NhConfig, i: usize, world: usize) -> u64 {
+    let raw_bytes = |key: K| -> u64 { src.raw2d(&src.name(i, key)).map_or(0, |r| r.bytes.len() as u64) };
+    let norm_bytes = cfg.hidden as u64 * 4;
+    let w = world.max(1) as u64;
+    match cfg.kinds[i] {
+        NhKind::Mamba => {
+            norm_bytes
+                + (raw_bytes(K::SsmIn) + raw_bytes(K::SsmOut)) / w
+                + (cfg.conv_dim() * cfg.conv_k + cfg.conv_dim() + cfg.m_heads * 3 + cfg.d_inner()) as u64 * 4 / w
+        }
+        NhKind::Attn => norm_bytes + (raw_bytes(K::Q) + raw_bytes(K::Kk) + raw_bytes(K::V) + raw_bytes(K::O)) / w,
+        NhKind::Moe => {
+            let sh = if cfg.shared_ff > 0 { (raw_bytes(K::UpSh) + raw_bytes(K::DownSh)) / w } else { 0 };
+            norm_bytes + raw_bytes(K::Router) + (cfg.n_exp as u64) * 4 + sh
+        }
+        NhKind::Mlp => norm_bytes + (raw_bytes(K::Up) + raw_bytes(K::Down)) / w,
+    }
 }
 
 /// `TLLM_NH_MOE=legacy` keeps the plain `Q8_0` expert layout (dp4a grouped GEMV / W8A8 prefill tiles).
@@ -1406,7 +1442,7 @@ fn load_bank(
     } else {
         GgmlType::Q8_0
     };
-    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty, frag, i8: None })
+    Ok(Bank { _bytes: dev, ptrs: s.clone_htod(&ptrs)?, ty, frag })
 }
 
 /// `TLLM_NH_Q5=0` re-encodes `Q5_0` experts to `Q8_0` instead of using the native 5-bit fragment layout.
@@ -1439,12 +1475,25 @@ struct AttnW {
     o: QuantWeight,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum MoeExperts {
+    ResidentUnified(UnifiedMoeLayer),
+    Tiered(Box<RefCell<UnifiedMoeLayer>>),
+    ResidentRaw { up: Bank, down: Bank },
+}
+
+impl MoeExperts {
+    #[inline]
+    fn is_i8(&self) -> bool {
+        matches!(self, Self::ResidentUnified(_) | Self::Tiered(_))
+    }
+}
+
 struct MoeW {
     norm: CudaSlice<f32>,
     router: QuantWeight,
     bias: CudaSlice<f32>,
-    up: Bank,
-    down: Bank,
+    experts: MoeExperts,
     up_sh: Option<QuantWeight>,
     down_sh: Option<QuantWeight>,
 }
@@ -1704,6 +1753,8 @@ pub struct NemotronHBackend {
     rows_cap: usize,
     /// Lockstep CUDA-graph slot states shared across all ranks.
     dec_graph_states: HashMap<(usize, usize), TpGraphState>,
+    /// True when any MoE layer uses tiered VRAM streaming (CUDA graphs disabled).
+    has_tiered_moe: bool,
     max_rows: usize,
     num_kv_blocks: usize,
     kv_block_size: usize,
@@ -1799,6 +1850,7 @@ impl NemotronHBackend {
 
         let mut ks_iter = ks.into_iter();
         let mut nks_iter = nks.into_iter();
+        let mut any_tiered_moe = false;
         for gi in 0..world {
             let ctx = &tp.ctxs[gi];
             ctx.bind_to_thread()?;
@@ -1829,7 +1881,10 @@ impl NemotronHBackend {
             } else {
                 None
             };
-            let mut n_i8_moe_layers = 0usize;
+            let mut n_res_unified = 0usize;
+            let mut n_tiered = 0usize;
+            let mut n_res_raw = 0usize;
+            let mut tiered_logged = false;
             let out_norm = (gi == 0).then(|| fvec(&src.global("norm"))).transpose()?;
             let mut lm_head = if gi == 0 {
                 let n = src.global("out");
@@ -1841,6 +1896,64 @@ impl NemotronHBackend {
             let want_dense_frag = nh_dense_min() > 0 && gms[gi].has_frag();
             let dense_frag: RefCell<HashMap<u64, FragDense>> = RefCell::new(HashMap::new());
             let n = cfg.n_layers();
+
+            // Pre-plan TLLM-INT8 MoE layers and remaining dense bytes for accurate VRAM budgeting & tiered sizing.
+            let reserve =
+                std::env::var("TLLM_NH_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
+            let explicit_exp_budget =
+                std::env::var("TLLM_NH_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20);
+            let mut exp_budget = explicit_exp_budget.unwrap_or(0);
+            let tiered_reserve =
+                std::env::var("TLLM_NH_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512)
+                    << 20;
+            let tiered_slots_override =
+                std::env::var("TLLM_NH_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
+            let mut layer_i8_plans: Vec<Option<(I8BankPlan, I8BankPlan)>> = Vec::with_capacity(n);
+            let mut layer_i8_need = vec![0u64; n];
+            let mut layer_dense_est = vec![0u64; n];
+            let mut peak_stage = 0usize;
+            for i in 0..n {
+                layer_dense_est[i] = estimate_layer_dense_bytes(&src, &cfg, i, world);
+                if cfg.kinds[i] == NhKind::Moe
+                    && i8_moe.is_some()
+                    && canon.is_some()
+                    && sh.local_exp > 0
+                    && cfg.n_exp <= 512
+                    && sh.exp_start + sh.local_exp <= cfg.n_exp
+                {
+                    if let (Some(up_plan), Some(dn_plan)) = (
+                        i8_bank_plan(&src, i, true, sh.exp_start, sh.local_exp, frag_exp)?,
+                        i8_bank_plan(&src, i, false, sh.exp_start, sh.local_exp, frag_exp)?,
+                    ) {
+                        peak_stage = peak_stage.max(up_plan.stage_bytes).max(dn_plan.stage_bytes);
+                        let ptr_tbl = 2 * 3 * cfg.n_exp * std::mem::size_of::<u64>();
+                        layer_i8_need[i] =
+                            up_plan.est_bytes.saturating_add(dn_plan.est_bytes).saturating_add(ptr_tbl) as u64;
+                        layer_i8_plans.push(Some((up_plan, dn_plan)));
+                        continue;
+                    }
+                }
+                layer_i8_plans.push(None);
+            }
+            let mut rem_dense_after = vec![0u64; n];
+            let mut acc_dense = 0u64;
+            for i in (0..n).rev() {
+                rem_dense_after[i] = acc_dense;
+                acc_dense = acc_dense.saturating_add(layer_dense_est[i]);
+            }
+            let mut i8_stage = if i8_moe.is_some() && canon.is_some() && peak_stage > 0 {
+                Some(s.alloc_zeros::<u8>(peak_stage)?)
+            } else {
+                None
+            };
+            let state_bytes_rank = sh.state_floats(&cfg) as u64 * 4;
+            let state_reserve_est = state_bytes_rank.saturating_mul(opts.max_seqs.max(1) as u64);
+            let i8_scratch_est = {
+                let (ne, tk, moe_ff) = (cfg.n_exp.max(1), cfg.top_k.max(1), cfg.moe_ff.max(32));
+                let dec_pairs = 64 * tk;
+                let tiles = (ne + dec_pairs.div_ceil(16) + 1) * 4;
+                ((tiles * 4) + (dec_pairs * moe_ff * 4) + (dec_pairs * moe_ff.div_ceil(32) * 40)) as u64
+            };
             let mut layers = Vec::with_capacity(n);
             let mut ord = Vec::with_capacity(n);
             let (mut nm, mut na) = (0usize, 0usize);
@@ -1933,33 +2046,165 @@ impl NemotronHBackend {
                         } else {
                             (None, None)
                         };
-                        let (up, down) = if let (Some(_), Some(c)) = (&i8_moe, &canon) {
-                            if let Some(pair) = load_i8_bank_pair(
-                                ctx,
-                                &s,
-                                &c.k,
-                                &src,
-                                i,
-                                sh.exp_start,
-                                sh.local_exp,
-                                cfg.n_exp,
-                                frag_exp,
-                            )? {
-                                n_i8_moe_layers += 1;
-                                pair
+                        let experts = if let (Some(_), Some(c), Some((up_plan, dn_plan)), Some(stage)) =
+                            (&i8_moe, &canon, &layer_i8_plans[i], i8_stage.as_mut())
+                        {
+                            let need_i8 = layer_i8_need[i];
+                            let cur_free = ctx.mem_get_info()?.0 as u64;
+                            let fits_res = if explicit_exp_budget.is_some() {
+                                need_i8 <= exp_budget
                             } else {
-                                (
-                                    load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
-                                    load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
-                                )
+                                cur_free > need_i8.saturating_add(rem_dense_after[i]).saturating_add(reserve)
+                            };
+                            if fits_res {
+                                if explicit_exp_budget.is_some() {
+                                    exp_budget = exp_budget.saturating_sub(need_i8);
+                                }
+                                let u_up = load_resident_i8_matrix(
+                                    &s,
+                                    &c.k,
+                                    &src,
+                                    i,
+                                    true,
+                                    sh.exp_start,
+                                    sh.local_exp,
+                                    cfg.n_exp,
+                                    up_plan,
+                                    stage,
+                                )?;
+                                let u_down = load_resident_i8_matrix(
+                                    &s,
+                                    &c.k,
+                                    &src,
+                                    i,
+                                    false,
+                                    sh.exp_start,
+                                    sh.local_exp,
+                                    cfg.n_exp,
+                                    dn_plan,
+                                    stage,
+                                )?;
+                                let tracker = SlotTracker::new(cfg.n_exp, 0, TieredSlotPolicy::default());
+                                let um = UnifiedMoeLayer::new(None, u_up, u_down, tracker);
+                                n_res_unified += 1;
+                                MoeExperts::ResidentUnified(um)
+                            } else {
+                                let rem_tiered = if explicit_exp_budget.is_some() {
+                                    layer_i8_need[i..].iter().filter(|&&b| b > 0 && b > exp_budget).count()
+                                } else {
+                                    layer_i8_need[i..].iter().filter(|&&b| b > 0).count()
+                                };
+                                let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    up_plan.repack_ty,
+                                    up_plan.n_in,
+                                    up_plan.n_out,
+                                ) + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    dn_plan.repack_ty,
+                                    dn_plan.n_in,
+                                    dn_plan.n_out,
+                                )) as u64;
+                                let ptr_table_bytes =
+                                    (2 * 3 * cfg.n_exp * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                                let min_kv_reserve = if cfg.n_attn() > 0 {
+                                    let per_req = if opts.kv_bytes_budget == 0 || kv_replicated || world == 1 {
+                                        opts.kv_bytes_budget
+                                    } else {
+                                        opts.kv_bytes_budget / world as u64
+                                    };
+                                    if per_req > 0 {
+                                        per_req
+                                    } else {
+                                        256u64 << 20
+                                    }
+                                } else {
+                                    0
+                                };
+                                let headroom = tiered_reserve
+                                    .saturating_add(i8_scratch_est)
+                                    .saturating_add(rem_dense_after[i])
+                                    .saturating_add(state_reserve_est)
+                                    .saturating_add(min_kv_reserve)
+                                    .saturating_add(ptr_table_bytes)
+                                    .saturating_add(slot_bytes);
+                                ensure!(
+                                    cur_free > headroom.saturating_add(slot_bytes),
+                                    "Nemotron-H: rank {gi} layer {i} tiered experts need at least {:.1} MiB for \
+                                     1 VRAM slot + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
+                                    slot_bytes as f64 / (1u64 << 20) as f64,
+                                    headroom as f64 / (1u64 << 20) as f64,
+                                    cur_free as f64 / (1u64 << 20) as f64
+                                );
+                                let pool_budget = cur_free.saturating_sub(headroom);
+                                let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                                let n_slots = match tiered_slots_override {
+                                    Some(ov) => ov.clamp(1, sh.local_exp),
+                                    None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, sh.local_exp),
+                                };
+                                if !tiered_logged {
+                                    tiered_logged = true;
+                                    tracing::info!(
+                                        rank = gi,
+                                        first_layer = i,
+                                        rem_tiered,
+                                        n_slots,
+                                        top_k = cfg.top_k,
+                                        slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                        free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                        headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                                        "Nemotron-H: falling back to UnifiedMoeLayer::Tiered \
+                                         (pinned host RAM + bounded VRAM slots)"
+                                    );
+                                    if n_slots < cfg.top_k {
+                                        tracing::warn!(
+                                            rank = gi,
+                                            n_slots,
+                                            top_k = cfg.top_k,
+                                            "Nemotron-H: tiered VRAM slots < top_k; single-token decode will split \
+                                             into waves"
+                                        );
+                                    }
+                                }
+                                let u_up = load_tiered_i8_matrix(
+                                    ctx,
+                                    &s,
+                                    &c.k,
+                                    &src,
+                                    i,
+                                    true,
+                                    sh.exp_start,
+                                    sh.local_exp,
+                                    cfg.n_exp,
+                                    n_slots,
+                                    up_plan,
+                                    stage,
+                                )?;
+                                let u_down = load_tiered_i8_matrix(
+                                    ctx,
+                                    &s,
+                                    &c.k,
+                                    &src,
+                                    i,
+                                    false,
+                                    sh.exp_start,
+                                    sh.local_exp,
+                                    cfg.n_exp,
+                                    n_slots,
+                                    dn_plan,
+                                    stage,
+                                )?;
+                                let tracker = SlotTracker::new(cfg.n_exp, n_slots, TieredSlotPolicy::default());
+                                let um = UnifiedMoeLayer::new(None, u_up, u_down, tracker);
+                                n_tiered += 1;
+                                MoeExperts::Tiered(Box::new(RefCell::new(um)))
                             }
                         } else {
-                            (
-                                load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
-                                load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
-                            )
+                            n_res_raw += 1;
+                            MoeExperts::ResidentRaw {
+                                up: load_bank(&s, &src, i, true, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                                down: load_bank(&s, &src, i, false, sh.exp_start, sh.local_exp, mx_exp, frag_exp)?,
+                            }
                         };
-                        LayerW::Moe(MoeW { norm, router, bias: v(K::RouterBias)?, up, down, up_sh, down_sh })
+                        LayerW::Moe(MoeW { norm, router, bias: v(K::RouterBias)?, experts, up_sh, down_sh })
                     }
                     NhKind::Mlp => {
                         ord.push(0);
@@ -1975,8 +2220,18 @@ impl NemotronHBackend {
                     tracing::info!("Nemotron-H [rank {gi}/{world}]: loaded {}/{n} layers", i + 1);
                 }
             }
-            if n_i8_moe_layers > 0 {
-                tracing::info!(rank = gi, layers = n_i8_moe_layers, "Nemotron-H: TLLM-INT8 grouped MoE experts active");
+            drop(i8_stage);
+            if n_tiered > 0 {
+                any_tiered_moe = true;
+            }
+            if n_res_unified > 0 || n_tiered > 0 {
+                tracing::info!(
+                    rank = gi,
+                    resident_unified = n_res_unified,
+                    tiered = n_tiered,
+                    raw_fallback = n_res_raw,
+                    "Nemotron-H: UnifiedMoeLayer expert setup complete"
+                );
             }
 
             if let Some(c) = &canon {
@@ -2192,6 +2447,7 @@ impl NemotronHBackend {
             pending_meta: HashMap::new(),
             rows_cap: 0,
             dec_graph_states: HashMap::new(),
+            has_tiered_moe: any_tiered_moe,
             max_rows,
             num_kv_blocks: num_blocks,
             kv_block_size: block_size,
@@ -2676,204 +2932,16 @@ impl NhRank {
         self.give(logits);
         self.lap("route");
         self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
-        let shape = MoeShape {
-            exp_start: sh.exp_start as u32,
-            exp_cnt: sh.local_exp as u32,
-            n_exp_total: ne as u32,
-            top_k: tk as u32,
-            n_in: h as u32,
-            n_ff: c.moe_ff as u32,
-            up_ty: w.up.ty,
-            gate_ty: w.up.ty,
-            down_ty: w.down.ty,
-            act_kind: 2,
-            clamp: 0.0,
-            frag: w.up.frag,
-        };
-        if let (true, Some(i8m), Some(up_i8), Some(dn_i8)) = (ne <= 512, &self.i8_moe, &w.up.i8, &w.down.i8) {
-            let n_pairs = m * tk;
-            let mut sc = self.moe_bufs.borrow_mut();
-            let sc = &mut *sc;
-            if sc.i8_perm.len() < n_pairs {
-                sc.i8_perm = self.s.alloc_zeros::<u32>(n_pairs)?;
+        match &w.experts {
+            MoeExperts::ResidentUnified(um) => {
+                self.run_unified_resident_moe(um, &ids, &tw, normed, act, out, m)?;
             }
-            let need_tiles = (ne + n_pairs.div_ceil(16) + 1) * 4;
-            if sc.i8_tiles.len() < need_tiles {
-                sc.i8_tiles = self.s.alloc_zeros::<u32>(need_tiles)?;
+            MoeExperts::Tiered(unified) => {
+                self.run_unified_tiered_moe(unified, &ids, &tw, normed, act, out, m)?;
             }
-            let need_inter = n_pairs * c.moe_ff;
-            if sc.i8_inter.len() < need_inter {
-                sc.i8_inter = self.s.alloc_zeros::<f32>(need_inter)?;
+            MoeExperts::ResidentRaw { up, down } => {
+                self.run_raw_moe(up, down, &ids, &tw, normed, act, out, m)?;
             }
-            let need_inter_act = n_pairs * (c.moe_ff / 32) * 40;
-            if sc.inter_act.len() < need_inter_act {
-                sc.inter_act = self.s.alloc_zeros::<u8>(need_inter_act)?;
-            }
-            let act_in = if let Some(a) = act {
-                a
-            } else {
-                let need_z = m * (h / 32) * 40;
-                if sc.z_act.len() < need_z {
-                    sc.z_act = self.s.alloc_zeros::<u8>(need_z)?;
-                }
-                self.k.quantize_act_q8(&mut sc.z_act, normed, (m * h / 32) as u32)?;
-                &sc.z_act
-            };
-            let max_tiles = if m == 1 {
-                i8m.launch_m1(
-                    &self.s,
-                    up_i8.kind,
-                    &mut sc.i8_inter,
-                    act_in,
-                    &ids,
-                    &up_i8.p0_ptrs,
-                    &up_i8.p1_ptrs,
-                    up_i8.p2_ptrs.as_ref(),
-                    None,
-                    h,
-                    c.moe_ff,
-                    tk,
-                    false,
-                    false,
-                )?;
-                0
-            } else {
-                let mt =
-                    i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, &ids, ne, n_pairs)?;
-                i8m.launch_grouped(
-                    &self.s,
-                    up_i8.kind,
-                    &mut sc.i8_inter,
-                    act_in,
-                    &sc.i8_tiles,
-                    &sc.i8_tmeta,
-                    &sc.i8_perm,
-                    &up_i8.p0_ptrs,
-                    &up_i8.p1_ptrs,
-                    up_i8.p2_ptrs.as_ref(),
-                    None,
-                    h,
-                    c.moe_ff,
-                    tk,
-                    mt,
-                    false,
-                    false,
-                )?;
-                mt
-            };
-            self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
-            self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
-            if m == 1 {
-                i8m.launch_m1(
-                    &self.s,
-                    dn_i8.kind,
-                    out,
-                    &sc.inter_act,
-                    &ids,
-                    &dn_i8.p0_ptrs,
-                    &dn_i8.p1_ptrs,
-                    dn_i8.p2_ptrs.as_ref(),
-                    Some(&*tw),
-                    c.moe_ff,
-                    h,
-                    tk,
-                    true,
-                    true,
-                )?;
-            } else {
-                i8m.launch_grouped(
-                    &self.s,
-                    dn_i8.kind,
-                    out,
-                    &sc.inter_act,
-                    &sc.i8_tiles,
-                    &sc.i8_tmeta,
-                    &sc.i8_perm,
-                    &dn_i8.p0_ptrs,
-                    &dn_i8.p1_ptrs,
-                    dn_i8.p2_ptrs.as_ref(),
-                    Some(&*tw),
-                    c.moe_ff,
-                    h,
-                    tk,
-                    max_tiles,
-                    true,
-                    true,
-                )?;
-            }
-        } else if w.up.frag {
-            if m <= crate::moe::MAX_TOKENS {
-                let mut sc = self.moe_bufs.borrow_mut();
-                let sc = &mut *sc;
-                self.gm.forward(
-                    &self.s,
-                    out,
-                    normed,
-                    &ids,
-                    &tw,
-                    &w.up.ptrs,
-                    None,
-                    &w.down.ptrs,
-                    &shape,
-                    m,
-                    MoeBufs {
-                        z_act: &mut sc.z_act,
-                        exp_counts: &mut sc.counts,
-                        exp_pairs: &mut sc.pairs,
-                        active: &mut sc.active,
-                        n_active: &mut sc.n_active,
-                        inter_act: &mut sc.inter_act,
-                    },
-                )?;
-            } else {
-                self.gm.forward_prefill(&self.s, out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
-            }
-        } else if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
-            let mut sc = self.moe_bufs.borrow_mut();
-            let sc = &mut *sc;
-            self.gm.forward(
-                &self.s,
-                out,
-                normed,
-                &ids,
-                &tw,
-                &w.up.ptrs,
-                None,
-                &w.down.ptrs,
-                &shape,
-                m,
-                MoeBufs {
-                    z_act: &mut sc.z_act,
-                    exp_counts: &mut sc.counts,
-                    exp_pairs: &mut sc.pairs,
-                    active: &mut sc.active,
-                    n_active: &mut sc.n_active,
-                    inter_act: &mut sc.inter_act,
-                },
-            )?;
-        } else if self.k.moe_w8a8_supports(&[w.up.ty, w.down.ty], h, c.moe_ff, sh.local_exp)
-            && (m >= nh_w8a8_min() || !crate::moe::prefill_prefers_grouped(&shape, m))
-        {
-            self.k.moe_prefill_w8a8(
-                out,
-                normed,
-                &ids,
-                &tw,
-                &w.up.ptrs,
-                None,
-                &w.down.ptrs,
-                sh.exp_start as u32,
-                sh.local_exp as u32,
-                m,
-                tk,
-                h,
-                c.moe_ff,
-                (w.up.ty, w.up.ty, w.down.ty),
-                2,
-                0.0,
-            )?;
-        } else {
-            self.gm.forward_prefill(&self.s, out, normed, &ids, &tw, &w.up.ptrs, None, &w.down.ptrs, &shape, m)?;
         }
         drop((ids, tw));
         self.lap("experts");
@@ -2887,6 +2955,432 @@ impl NhRank {
             self.give(shd);
         }
         self.lap("shared");
+        Ok(())
+    }
+
+    /// Execute a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
+    /// `M>=2` uses `BM=16` `launch_grouped`. Zero cache lookup, zero `RefCell` borrow.
+    #[allow(clippy::too_many_arguments)]
+    fn run_unified_resident_moe(
+        &self,
+        um: &UnifiedMoeLayer,
+        ids: &CudaSlice<u32>,
+        tw: &CudaSlice<f32>,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+        out: &mut CudaSlice<f32>,
+        m: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let (h, ne, tk) = (c.hidden, c.n_exp, c.top_k);
+        let i8m = self.i8_moe.as_ref().context("resident unified MoE requires I8MoeKernels")?;
+        let n_pairs = m * tk;
+        let mut sc = self.moe_bufs.borrow_mut();
+        let sc = &mut *sc;
+        if sc.i8_perm.len() < n_pairs {
+            sc.i8_perm = self.s.alloc_zeros::<u32>(n_pairs)?;
+        }
+        let need_tiles = (ne + n_pairs.div_ceil(16) + 1) * 4;
+        if sc.i8_tiles.len() < need_tiles {
+            sc.i8_tiles = self.s.alloc_zeros::<u32>(need_tiles)?;
+        }
+        let need_inter = n_pairs * c.moe_ff;
+        if sc.i8_inter.len() < need_inter {
+            sc.i8_inter = self.s.alloc_zeros::<f32>(need_inter)?;
+        }
+        let need_inter_act = n_pairs * (c.moe_ff / 32) * 40;
+        if sc.inter_act.len() < need_inter_act {
+            sc.inter_act = self.s.alloc_zeros::<u8>(need_inter_act)?;
+        }
+        let act_in = if let Some(a) = act {
+            a
+        } else {
+            let need_z = m * (h / 32) * 40;
+            if sc.z_act.len() < need_z {
+                sc.z_act = self.s.alloc_zeros::<u8>(need_z)?;
+            }
+            self.k.quantize_act_q8(&mut sc.z_act, normed, (m * h / 32) as u32)?;
+            &sc.z_act
+        };
+        let max_tiles = if m == 1 {
+            0
+        } else {
+            i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, ids, ne, n_pairs)?
+        };
+        um.up.launch(
+            i8m,
+            &self.s,
+            m,
+            &mut sc.i8_inter,
+            act_in,
+            ids,
+            &sc.i8_tiles,
+            &sc.i8_tmeta,
+            &sc.i8_perm,
+            None,
+            tk,
+            max_tiles,
+            false,
+            false,
+        )?;
+        self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+        self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+        um.down.launch(
+            i8m,
+            &self.s,
+            m,
+            out,
+            &sc.inter_act,
+            ids,
+            &sc.i8_tiles,
+            &sc.i8_tmeta,
+            &sc.i8_perm,
+            Some(tw),
+            tk,
+            max_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Execute a tiered [`UnifiedMoeLayer`] via [`UnifiedMoeLayer::run_waves`]: filters to experts
+    /// owned by this rank (`exp_start..exp_start + local_exp`), uses zero-sort `launch_m1` at `M=1`
+    /// and `BM=16` `launch_grouped` at `M>=2`, and splits cleanly into slot-sized waves when
+    /// `active_unique > n_slots`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_unified_tiered_moe(
+        &self,
+        unified: &RefCell<UnifiedMoeLayer>,
+        ids: &CudaSlice<u32>,
+        tw: &CudaSlice<f32>,
+        normed: &CudaSlice<f32>,
+        act: Option<&CudaSlice<u8>>,
+        out: &mut CudaSlice<f32>,
+        m: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let sh = &self.shard;
+        let (h, ne, tk) = (c.hidden, c.n_exp, c.top_k);
+        let (e_lo, e_hi) = (sh.exp_start, sh.exp_start + sh.local_exp);
+        let i8m = self.i8_moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
+        let n_pairs = m * tk;
+        let need_tiles = (ne + n_pairs.div_ceil(16) + 1) * 4;
+        let need_inter = n_pairs * c.moe_ff;
+        let need_inter_act = n_pairs * (c.moe_ff / 32) * 40;
+        {
+            let mut sc = self.moe_bufs.borrow_mut();
+            if sc.i8_perm.len() < n_pairs {
+                sc.i8_perm = self.s.alloc_zeros::<u32>(n_pairs)?;
+            }
+            if sc.i8_tiles.len() < need_tiles {
+                sc.i8_tiles = self.s.alloc_zeros::<u32>(need_tiles)?;
+            }
+            if sc.i8_inter.len() < need_inter {
+                sc.i8_inter = self.s.alloc_zeros::<f32>(need_inter)?;
+            }
+            if sc.inter_act.len() < need_inter_act {
+                sc.inter_act = self.s.alloc_zeros::<u8>(need_inter_act)?;
+            }
+            if act.is_none() {
+                let need_z = m * (h / 32) * 40;
+                if sc.z_act.len() < need_z {
+                    sc.z_act = self.s.alloc_zeros::<u8>(need_z)?;
+                }
+                self.k.quantize_act_q8(&mut sc.z_act, normed, (m * h / 32) as u32)?;
+            }
+        }
+        self.s.synchronize()?;
+        let ids_u32 = self.s.clone_dtoh(&ids.slice(0..n_pairs))?;
+        let active_eids: Vec<usize> =
+            ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
+        if active_eids.is_empty() {
+            return Ok(());
+        }
+        let mut wts_host: Option<Vec<f32>> = None;
+        let mut um = unified.borrow_mut();
+        let mut first_wave = true;
+        um.run_waves(&self.s, &active_eids, &[], |um_ref, plan| {
+            let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
+            first_wave = false;
+            let mut sc = self.moe_bufs.borrow_mut();
+            let sc = &mut *sc;
+            let act_in = act.unwrap_or(&sc.z_act);
+            if m == 1 {
+                if !multi_wave {
+                    um_ref.up.launch(
+                        i8m,
+                        &self.s,
+                        1,
+                        &mut sc.i8_inter,
+                        act_in,
+                        ids,
+                        &sc.i8_tiles,
+                        &sc.i8_tmeta,
+                        &sc.i8_perm,
+                        None,
+                        tk,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+                    self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                    um_ref.down.launch(
+                        i8m,
+                        &self.s,
+                        1,
+                        out,
+                        &sc.inter_act,
+                        ids,
+                        &sc.i8_tiles,
+                        &sc.i8_tmeta,
+                        &sc.i8_perm,
+                        Some(tw),
+                        tk,
+                        0,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    if wts_host.is_none() {
+                        wts_host = Some(self.s.clone_dtoh(&tw.slice(0..n_pairs))?);
+                    }
+                    let w_all = wts_host.as_deref().unwrap_or(&[]);
+                    let mut in_wave = vec![false; ne];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < ne {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let mut wave_ids = Vec::with_capacity(n_pairs);
+                    let mut wave_wts = Vec::with_capacity(n_pairs);
+                    for (p, &eid) in ids_u32.iter().enumerate() {
+                        let e = eid as usize;
+                        if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                            wave_ids.push(eid);
+                            wave_wts.push(w_all[p]);
+                        }
+                    }
+                    if !wave_ids.is_empty() {
+                        let wave_k = wave_ids.len();
+                        let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
+                        let wave_wts_dev = self.s.clone_htod(&wave_wts)?;
+                        um_ref.up.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            &mut sc.i8_inter,
+                            act_in,
+                            &wave_ids_dev,
+                            &sc.i8_tiles,
+                            &sc.i8_tmeta,
+                            &sc.i8_perm,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        let wave_inter = wave_k * c.moe_ff;
+                        self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, wave_inter as u32)?;
+                        self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (wave_inter / 32) as u32)?;
+                        um_ref.down.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            out,
+                            &sc.inter_act,
+                            &wave_ids_dev,
+                            &sc.i8_tiles,
+                            &sc.i8_tmeta,
+                            &sc.i8_perm,
+                            Some(&wave_wts_dev),
+                            wave_k,
+                            0,
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+            } else {
+                let max_tiles = if !multi_wave {
+                    i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, ids, ne, n_pairs)?
+                } else {
+                    let mut in_wave = vec![false; ne];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < ne {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let wave_ids: Vec<u32> = ids_u32
+                        .iter()
+                        .map(|&eid| {
+                            let e = eid as usize;
+                            if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                                eid
+                            } else {
+                                u32::MAX
+                            }
+                        })
+                        .collect();
+                    let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
+                    i8m.sort_pairs(
+                        &self.s,
+                        &mut sc.i8_perm,
+                        &mut sc.i8_tiles,
+                        &mut sc.i8_tmeta,
+                        &wave_ids_dev,
+                        ne,
+                        n_pairs,
+                    )?
+                };
+                um_ref.up.launch(
+                    i8m,
+                    &self.s,
+                    m,
+                    &mut sc.i8_inter,
+                    act_in,
+                    ids,
+                    &sc.i8_tiles,
+                    &sc.i8_tmeta,
+                    &sc.i8_perm,
+                    None,
+                    tk,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+                self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                um_ref.down.launch(
+                    i8m,
+                    &self.s,
+                    m,
+                    out,
+                    &sc.inter_act,
+                    ids,
+                    &sc.i8_tiles,
+                    &sc.i8_tmeta,
+                    &sc.i8_perm,
+                    Some(tw),
+                    tk,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
+            if multi_wave {
+                self.s.synchronize()?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_raw_moe(
+        &self,
+        up: &Bank,
+        down: &Bank,
+        ids: &CudaSlice<u32>,
+        tw: &CudaSlice<f32>,
+        normed: &CudaSlice<f32>,
+        _act: Option<&CudaSlice<u8>>,
+        out: &mut CudaSlice<f32>,
+        m: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let sh = &self.shard;
+        let (h, ne, tk) = (c.hidden, c.n_exp, c.top_k);
+        let shape = MoeShape {
+            exp_start: sh.exp_start as u32,
+            exp_cnt: sh.local_exp as u32,
+            n_exp_total: ne as u32,
+            top_k: tk as u32,
+            n_in: h as u32,
+            n_ff: c.moe_ff as u32,
+            up_ty: up.ty,
+            gate_ty: up.ty,
+            down_ty: down.ty,
+            act_kind: 2,
+            clamp: 0.0,
+            frag: up.frag,
+        };
+        if up.frag {
+            if m <= crate::moe::MAX_TOKENS {
+                let mut sc = self.moe_bufs.borrow_mut();
+                let sc = &mut *sc;
+                self.gm.forward(
+                    &self.s,
+                    out,
+                    normed,
+                    ids,
+                    tw,
+                    &up.ptrs,
+                    None,
+                    &down.ptrs,
+                    &shape,
+                    m,
+                    MoeBufs {
+                        z_act: &mut sc.z_act,
+                        exp_counts: &mut sc.counts,
+                        exp_pairs: &mut sc.pairs,
+                        active: &mut sc.active,
+                        n_active: &mut sc.n_active,
+                        inter_act: &mut sc.inter_act,
+                    },
+                )?;
+            } else {
+                self.gm.forward_prefill(&self.s, out, normed, ids, tw, &up.ptrs, None, &down.ptrs, &shape, m)?;
+            }
+        } else if m <= crate::moe::MAX_TOKENS && m < nh_w8a8_min() {
+            let mut sc = self.moe_bufs.borrow_mut();
+            let sc = &mut *sc;
+            self.gm.forward(
+                &self.s,
+                out,
+                normed,
+                ids,
+                tw,
+                &up.ptrs,
+                None,
+                &down.ptrs,
+                &shape,
+                m,
+                MoeBufs {
+                    z_act: &mut sc.z_act,
+                    exp_counts: &mut sc.counts,
+                    exp_pairs: &mut sc.pairs,
+                    active: &mut sc.active,
+                    n_active: &mut sc.n_active,
+                    inter_act: &mut sc.inter_act,
+                },
+            )?;
+        } else if self.k.moe_w8a8_supports(&[up.ty, down.ty], h, c.moe_ff, sh.local_exp)
+            && (m >= nh_w8a8_min() || !crate::moe::prefill_prefers_grouped(&shape, m))
+        {
+            self.k.moe_prefill_w8a8(
+                out,
+                normed,
+                ids,
+                tw,
+                &up.ptrs,
+                None,
+                &down.ptrs,
+                sh.exp_start as u32,
+                sh.local_exp as u32,
+                m,
+                tk,
+                h,
+                c.moe_ff,
+                (up.ty, up.ty, down.ty),
+                2,
+                0.0,
+            )?;
+        } else {
+            self.gm.forward_prefill(&self.s, out, normed, ids, tw, &up.ptrs, None, &down.ptrs, &shape, m)?;
+        }
         Ok(())
     }
 
@@ -2948,7 +3442,7 @@ impl NhRank {
                 && match layer {
                     LayerW::Mamba(w) => w.in_proj.i8tc.is_some(),
                     LayerW::Attn(w) => w.q.i8tc.is_some() || w.k.i8tc.is_some() || w.v.i8tc.is_some(),
-                    LayerW::Moe(w) => w.up.i8.is_some() || w.up_sh.as_ref().is_some_and(|u| u.i8tc.is_some()),
+                    LayerW::Moe(w) => w.experts.is_i8() || w.up_sh.as_ref().is_some_and(|u| u.i8tc.is_some()),
                     LayerW::Mlp(w) => w.up.i8tc.is_some(),
                 };
             if need_act {
@@ -3242,8 +3736,9 @@ impl NemotronHBackend {
         let world = self.tp.world();
         let ar_bytes_ok =
             world == 1 || (self.tp.events.spin_enabled() && m * self.cfg.hidden < TpEventBarrier::seg_min());
-        let gkey = (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm && ar_bytes_ok)
-            .then_some((n_items, max_blocks));
+        let gkey =
+            (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm && ar_bytes_ok && !self.has_tiered_moe)
+                .then_some((n_items, max_blocks));
         let gaction = gkey.and_then(|key| match self.dec_graph_states.get(&key).copied() {
             None => Some((key, GraphAction::Warm)),
             Some(TpGraphState::Warmed) => Some((key, GraphAction::Capture)),

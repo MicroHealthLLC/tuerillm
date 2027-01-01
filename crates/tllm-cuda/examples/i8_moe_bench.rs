@@ -46,12 +46,13 @@ fn main() -> Result<()> {
         (GgmlType::IQ3S, "tllm_repack_iq3s_i8tc", "tllm_i8_moe_iq3s_acc", 2),
         (GgmlType::IQ3XXS, "tllm_repack_iq3xxs_i8tc", "tllm_i8_moe_iq3xxs_acc", 3),
         (GgmlType::IQ4XS, "tllm_repack_iq4xs_i8tc", "tllm_i8_moe_iq4xs_acc", 4),
-        (GgmlType::IQ2XXS, "tllm_repack_iq2xxs_q4_i8tc", "tllm_i8_moe_iq2xxs_acc", 5),
-        (GgmlType::IQ2XS, "tllm_repack_iq2xs_q4_i8tc", "tllm_i8_moe_iq2_acc", 6),
-        (GgmlType::IQ2S, "tllm_repack_iq2s_q4_i8tc", "tllm_i8_moe_iq2_acc", 6),
+        (GgmlType::IQ2XXS, "tllm_repack_iq2xxs_p3_i8tc", "tllm_i8_moe_iq2xxs_acc", 5),
+        (GgmlType::IQ2XS, "tllm_repack_iq2xs_p3_i8tc", "tllm_i8_moe_iq2_acc", 6),
+        (GgmlType::IQ2S, "tllm_repack_iq2s_p3_i8tc", "tllm_i8_moe_iq2_acc", 6),
         (GgmlType::Q2K, "tllm_repack_q2k_i8tc", "tllm_i8_moe_q2k_acc", 7),
         (GgmlType::Q3K, "tllm_repack_q3k_i8tc", "tllm_i8_moe_q3k_acc", 8),
         (GgmlType::IQ1S, "tllm_repack_iq1s_i8tc", "tllm_i8_moe_iq1s_acc", 9),
+        (GgmlType::IQ1M, "tllm_repack_iq1m_i8tc", "tllm_i8_moe_iq1m_acc", 10),
     ];
 
     for (ty, rep_name, moe_name, kind) in cases {
@@ -63,7 +64,7 @@ fn main() -> Result<()> {
             1 => (kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             7 => (kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             8 => (kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
-            9 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            5 | 6 | 9 | 10 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
             _ => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
         };
         let f_rep = mod_d.load_function(rep_name)?;
@@ -81,7 +82,9 @@ fn main() -> Result<()> {
                 for x in b.iter_mut() {
                     *x = (rng() >> 3) as u8;
                 }
-                b[0..2].copy_from_slice(&f16::from_f32(0.01 + (rng() % 40) as f32 * 1e-4).to_le_bytes());
+                if ty != GgmlType::IQ1M {
+                    b[0..2].copy_from_slice(&f16::from_f32(0.01 + (rng() % 40) as f32 * 1e-4).to_le_bytes());
+                }
                 if ty == GgmlType::Q4K {
                     b[2..4].copy_from_slice(&f16::from_f32(0.004 + (rng() % 15) as f32 * 1e-4).to_le_bytes());
                 } else if ty == GgmlType::Q2K {
@@ -89,6 +92,13 @@ fn main() -> Result<()> {
                     b[82..84].copy_from_slice(&f16::from_f32(0.004 + (rng() % 15) as f32 * 1e-4).to_le_bytes());
                 } else if ty == GgmlType::Q3K {
                     b[108..110].copy_from_slice(&f16::from_f32(0.01 + (rng() % 40) as f32 * 1e-4).to_le_bytes());
+                } else if ty == GgmlType::IQ1M {
+                    let db = f16::from_f32(0.01 + (rng() % 40) as f32 * 1e-4).to_bits();
+                    for i in 0..4 {
+                        let lo = u16::from_le_bytes([b[48 + i * 2], b[49 + i * 2]]) & 0x0FFF;
+                        b[48 + i * 2..50 + i * 2]
+                            .copy_from_slice(&(lo | (((db >> (i * 4)) & 0xF) << 12)).to_le_bytes());
+                    }
                 }
             }
             for r in 0..n_out {
@@ -202,7 +212,7 @@ fn main() -> Result<()> {
             1 => (kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             7 => (kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
             8 => (kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
-            9 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            5 | 6 | 9 | 10 => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
             _ => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
         };
         // Allocate distinct DRAM buffers per expert (zero L2 aliasing) for true cold-DRAM BW!

@@ -1607,6 +1607,14 @@ impl ExpertSet {
     fn scale(&self, e: usize) -> f32 {
         self.scale_host.as_ref().map_or(1.0, |v| v[e])
     }
+    /// Returns the device per-expert scale vector when present and not identically `1.0`.
+    fn non_unit_scale_dev(&self) -> Option<&CudaSlice<f32>> {
+        let sd = self.scale_dev.as_ref()?;
+        if self.scale_host.as_ref().is_some_and(|h| h.iter().all(|&x| (x - 1.0).abs() == 0.0)) {
+            return None;
+        }
+        Some(sd)
+    }
 }
 
 fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<ExpertSet> {
@@ -2157,6 +2165,10 @@ struct I8MoeScratch {
     tiles: CudaSlice<u32>,
     tmeta: CudaSlice<u32>,
     gu: CudaSlice<f32>,
+    pair_scales: CudaSlice<f32>,
+    scaled_wts: CudaSlice<f32>,
+    iota: CudaSlice<u32>,
+    gu_scaled: CudaSlice<f32>,
 }
 
 pub struct InklingBackend {
@@ -2613,7 +2625,7 @@ impl InklingBackend {
         if let (Some(_), Some(c)) = (&i8_moe, &canon) {
             const RESERVE_BYTES: u64 = 1536u64 << 20; // 1.5 GiB
             let check_set = |set: &ExpertSet, n_in: usize, n_out: usize| -> std::result::Result<(), &'static str> {
-                if set.scale_host.is_some() {
+                if set.scale_host.is_some() && set.scale_dev.is_none() {
                     return Err("scale_host");
                 }
                 if cfg.n_experts == 0 || set.w.len() != cfg.n_experts {
@@ -2642,11 +2654,13 @@ impl InklingBackend {
                                 | GgmlType::IQ2XS
                                 | GgmlType::IQ2S
                                 | GgmlType::IQ1S
+                                | GgmlType::IQ1M
                         ) && !n_in.is_multiple_of(256))
                         || (ty0 == GgmlType::NVFP4 && !n_in.is_multiple_of(64));
                     return Err(if bad_align { "n_in/n_out" } else { "unsupported ty" });
                 }
-                // `I8MoeKernels` implements the first 10 `I8tcKind` entries.
+                // `I8MoeKernels` implements the first 10 `I8tcKind` entries; `IQ1M` is guarded by
+                // `W4MarlinKernels::supports_i8tc` above so it activates once enabled in `w4_marlin.rs`.
                 if !matches!(
                     ty0,
                     GgmlType::Q8_0
@@ -2660,6 +2674,7 @@ impl InklingBackend {
                         | GgmlType::Q2K
                         | GgmlType::Q3K
                         | GgmlType::IQ1S
+                        | GgmlType::IQ1M
                 ) {
                     return Err("unsupported ty");
                 }
@@ -2850,8 +2865,26 @@ impl InklingBackend {
         let moe_wts = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top)?);
         let moe_mid = RefCell::new(s.alloc_zeros::<f32>(DEC_ROWS * max_top * max_ff)?);
         let any_i8 = layers.iter().any(|l| l.gate_up.i8.is_some() && l.down.i8.is_some());
+        let any_i8_gu_scale = layers
+            .iter()
+            .any(|l| l.gate_up.i8.is_some() && l.down.i8.is_some() && l.gate_up.non_unit_scale_dev().is_some());
+        let any_i8_scale = any_i8_gu_scale
+            || layers
+                .iter()
+                .any(|l| l.gate_up.i8.is_some() && l.down.i8.is_some() && l.down.non_unit_scale_dev().is_some());
         let i8_scr = if any_i8 {
             let dec_pairs = DEC_ROWS * max_top;
+            let (pair_scales, scaled_wts) = if any_i8_scale {
+                (s.alloc_zeros::<f32>(dec_pairs)?, s.alloc_zeros::<f32>(dec_pairs)?)
+            } else {
+                (s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<f32>(1)?)
+            };
+            let (iota, gu_scaled) = if any_i8_gu_scale {
+                let host_iota: Vec<u32> = (0..dec_pairs as u32).collect();
+                (s.clone_htod(&host_iota)?, s.alloc_zeros::<f32>(dec_pairs * 2 * max_ff)?)
+            } else {
+                (s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<f32>(1)?)
+            };
             RefCell::new(I8MoeScratch {
                 act_x: s.alloc_zeros::<u8>(DEC_ROWS * cfg.hidden.div_ceil(32) * 40)?,
                 act_mid: s.alloc_zeros::<u8>(dec_pairs * max_ff.div_ceil(32) * 40)?,
@@ -2859,6 +2892,10 @@ impl InklingBackend {
                 tiles: s.alloc_zeros::<u32>((cfg.n_experts + dec_pairs.div_ceil(16) + 1) * 4)?,
                 tmeta: s.alloc_zeros::<u32>(4)?,
                 gu: s.alloc_zeros::<f32>(dec_pairs * 2 * max_ff)?,
+                pair_scales,
+                scaled_wts,
+                iota,
+                gu_scaled,
             })
         } else {
             RefCell::new(I8MoeScratch {
@@ -2868,6 +2905,10 @@ impl InklingBackend {
                 tiles: s.alloc_zeros::<u32>(4)?,
                 tmeta: s.alloc_zeros::<u32>(4)?,
                 gu: s.alloc_zeros::<f32>(1)?,
+                pair_scales: s.alloc_zeros::<f32>(1)?,
+                scaled_wts: s.alloc_zeros::<f32>(1)?,
+                iota: s.alloc_zeros::<u32>(1)?,
+                gu_scaled: s.alloc_zeros::<f32>(1)?,
             })
         };
         ik.reserve_q(DEC_ROWS * cfg.hidden, DEC_ROWS * max_top * max_ff)?;
@@ -3317,6 +3358,23 @@ impl InklingBackend {
             if sc.gu.len() < need_gu {
                 sc.gu = self.s.alloc_zeros::<f32>(need_gu)?;
             }
+            let gu_sd = l.gate_up.non_unit_scale_dev();
+            let dn_sd = l.down.non_unit_scale_dev();
+            if (gu_sd.is_some() || dn_sd.is_some()) && sc.pair_scales.len() < n_pairs {
+                sc.pair_scales = self.s.alloc_zeros::<f32>(n_pairs)?;
+            }
+            if gu_sd.is_some() {
+                if sc.iota.len() < n_pairs {
+                    let host_iota: Vec<u32> = (0..n_pairs as u32).collect();
+                    sc.iota = self.s.clone_htod(&host_iota)?;
+                }
+                if sc.gu_scaled.len() < need_gu {
+                    sc.gu_scaled = self.s.alloc_zeros::<f32>(need_gu)?;
+                }
+            }
+            if dn_sd.is_some() && sc.scaled_wts.len() < n_pairs {
+                sc.scaled_wts = self.s.alloc_zeros::<f32>(n_pairs)?;
+            }
             self.ik.route(
                 &mut ids,
                 &mut wts,
@@ -3371,15 +3429,37 @@ impl InklingBackend {
                 )?;
                 mt
             };
+            let gu_for_situ = if let Some(sd) = gu_sd {
+                self.k.embed_gather(&mut sc.pair_scales, sd, &ids, 1, n_pairs as u32)?;
+                self.s.memset_zeros(&mut sc.gu_scaled.slice_mut(0..need_gu))?;
+                self.ik.scatter_add_w(
+                    &mut sc.gu_scaled,
+                    &sc.gu,
+                    &sc.iota.slice(0..n_pairs),
+                    &sc.pair_scales.slice(0..n_pairs),
+                    need_gu as u32,
+                    (2 * n_ff) as u32,
+                )?;
+                &sc.gu_scaled
+            } else {
+                &sc.gu
+            };
             self.ik.situ(
                 &mut mid,
-                &sc.gu,
+                gu_for_situ,
                 (n_pairs * n_ff) as u32,
                 n_ff as u32,
                 self.cfg.situ_beta,
                 self.cfg.situ_linear_beta,
             )?;
             self.k.quantize_act_q8(&mut sc.act_mid, &mid, (need_mid / 32) as u32)?;
+            let dn_wts: &CudaSlice<f32> = if let Some(sd) = dn_sd {
+                self.k.embed_gather(&mut sc.pair_scales, sd, &ids, 1, n_pairs as u32)?;
+                self.k.mul(&mut sc.scaled_wts, &wts, &sc.pair_scales, n_pairs as u32)?;
+                &sc.scaled_wts
+            } else {
+                &wts
+            };
             let mut out = self.buf(h)?;
             self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
             if m == 1 {
@@ -3392,7 +3472,7 @@ impl InklingBackend {
                     &dn_i8.p0_ptrs,
                     &dn_i8.p1_ptrs,
                     dn_i8.p2_ptrs.as_ref(),
-                    Some(&*wts),
+                    Some(dn_wts),
                     n_ff,
                     h,
                     top_k,
@@ -3411,7 +3491,7 @@ impl InklingBackend {
                     &dn_i8.p0_ptrs,
                     &dn_i8.p1_ptrs,
                     dn_i8.p2_ptrs.as_ref(),
-                    Some(&*wts),
+                    Some(dn_wts),
                     n_ff,
                     h,
                     top_k,

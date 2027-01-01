@@ -1389,7 +1389,7 @@ impl Dory2Backend {
     }
 
     fn proj(&self, p: &Proj, x: &CudaSlice<f32>, m: usize) -> Result<CudaSlice<f32>> {
-        if m <= 8
+        if m == 1
             && nvfp4_dp4a()
             && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in == p.parts[0].0.n_in)
             && p.parts[0].0.n_in.is_multiple_of(64)
@@ -1400,7 +1400,7 @@ impl Dory2Backend {
         if p.parts.len() == 1 {
             let (w, sc) = &p.parts[0];
             let done = match &self.canon {
-                Some(c) if m > 8 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
+                Some(c) if m > 1 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
                     c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?
                 }
                 _ => false,
@@ -1418,7 +1418,7 @@ impl Dory2Backend {
             let mut tmp = self.buf(w.n_out)?;
             let mut scaled = false;
             let done =
-                if m <= 8 && nvfp4_dp4a() && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in.is_multiple_of(64)
+                if m == 1 && nvfp4_dp4a() && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in.is_multiple_of(64)
                 {
                     let (mut xq, mut xd) = (self.buf(w.n_in / 4)?, self.buf(w.n_in / 16)?);
                     let nb = (m * w.n_in / 16) as u32;
@@ -1433,7 +1433,7 @@ impl Dory2Backend {
                     true
                 } else {
                     match &self.canon {
-                        Some(c) if m > 8 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
+                        Some(c) if m > 1 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
                             c.try_matmul(&self.k, w, &mut tmp, x, None, m as u32)?
                         }
                         _ => false,
