@@ -27,9 +27,13 @@
  *           15 = MXFP4   (4.25 bpw, 17 B / 32 wt exact raw GGUF, E8M0*0.5 + 2*E2M1 PRMT LUT16)
  *           16 = NVFP4   (4.50 bpw, 36 B / 64 wt exact raw layout, UE4M3*0.5 + 2*E2M1 PRMT LUT16)
  *           17 = FP8     (1.000x exact raw E4M3FN bytes + optional row_scale; branchless f16/f32)
+ *           18 = IQ1_M   (3.3125 bpw, 3-plane p0=MAG|SGN, p1=SC per-16, p2=D, {-9,-7,-1,+1,+7,+9})
+ *           19 = Q2_0    (2.250 bpw, 18 B / 64 wt exact raw GGUF, q2-1 in {-1,0,+1,+2})
+ *           20 = Q5_0    (5.500 bpw, 22 B / 32 wt exact raw GGUF, (q4|(hb<<4))-16)
+ *           21 = Q1_0    (1.125 bpw, 18 B / 128 wt exact raw GGUF, bit ? +d : -d)
  *        - Includes zero-sort `m=1` single-token MoE decode (`tllm_i8_hip_moe_m1` + typed aliases
  *          matching `tllm_i8_moe_m1_*`), zero-repack expert streaming MoE (`tllm_i8_hip_moe_pair`),
- *          `IQ1_S` 3-plane repack, and `FP8` quant/GEMV/GEMM.
+ *          `IQ1_S`/`IQ1_M` 3-plane repack, and `FP8` quant/GEMV/GEMM.
  *   2. Legacy `W4A16` (group=32 + LutKind) and grouped MoE kernels from `w4_w8_spec.h`.
  *
  * Weight byte layout (canonical row-major buffers, 256-wt superblock = 8 groups of 32):
@@ -71,6 +75,10 @@ enum TllmI8Fmt {
     TLLM_I8_MXFP4   = 15,
     TLLM_I8_NVFP4   = 16,
     TLLM_I8_FP8     = 17,
+    TLLM_I8_IQ1_M   = 18,
+    TLLM_I8_Q2_0    = 19,
+    TLLM_I8_Q5_0    = 20,
+    TLLM_I8_Q1_0    = 21,
 };
 
 struct alignas(4) TllmActQ8 {
@@ -175,6 +183,11 @@ __device__ __forceinline__ uint32_t hip_q5_hi_u8(uint32_t h4) {
 
 __device__ __forceinline__ uint32_t hip_q6_to_s8(uint32_t lo4, uint32_t qh8) {
     return hip_vsub4(lo4 | (hip_q2_4_to_u8(qh8) << 4), 0x20202020u);
+}
+
+__device__ __forceinline__ uint32_t hip_q1_to_s8(uint32_t n4) {
+    uint32_t m = (((n4 & 0xFu) ^ 0xFu) * 0x00204081u) & 0x01010101u;
+    return (m * 0xFFu) | 0x01010101u;
 }
 
 __device__ __forceinline__ float hip_e8m0_half(uint32_t e) {
@@ -468,6 +481,84 @@ __device__ __forceinline__ float hip_dot_iq1s_group(
     return float(idot) * (aq.d * sw);
 }
 
+/* IQ1_M canonical 3-plane row-major: same MAG|SGN as IQ1_S, per-16 3-bit scales sc_lo|(sc_hi<<4). */
+__device__ __forceinline__ float hip_dot_iq1m_group(
+    const uint8_t* mag_r, const uint8_t* sgn_r, const uint8_t* sc_r, const __half* d_r,
+    const TllmActQ8& aq, int g
+) {
+    const uint8_t* mg = mag_r + (size_t)g * 8;
+    const uint8_t* sg = sgn_r + (size_t)g * 4;
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(aq.qs);
+    int32_t dot_lo = 0, dot_hi = 0;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        uint32_t q16 = hip_ld_u16_ua(mg + t * 2);
+        uint32_t sgb = sg[t];
+        uint32_t b0 = hip_iq2_apply_sign(__byte_perm(0x00090701u, 0u,  q16       & 0x3333u), sgb & 0xFu);
+        uint32_t b1 = hip_iq2_apply_sign(__byte_perm(0x00090701u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+        dot_lo = hip_sdot4(b0, ap[t],     dot_lo);
+        dot_hi = hip_sdot4(b1, ap[t + 4], dot_hi);
+    }
+    uint32_t scp = sc_r[g];
+    int32_t s_lo = (int32_t)(1u + 2u * (scp & 0xFu));
+    int32_t s_hi = (int32_t)(1u + 2u * (scp >> 4));
+    return float(dot_lo * s_lo + dot_hi * s_hi) * (aq.d * __half2float(d_r[g >> 3]));
+}
+
+/* Q2_0 raw GGUF (GGML type 42, 2.250 bpw): 18 B / 64 wt (`f16 d`, `qs[16]`), `(q - 1) * d`. */
+__device__ __forceinline__ float hip_dot_q2_0_group(const uint8_t* row_p, const TllmActQ8& aq, int g) {
+    const int blk64 = g >> 1, half64 = g & 1;
+    const uint8_t* blk = row_p + (size_t)blk64 * 18;
+    float dw = hip_ld_f16_ua(blk);
+    const uint8_t* qg = blk + 2 + half64 * 8;
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(aq.qs);
+    int32_t idot = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t s8x4 = hip_vsub4(hip_q2_4_to_u8(qg[i]), 0x01010101u);
+        idot = hip_sdot4(s8x4, ap[i], idot);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
+/* Q5_0 raw GGUF (GGML type 6, 5.500 bpw): 22 B / 32 wt (`f16 d`, `u32 qh`, `qs[16]`), `q5 - 16`. */
+__device__ __forceinline__ float hip_dot_q5_0_group(const uint8_t* row_p, const TllmActQ8& aq, int g) {
+    const uint8_t* blk = row_p + (size_t)g * 22;
+    float dw = hip_ld_f16_ua(blk);
+    uint32_t qh = hip_ld_u32_ua(blk + 2);
+    const uint8_t* qg = blk + 6;
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(aq.qs);
+    int32_t idot = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t w4   = hip_ld_u32_ua(qg + i * 4);
+        uint32_t h_lo = (qh >> (i * 4)) & 0xFu;
+        uint32_t h_hi = (qh >> (16 + i * 4)) & 0xFu;
+        uint32_t b0   = hip_vsub4(( w4       & 0x0F0F0F0Fu) | hip_q5_hi_u8(h_lo), 0x10101010u);
+        uint32_t b1   = hip_vsub4(((w4 >> 4) & 0x0F0F0F0Fu) | hip_q5_hi_u8(h_hi), 0x10101010u);
+        idot = hip_sdot4(b0, ap[i],     idot);
+        idot = hip_sdot4(b1, ap[i + 4], idot);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
+/* Q1_0 raw GGUF (GGML type 41, 1.125 bpw): 18 B / 128 wt (`f16 d`, `qs[16]`), `bit ? +d : -d`. */
+__device__ __forceinline__ float hip_dot_q1_0_group(const uint8_t* row_p, const TllmActQ8& aq, int g) {
+    const int blk128 = g >> 2, sub32 = g & 3;
+    const uint8_t* blk = row_p + (size_t)blk128 * 18;
+    float dw = hip_ld_f16_ua(blk);
+    const uint8_t* qg = blk + 2 + sub32 * 4;
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(aq.qs);
+    int32_t idot = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t b = qg[i];
+        idot = hip_sdot4(hip_q1_to_s8(b & 0xFu), ap[i * 2],     idot);
+        idot = hip_sdot4(hip_q1_to_s8(b >> 4),   ap[i * 2 + 1], idot);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
 __device__ __forceinline__ float hip_dot_any_fmt_group(
     const uint8_t* Q, const uint8_t* SC, const __half* D,
     const TllmActQ8& aq, int row, int g, int k_groups, int k_sb, int N, int fmt
@@ -512,6 +603,14 @@ __device__ __forceinline__ float hip_dot_any_fmt_group(
         const uint8_t* sgn_r = Q + (size_t)N * k_groups * 8 + (size_t)row * k_groups * 4;
         return hip_dot_iq1s_group(mag_r, sgn_r, SC + (size_t)row * k_groups, D + (size_t)row * k_sb, aq, g);
     }
+    if (fmt == TLLM_I8_IQ1_M && SC && D) {
+        const uint8_t* mag_r = Q + (size_t)row * k_groups * 8;
+        const uint8_t* sgn_r = Q + (size_t)N * k_groups * 8 + (size_t)row * k_groups * 4;
+        return hip_dot_iq1m_group(mag_r, sgn_r, SC + (size_t)row * k_groups, D + (size_t)row * k_sb, aq, g);
+    }
+    if (fmt == TLLM_I8_Q2_0)  return hip_dot_q2_0_group(Q + (size_t)row * (k_groups >> 1) * 18, aq, g);
+    if (fmt == TLLM_I8_Q5_0)  return hip_dot_q5_0_group(Q + (size_t)row * k_groups * 22, aq, g);
+    if (fmt == TLLM_I8_Q1_0)  return hip_dot_q1_0_group(Q + (size_t)row * (k_groups >> 2) * 18, aq, g);
     if (SC && D) {
         return hip_dot_q4c_group_actq8(Q + (size_t)row * k_groups * 16,
                                        SC + (size_t)row * k_groups,
@@ -830,8 +929,8 @@ extern "C" __global__ void tllm_i8_hip_moe_pair(
 }
 
 /*
- * 6. Extended `TLLM-INT8` Direct-`ActQ8` GEMV (formats 0..16: Q2_K, Q3_K, Q5_K, Q6_K,
- *    Q4_0, IQ4_NL, IQ1_S 3-plane, MXFP4, NVFP4, plus legacy 0..7).
+ * 6. Extended `TLLM-INT8` Direct-`ActQ8` GEMV (formats 0..16, 18..21: Q2_K, Q3_K, Q5_K, Q6_K,
+ *    Q4_0, IQ4_NL, IQ1_S/IQ1_M 3-plane, MXFP4, NVFP4, Q2_0, Q5_0, Q1_0, plus legacy 0..7).
  */
 extern "C" __global__ void tllm_i8_ext_hip_gemv(
     float* __restrict__ out,
@@ -975,6 +1074,14 @@ DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_mxfp4,     TLLM_I8_MXFP4,   false)
 DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_mxfp4_acc, TLLM_I8_MXFP4,   true)
 DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_nvfp4,     TLLM_I8_NVFP4,   false)
 DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_nvfp4_acc, TLLM_I8_NVFP4,   true)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_iq1m,      TLLM_I8_IQ1_M,   false)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_iq1m_acc,  TLLM_I8_IQ1_M,   true)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q2_0,      TLLM_I8_Q2_0,    false)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q2_0_acc,  TLLM_I8_Q2_0,    true)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q5_0,      TLLM_I8_Q5_0,    false)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q5_0_acc,  TLLM_I8_Q5_0,    true)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q1_0,      TLLM_I8_Q1_0,    false)
+DECL_HIP_MOE_M1(tllm_i8_hip_moe_m1_q1_0_acc,  TLLM_I8_Q1_0,    true)
 
 /*
  * 8. `IQ1_S` Canonical 3-Plane Repack Kernel (raw 50 B/256 wt -> p0=MAG|SGN, p1=SC, p2=D).
@@ -1025,6 +1132,67 @@ extern "C" __global__ void tllm_repack_iq1s_hip(
     out_sc[(size_t)row * k_groups + g] = static_cast<uint8_t>(sc | (sc << 4));
     if (ib == 0) {
         out_d[(size_t)row * k_sb + sb] = __float2half(hip_ld_f16_ua(sp) * 0.125f);
+    }
+}
+
+/*
+ * 8b. `IQ1_M` Canonical 3-Plane Repack Kernel (raw 56 B/256 wt -> p0=MAG|SGN, p1=SC per-16, p2=D).
+ */
+extern "C" __global__ void tllm_repack_iq1m_hip(
+    uint8_t* __restrict__ out_mag_sgn,
+    uint8_t* __restrict__ out_sc,
+    __half*  __restrict__ out_d,
+    const uint8_t* __restrict__ src,
+    int K, int N
+) {
+    const int k_groups = K >> 5, k_sb = K >> 8;
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (row >= N || g >= k_groups) return;
+    const int sb = g >> 3, ib = g & 7;
+    const uint8_t* sp = src + ((size_t)row * k_sb + sb) * 56;
+
+    uint8_t* mg = out_mag_sgn + ((size_t)row * k_groups + g) * 8;
+    uint8_t* sg = out_mag_sgn + (size_t)N * k_groups * 8 + ((size_t)row * k_groups + g) * 4;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        uint32_t mp = 0u, spb = 0u;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            int j0 = t * 4 + e, j1 = 16 + j0;
+            int l0 = j0 >> 3, r0 = j0 & 7, l1 = j1 >> 3, r1 = j1 & 7;
+            uint32_t qhl0 = (uint32_t(sp[32 + ib * 2 + (l0 >> 1)]) >> (4 * (l0 & 1))) & 0xFu;
+            uint32_t qhl1 = (uint32_t(sp[32 + ib * 2 + (l1 >> 1)]) >> (4 * (l1 & 1))) & 0xFu;
+            uint32_t idx0 = uint32_t(sp[ib * 4 + l0]) | ((qhl0 & 7u) << 8);
+            uint32_t idx1 = uint32_t(sp[ib * 4 + l1]) | ((qhl1 & 7u) << 8);
+            uint32_t bp0 = idx0 * 8u + r0, bp1 = idx1 * 8u + r1;
+            int32_t v0 = ((int32_t)(((IQ1_GRID[bp0 >> 4] >> ((bp0 & 15u) * 2u)) & 3u) << 30)) >> 30;
+            int32_t v1 = ((int32_t)(((IQ1_GRID[bp1 >> 4] >> ((bp1 & 15u) * 2u)) & 3u) << 30)) >> 30;
+            int32_t q0 = v0 * 8 + ((qhl0 & 8u) ? -1 : 1);
+            int32_t q1 = v1 * 8 + ((qhl1 & 8u) ? -1 : 1);
+            uint32_t s0 = (q0 < 0) ? 1u : 0u, s1 = (q1 < 0) ? 1u : 0u;
+            int32_t a0 = (q0 < 0) ? -q0 : q0, a1 = (q1 < 0) ? -q1 : q1;
+            uint32_t m0 = (a0 == 1) ? 0u : ((a0 == 7) ? 1u : 2u);
+            uint32_t m1 = (a1 == 1) ? 0u : ((a1 == 7) ? 1u : 2u);
+            mp  |= (m0 << (e * 4)) | (m1 << (e * 4 + 2));
+            spb |= (s0 << e) | (s1 << (e + 4));
+        }
+        mg[t * 2]     = static_cast<uint8_t>(mp & 0xFFu);
+        mg[t * 2 + 1] = static_cast<uint8_t>((mp >> 8) & 0xFFu);
+        sg[t]         = static_cast<uint8_t>(spb);
+    }
+    uint16_t scw = hip_ld_u16_ua(sp + 48 + (ib >> 1) * 2);
+    uint32_t tmp = uint32_t(scw) >> (6 * (ib & 1));
+    out_sc[(size_t)row * k_groups + g] = static_cast<uint8_t>((tmp & 7u) | (((tmp >> 3) & 7u) << 4));
+    if (ib == 0) {
+        uint16_t s0 = hip_ld_u16_ua(sp + 48);
+        uint16_t s1 = hip_ld_u16_ua(sp + 50);
+        uint16_t s2 = hip_ld_u16_ua(sp + 52);
+        uint16_t s3 = hip_ld_u16_ua(sp + 54);
+        uint16_t scale_bits = static_cast<uint16_t>(
+            (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        __half d_h = *reinterpret_cast<const __half*>(&scale_bits);
+        out_d[(size_t)row * k_sb + sb] = __float2half(__half2float(d_h) * 0.125f);
     }
 }
 

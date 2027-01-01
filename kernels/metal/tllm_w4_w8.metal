@@ -25,8 +25,12 @@
  *           15 = MXFP4   (4.25 bpw, 17 B / 32 wt exact raw GGUF, E8M0*0.5 + 2*E2M1 LUT16)
  *           16 = NVFP4   (4.50 bpw, 36 B / 64 wt exact raw layout, UE4M3*0.5 + 2*E2M1 LUT16)
  *           17 = FP8     (1.000x exact raw E4M3FN bytes + optional row_scale; branchless f16/f32)
+ *           18 = IQ1_M   (3.3125 bpw, 3-plane p0=MAG|SGN, p1=SC per-16, p2=D, {-9,-7,-1,+1,+7,+9})
+ *           19 = Q2_0    (2.250 bpw, 18 B / 64 wt exact raw GGUF, q2-1 in {-1,0,+1,+2})
+ *           20 = Q5_0    (5.500 bpw, 22 B / 32 wt exact raw GGUF, (q4|(hb<<4))-16)
+ *           21 = Q1_0    (1.125 bpw, 18 B / 128 wt exact raw GGUF, bit ? +d : -d)
  *        - Zero-sort `m=1` single-token MoE decode (`tllm_i8_metal_moe_m1`) matching CUDA
- *          `tllm_i8_moe_m1_*` semantics across all formats `0..16`.
+ *          `tllm_i8_moe_m1_*` semantics across all formats `0..16, 18..21`.
  *        - Unified-memory zero-copy & zero-repack expert streaming (`tllm_i8_metal_moe_stream`)
  *          for low-memory desktop / overflow MoE.
  *        - Apple Silicon `simdgroup_matrix` (`simdgroup_float8x8` / `simdgroup_half8x8`) tiled
@@ -69,6 +73,10 @@ constant uint TLLM_I8_IQ1_S   = 14u;
 constant uint TLLM_I8_MXFP4   = 15u;
 constant uint TLLM_I8_NVFP4   = 16u;
 constant uint TLLM_I8_FP8     = 17u;
+constant uint TLLM_I8_IQ1_M   = 18u;
+constant uint TLLM_I8_Q2_0    = 19u;
+constant uint TLLM_I8_Q5_0    = 20u;
+constant uint TLLM_I8_Q1_0    = 21u;
 
 struct ActQ8 {
     float d;
@@ -172,6 +180,11 @@ inline uint q5_hi_u8(uint h4) {
 
 inline uint q6_to_s8(uint lo4, uint qh8) {
     return vsub4_u8(lo4 | (q2_4_to_u8(qh8) << 4), 0x20202020u);
+}
+
+inline uint q1_to_s8(uint n4) {
+    uint m = (((n4 & 0xFu) ^ 0xFu) * 0x00204081u) & 0x01010101u;
+    return (m * 0xFFu) | 0x01010101u;
 }
 
 inline float e8m0_half_f32(uint e) {
@@ -488,6 +501,84 @@ inline float dot_iq1s_group_actq8(
     return float(idot) * (aq.d * sw);
 }
 
+/* IQ1_M canonical 3-plane row-major: same MAG|SGN as IQ1_S, per-16 3-bit scales sc_lo|(sc_hi<<4). */
+inline float dot_iq1m_group_actq8(
+    device const uchar* mag_r,
+    device const uchar* sgn_r,
+    device const uchar* sc_r,
+    device const half*  d_r,
+    device const ActQ8& aq,
+    uint g
+) {
+    device const uchar* mg = mag_r + size_t(g) * 8u;
+    device const uchar* sg = sgn_r + size_t(g) * 4u;
+    device const uint*  ap = reinterpret_cast<device const uint*>(aq.qs);
+    int dot_lo = 0, dot_hi = 0;
+    for (uint t = 0u; t < 4u; ++t) {
+        uint q16 = uint(ld_u16_le(mg + t * 2u));
+        uint sgb = uint(sg[t]);
+        uint b0  = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u,  q16       & 0x3333u), sgb & 0xFu);
+        uint b1  = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+        dot_lo += dot4_u32_s8(b0, ap[t]);
+        dot_hi += dot4_u32_s8(b1, ap[t + 4u]);
+    }
+    uint scp   = uint(sc_r[g]);
+    int s_lo   = int(1u + 2u * (scp & 0xFu));
+    int s_hi   = int(1u + 2u * (scp >> 4));
+    float d_sb = float(d_r[g >> 3]);
+    return float(dot_lo * s_lo + dot_hi * s_hi) * (aq.d * d_sb);
+}
+
+/* Q2_0 raw GGUF (GGML type 42, 2.250 bpw): 18 B / 64 wt (`f16 d`, `qs[16]`), `(q - 1) * d`. */
+inline float dot_q2_0_group_actq8(device const uchar* row_p, device const ActQ8& aq, uint g) {
+    const uint blk64 = g >> 1, half64 = g & 1u;
+    device const uchar* blk = row_p + size_t(blk64) * 18u;
+    float dw = float(ld_f16_le(blk));
+    device const uchar* qg = blk + 2u + half64 * 8u;
+    device const uint*  ap = reinterpret_cast<device const uint*>(aq.qs);
+    int idot = 0;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint s8x4 = vsub4_u8(q2_4_to_u8(uint(qg[i])), 0x01010101u);
+        idot += dot4_u32_s8(s8x4, ap[i]);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
+/* Q5_0 raw GGUF (GGML type 6, 5.500 bpw): 22 B / 32 wt (`f16 d`, `u32 qh`, `qs[16]`), `q5 - 16`. */
+inline float dot_q5_0_group_actq8(device const uchar* row_p, device const ActQ8& aq, uint g) {
+    device const uchar* blk = row_p + size_t(g) * 22u;
+    float dw = float(ld_f16_le(blk));
+    uint qh  = ld_u32_le(blk + 2u);
+    device const uchar* qg = blk + 6u;
+    device const uint*  ap = reinterpret_cast<device const uint*>(aq.qs);
+    int idot = 0;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint w4   = ld_u32_le(qg + i * 4u);
+        uint h_lo = (qh >> (i * 4u)) & 0xFu;
+        uint h_hi = (qh >> (16u + i * 4u)) & 0xFu;
+        uint b0   = vsub4_u8(( w4       & 0x0F0F0F0Fu) | q5_hi_u8(h_lo), 0x10101010u);
+        uint b1   = vsub4_u8(((w4 >> 4) & 0x0F0F0F0Fu) | q5_hi_u8(h_hi), 0x10101010u);
+        idot += dot4_u32_s8(b0, ap[i]) + dot4_u32_s8(b1, ap[i + 4u]);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
+/* Q1_0 raw GGUF (GGML type 41, 1.125 bpw): 18 B / 128 wt (`f16 d`, `qs[16]`), `bit ? +d : -d`. */
+inline float dot_q1_0_group_actq8(device const uchar* row_p, device const ActQ8& aq, uint g) {
+    const uint blk128 = g >> 2, sub32 = g & 3u;
+    device const uchar* blk = row_p + size_t(blk128) * 18u;
+    float dw = float(ld_f16_le(blk));
+    device const uchar* qg = blk + 2u + sub32 * 4u;
+    device const uint*  ap = reinterpret_cast<device const uint*>(aq.qs);
+    int idot = 0;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint b = uint(qg[i]);
+        idot += dot4_u32_s8(q1_to_s8(b & 0xFu), ap[i * 2u]);
+        idot += dot4_u32_s8(q1_to_s8(b >> 4),   ap[i * 2u + 1u]);
+    }
+    return float(idot) * (aq.d * dw);
+}
+
 inline void metal_atomic_add_f32(device float* addr, float val) {
     device atomic_uint* a = reinterpret_cast<device atomic_uint*>(addr);
     uint expected = atomic_load_explicit(a, memory_order_relaxed);
@@ -500,7 +591,7 @@ inline void metal_atomic_add_f32(device float* addr, float val) {
     }
 }
 
-/* Unified dispatcher across all TLLM-INT8 formats 0..16 for one row & 32-K group. */
+/* Unified dispatcher across all TLLM-INT8 formats 0..16, 18..21 for one row & 32-K group. */
 inline float dot_any_fmt_group_actq8(
     device const uchar* q_base,
     device const uchar* sc_base,
@@ -550,6 +641,16 @@ inline float dot_any_fmt_group_actq8(
         device const half*  d_r   = d_base  + size_t(row) * k_sb;
         return dot_iq1s_group_actq8(mag_r, sgn_r, sc_r, d_r, aq, g);
     }
+    if (fmt == TLLM_I8_IQ1_M) {
+        device const uchar* mag_r = q_base + size_t(row) * k_groups * 8u;
+        device const uchar* sgn_r = q_base + size_t(N) * k_groups * 8u + size_t(row) * k_groups * 4u;
+        device const uchar* sc_r  = sc_base + size_t(row) * k_groups;
+        device const half*  d_r   = d_base  + size_t(row) * k_sb;
+        return dot_iq1m_group_actq8(mag_r, sgn_r, sc_r, d_r, aq, g);
+    }
+    if (fmt == TLLM_I8_Q2_0)   return dot_q2_0_group_actq8(q_base + size_t(row) * (k_groups >> 1) * 18u, aq, g);
+    if (fmt == TLLM_I8_Q5_0)   return dot_q5_0_group_actq8(q_base + size_t(row) * k_groups * 22u, aq, g);
+    if (fmt == TLLM_I8_Q1_0)   return dot_q1_0_group_actq8(q_base + size_t(row) * (k_groups >> 2) * 18u, aq, g);
     device const uchar* qr  = q_base  + size_t(row) * k_groups * 16u;
     device const uchar* scr = sc_base + size_t(row) * k_groups;
     device const half*  dr  = d_base  + size_t(row) * k_sb;
@@ -889,8 +990,8 @@ kernel void tllm_i8_metal_moe_stream(
 }
 
 /*
- * 6. Extended `TLLM-INT8` Direct-`ActQ8` GEMV (formats 0..16: Q2_K, Q3_K, Q5_K, Q6_K,
- *    Q4_0, IQ4_NL, IQ1_S 3-plane, MXFP4, NVFP4, plus legacy 0..7).
+ * 6. Extended `TLLM-INT8` Direct-`ActQ8` GEMV (formats 0..16, 18..21: Q2_K, Q3_K, Q5_K, Q6_K,
+ *    Q4_0, IQ4_NL, IQ1_S/IQ1_M 3-plane, MXFP4, NVFP4, Q2_0, Q5_0, Q1_0, plus legacy 0..7).
  *    Dispatch: `threadgroups = (ceil(N/4), 1, 1)`, `threadsPerTG = (128, 1, 1)`.
  */
 kernel void tllm_i8_ext_metal_gemv(
@@ -1026,6 +1127,69 @@ kernel void tllm_repack_iq1s_metal(
     out_sc[size_t(row) * k_groups + g] = uchar(sc | (sc << 4));
     if (ib == 0u) {
         out_d[size_t(row) * k_sb + sb] = half(float(ld_f16_le(sp)) * 0.125f);
+    }
+}
+
+/*
+ * 8b. `IQ1_M` Canonical 3-Plane Repack Kernel (raw 56 B/256 wt -> p0=MAG|SGN, p1=SC per-16, p2=D).
+ *     Codebook: `{-9, -7, -1, +1, +7, +9}` (magnitudes 0->1, 1->7, 2->9 + sign plane).
+ */
+kernel void tllm_repack_iq1m_metal(
+    device uchar* out_mag_sgn    [[buffer(0)]], /* [N, K/32, 8] MAG then [N, K/32, 4] SGN */
+    device uchar* out_sc         [[buffer(1)]], /* [N, K/32] u8: sc_lo | (sc_hi << 4) */
+    device half*  out_d          [[buffer(2)]], /* [N, K/256] f16: d * 0.125 */
+    device const uchar* src      [[buffer(3)]], /* raw GGUF IQ1_M [N, K/256 * 56] */
+    device const uint*  iq1_grid [[buffer(4)]], /* IQ1_GRID[1024] */
+    constant uint& K             [[buffer(5)]],
+    constant uint& N             [[buffer(6)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    const uint g   = gid.x;
+    const uint row = gid.y;
+    const uint k_groups = K >> 5;
+    const uint k_sb     = K >> 8;
+    if (row >= N || g >= k_groups) return;
+    const uint sb = g >> 3, ib = g & 7u;
+    device const uchar* sp = src + (size_t(row) * k_sb + sb) * 56u;
+
+    device uchar* mg = out_mag_sgn + (size_t(row) * k_groups + g) * 8u;
+    device uchar* sg = out_mag_sgn + size_t(N) * k_groups * 8u + (size_t(row) * k_groups + g) * 4u;
+    for (uint t = 0u; t < 4u; ++t) {
+        uint mp = 0u, spb = 0u;
+        for (uint e = 0u; e < 4u; ++e) {
+            uint j0 = t * 4u + e, j1 = 16u + j0;
+            uint l0 = j0 >> 3, r0 = j0 & 7u;
+            uint l1 = j1 >> 3, r1 = j1 & 7u;
+            uint qhl0 = (uint(sp[32u + ib * 2u + (l0 >> 1)]) >> (4u * (l0 & 1u))) & 0xFu;
+            uint qhl1 = (uint(sp[32u + ib * 2u + (l1 >> 1)]) >> (4u * (l1 & 1u))) & 0xFu;
+            uint idx0 = uint(sp[ib * 4u + l0]) | ((qhl0 & 7u) << 8);
+            uint idx1 = uint(sp[ib * 4u + l1]) | ((qhl1 & 7u) << 8);
+            uint bp0 = idx0 * 8u + r0, bp1 = idx1 * 8u + r1;
+            int v0 = (int((iq1_grid[bp0 >> 4] >> ((bp0 & 15u) * 2u)) & 3u) << 30) >> 30;
+            int v1 = (int((iq1_grid[bp1 >> 4] >> ((bp1 & 15u) * 2u)) & 3u) << 30) >> 30;
+            int q0 = v0 * 8 + ((qhl0 & 8u) != 0u ? -1 : 1);
+            int q1 = v1 * 8 + ((qhl1 & 8u) != 0u ? -1 : 1);
+            uint s0 = (q0 < 0) ? 1u : 0u, s1 = (q1 < 0) ? 1u : 0u;
+            int a0 = (q0 < 0) ? -q0 : q0, a1 = (q1 < 0) ? -q1 : q1;
+            uint m0 = (a0 == 1) ? 0u : ((a0 == 7) ? 1u : 2u);
+            uint m1 = (a1 == 1) ? 0u : ((a1 == 7) ? 1u : 2u);
+            mp  |= (m0 << (e * 4u)) | (m1 << (e * 4u + 2u));
+            spb |= (s0 << e) | (s1 << (e + 4u));
+        }
+        mg[t * 2u]      = uchar(mp & 0xFFu);
+        mg[t * 2u + 1u] = uchar((mp >> 8) & 0xFFu);
+        sg[t]           = uchar(spb);
+    }
+    ushort scw = ld_u16_le(sp + 48u + (ib >> 1) * 2u);
+    uint tmp = uint(scw) >> (6u * (ib & 1u));
+    out_sc[size_t(row) * k_groups + g] = uchar((tmp & 7u) | (((tmp >> 3) & 7u) << 4));
+    if (ib == 0u) {
+        uint s0 = uint(ld_u16_le(sp + 48u));
+        uint s1 = uint(ld_u16_le(sp + 50u));
+        uint s2 = uint(ld_u16_le(sp + 52u));
+        uint s3 = uint(ld_u16_le(sp + 54u));
+        ushort scale_bits = ushort((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        out_d[size_t(row) * k_sb + sb] = half(float(as_type<half>(scale_bits)) * 0.125f);
     }
 }
 

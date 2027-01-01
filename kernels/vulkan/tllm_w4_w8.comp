@@ -24,12 +24,17 @@
  *      15 = MXFP4   (4.25 bpw, 17 B / 32 wt exact raw GGUF, E8M0*0.5 + 2*E2M1 LUT16)
  *      16 = NVFP4   (4.50 bpw, 36 B / 64 wt exact raw layout, UE4M3*0.5 + 2*E2M1 LUT16)
  *      17 = FP8     (1.000x exact raw E4M3FN bytes + optional row_scale; branchless f16/f32)
+ *      18 = IQ1_M   (3.3125 bpw, 3-plane p0=MAG|SGN, p1=SC per-16, p2=D, {-9,-7,-1,+1,+7,+9})
+ *      19 = Q2_0    (2.250 bpw, 18 B / 64 wt exact raw GGUF, q2-1 in {-1,0,+1,+2})
+ *      20 = Q5_0    (5.500 bpw, 22 B / 32 wt exact raw GGUF, (q4|(hb<<4))-16)
+ *      21 = Q1_0    (1.125 bpw, 18 B / 128 wt exact raw GGUF, bit ? +d : -d)
  *   - Paths:
  *       `-DTLLM_INT8=1`                      -> `GL_EXT_integer_dot_product` (`dotPacked4x8EXT`) GEMV
  *       `-DTLLM_INT8=1 -DTLLM_USE_COOP_MAT=1`-> `GL_KHR_cooperative_matrix` INT8 `16x16x16` MMA
  *       `-DTLLM_INT8=1 -DTLLM_MOE_STREAM=1`  -> zero-repack expert-streaming MoE (`grid.y = n_pairs`)
  *       `-DTLLM_INT8=1 -DTLLM_MOE_M1=1`      -> zero-sort `m=1` single-token MoE decode (`grid.y = top_k`)
  *       `-DTLLM_INT8=1 -DTLLM_REPACK_IQ1S=1` -> `IQ1_S` raw 50 B/256 wt -> 3-plane repack
+ *       `-DTLLM_INT8=1 -DTLLM_REPACK_IQ1M=1` -> `IQ1_M` raw 56 B/256 wt -> 3-plane repack
  *       `-DTLLM_FP8=1`                       -> `FP8 (E4M3FN)` zero-atomic `m=1` GEMV
  *       `-DTLLM_FP8=1 -DTLLM_FP8_QUANT=1`    -> per-row amax FP32 -> E4M3FN quantizer
  *       `-DTLLM_FP8=1 -DTLLM_FP8_GEMM=1`     -> tiled GEMM (branchless E4M3FN -> f16 scaled by 2^-8)
@@ -78,6 +83,10 @@ const uint FMT_IQ1_S   = 14u;
 const uint FMT_MXFP4   = 15u;
 const uint FMT_NVFP4   = 16u;
 const uint FMT_FP8     = 17u;
+const uint FMT_IQ1_M   = 18u;
+const uint FMT_Q2_0    = 19u;
+const uint FMT_Q5_0    = 20u;
+const uint FMT_Q1_0    = 21u;
 
 const int LUT_IQ3XXS_S8[16] = int[16](-62,-52,-44,-36,-28,-20,-12,-4, 4,12,20,28,36,44,52,62);
 const int LUT_IQ4NL_S8[16]  = int[16](-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113);
@@ -94,7 +103,7 @@ layout(set = 0, binding = 5) readonly  buffer DBuf      { float16_t D[]; };   /*
 layout(set = 0, binding = 6) readonly  buffer EidBuf    { uint  eids[]; };
 layout(set = 0, binding = 7) readonly  buffer WtBuf     { float weights[]; };
 #endif
-#ifdef TLLM_REPACK_IQ1S
+#if defined(TLLM_REPACK_IQ1S) || defined(TLLM_REPACK_IQ1M)
 layout(set = 0, binding = 6) readonly  buffer Iq1GridBuf { uint iq1_grid[]; };
 layout(set = 0, binding = 7) writeonly buffer OutMagSgn  { uint8_t out_mag_sgn[]; };
 layout(set = 0, binding = 8) writeonly buffer OutScBuf   { uint8_t out_sc[]; };
@@ -202,6 +211,11 @@ uint q5_hi_u8(uint h4) {
 
 uint q6_to_s8(uint lo4, uint qh8) {
     return vsub4_u8(lo4 | (q2_4_to_u8(qh8) << 4), 0x20202020u);
+}
+
+uint q1_to_s8(uint n4) {
+    uint m = (((n4 & 0xFu) ^ 0xFu) * 0x00204081u) & 0x01010101u;
+    return (m * 0xFFu) | 0x01010101u;
 }
 
 float e8m0_half_f32(uint e) {
@@ -391,6 +405,74 @@ float eval_group_dot(uint row, uint g, uint a_off, uint q_off_u32, uint w8_off_b
         return float(idot) * (da * sw);
     }
 
+    if (p.fmt == FMT_IQ1_M) {
+        /* 3-plane canonical layout in W8 (p0=MAG|SGN), SC (p1, per-16 sc_lo|sc_hi<<4), D (p2). */
+        uint mg = w8_off_b + (row * k_groups + g) * 8u;
+        uint sg = w8_off_b + p.N * k_groups * 8u + (row * k_groups + g) * 4u;
+        int dot_lo = 0, dot_hi = 0;
+        for (uint t = 0u; t < 4u; ++t) {
+            uint q16 = ld_u16_w8(mg + t * 2u);
+            uint sgb = uint(W8[sg + t]);
+            uint b0 = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u,  q16       & 0x3333u), sgb & 0xFu);
+            uint b1 = iq2_apply_sign(byte_perm_sw(0x00090701u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+            dot_lo += dotPacked4x8EXT(int(b0), int(act_q8[a_off + 2u + t]));
+            dot_hi += dotPacked4x8EXT(int(b1), int(act_q8[a_off + 6u + t]));
+        }
+        uint scp = uint(SC[sc_off_b + row * k_groups + g]);
+        int s_lo = int(1u + 2u * (scp & 0xFu));
+        int s_hi = int(1u + 2u * (scp >> 4));
+        float d_sb = float(D[d_off_h + row * k_sb + sb]);
+        return float(dot_lo * s_lo + dot_hi * s_hi) * (da * d_sb);
+    }
+
+    if (p.fmt == FMT_Q2_0) {
+        /* Raw GGUF Q2_0 (GGML type 42, 2.250 bpw): 18 B / 64 wt (`f16 d`, `qs[16]`), `(q - 1) * d`. */
+        uint blk64 = g >> 1, half64 = g & 1u;
+        uint blk = w8_off_b + (row * (k_groups >> 1) + blk64) * 18u;
+        float dw = ld_q8_scale(blk);
+        uint qg  = blk + 2u + half64 * 8u;
+        int idot = 0;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint s8x4 = vsub4_u8(q2_4_to_u8(uint(W8[qg + i])), 0x01010101u);
+            idot += dotPacked4x8EXT(int(s8x4), int(act_q8[a_off + 2u + i]));
+        }
+        return float(idot) * (da * dw);
+    }
+
+    if (p.fmt == FMT_Q5_0) {
+        /* Raw GGUF Q5_0 (GGML type 6, 5.500 bpw): 22 B / 32 wt (`f16 d`, `u32 qh`, `qs[16]`), `q5 - 16`. */
+        uint blk = w8_off_b + (row * k_groups + g) * 22u;
+        float dw = ld_q8_scale(blk);
+        uint qh  = uint(ld_q8_word(blk + 2u));
+        uint qg  = blk + 6u;
+        int idot = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint w4   = uint(ld_q8_word(qg + i * 4u));
+            uint h_lo = (qh >> (i * 4u)) & 0xFu;
+            uint h_hi = (qh >> (16u + i * 4u)) & 0xFu;
+            uint b0   = vsub4_u8(( w4       & 0x0F0F0F0Fu) | q5_hi_u8(h_lo), 0x10101010u);
+            uint b1   = vsub4_u8(((w4 >> 4) & 0x0F0F0F0Fu) | q5_hi_u8(h_hi), 0x10101010u);
+            idot += dotPacked4x8EXT(int(b0), int(act_q8[a_off + 2u + i]));
+            idot += dotPacked4x8EXT(int(b1), int(act_q8[a_off + 6u + i]));
+        }
+        return float(idot) * (da * dw);
+    }
+
+    if (p.fmt == FMT_Q1_0) {
+        /* Raw GGUF Q1_0 (GGML type 41, 1.125 bpw): 18 B / 128 wt (`f16 d`, `qs[16]`), `bit ? +d : -d`. */
+        uint blk128 = g >> 2, sub32 = g & 3u;
+        uint blk = w8_off_b + (row * (k_groups >> 2) + blk128) * 18u;
+        float dw = ld_q8_scale(blk);
+        uint qg  = blk + 2u + sub32 * 4u;
+        int idot = 0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint b = uint(W8[qg + i]);
+            idot += dotPacked4x8EXT(int(q1_to_s8(b & 0xFu)), int(act_q8[a_off + 2u + i * 2u]));
+            idot += dotPacked4x8EXT(int(q1_to_s8(b >> 4)),   int(act_q8[a_off + 2u + i * 2u + 1u]));
+        }
+        return float(idot) * (da * dw);
+    }
+
     uint qb = q_off_u32 + (row * k_groups + g) * 4u;
     if (p.fmt == FMT_Q4_K) {
         uint sm_b = sc_off_b + (row * k_sb + sb) * 16u;
@@ -470,6 +552,57 @@ void main() {
     out_sc[row * k_groups + g] = uint8_t(sc | (sc << 4));
     if (ib == 0u) {
         out_d[row * k_sb + sb] = float16_t(ld_q8_scale(sp) * 0.125);
+    }
+}
+#elif defined(TLLM_REPACK_IQ1M)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+void main() {
+    uint g   = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint k_groups = p.K >> 5;
+    uint k_sb     = p.K >> 8;
+    if (row >= p.N || g >= k_groups) return;
+    uint sb = g >> 3, ib = g & 7u;
+    uint sp = (row * k_sb + sb) * 56u;
+    uint mg = (row * k_groups + g) * 8u;
+    uint sg = p.N * k_groups * 8u + (row * k_groups + g) * 4u;
+    for (uint t = 0u; t < 4u; ++t) {
+        uint mp = 0u, spb = 0u;
+        for (uint e = 0u; e < 4u; ++e) {
+            uint j0 = t * 4u + e, j1 = 16u + j0;
+            uint l0 = j0 >> 3, r0 = j0 & 7u, l1 = j1 >> 3, r1 = j1 & 7u;
+            uint qhl0 = (uint(W8[sp + 32u + ib * 2u + (l0 >> 1)]) >> (4u * (l0 & 1u))) & 0xFu;
+            uint qhl1 = (uint(W8[sp + 32u + ib * 2u + (l1 >> 1)]) >> (4u * (l1 & 1u))) & 0xFu;
+            uint idx0 = uint(W8[sp + ib * 4u + l0]) | ((qhl0 & 7u) << 8);
+            uint idx1 = uint(W8[sp + ib * 4u + l1]) | ((qhl1 & 7u) << 8);
+            uint bp0 = idx0 * 8u + r0, bp1 = idx1 * 8u + r1;
+            int v0 = int((iq1_grid[bp0 >> 4] >> ((bp0 & 15u) * 2u)) & 3u);
+            int v1 = int((iq1_grid[bp1 >> 4] >> ((bp1 & 15u) * 2u)) & 3u);
+            if (v0 >= 2) v0 -= 4;
+            if (v1 >= 2) v1 -= 4;
+            int q0 = v0 * 8 + ((qhl0 & 8u) != 0u ? -1 : 1);
+            int q1 = v1 * 8 + ((qhl1 & 8u) != 0u ? -1 : 1);
+            uint s0 = (q0 < 0) ? 1u : 0u, s1 = (q1 < 0) ? 1u : 0u;
+            int a0 = (q0 < 0) ? -q0 : q0, a1 = (q1 < 0) ? -q1 : q1;
+            uint m0 = (a0 == 1) ? 0u : ((a0 == 7) ? 1u : 2u);
+            uint m1 = (a1 == 1) ? 0u : ((a1 == 7) ? 1u : 2u);
+            mp  |= (m0 << (e * 4u)) | (m1 << (e * 4u + 2u));
+            spb |= (s0 << e) | (s1 << (e + 4u));
+        }
+        out_mag_sgn[mg + t * 2u]      = uint8_t(mp & 0xFFu);
+        out_mag_sgn[mg + t * 2u + 1u] = uint8_t((mp >> 8) & 0xFFu);
+        out_mag_sgn[sg + t]           = uint8_t(spb);
+    }
+    uint scw = ld_u16_w8(sp + 48u + (ib >> 1) * 2u);
+    uint tmp = scw >> (6u * (ib & 1u));
+    out_sc[row * k_groups + g] = uint8_t((tmp & 7u) | (((tmp >> 3) & 7u) << 4));
+    if (ib == 0u) {
+        uint s0 = ld_u16_w8(sp + 48u);
+        uint s1 = ld_u16_w8(sp + 50u);
+        uint s2 = ld_u16_w8(sp + 52u);
+        uint s3 = ld_u16_w8(sp + 54u);
+        uint scale_bits = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
+        out_d[row * k_sb + sb] = float16_t(float(unpackHalf2x16(scale_bits).x) * 0.125);
     }
 }
 #elif defined(TLLM_USE_COOP_MAT)
