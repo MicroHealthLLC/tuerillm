@@ -2941,7 +2941,11 @@ impl Dsv4Backend {
     /// step's deduplicated local active experts capped to `n_slots`. Zero-op for `Resident` layers
     /// or when no previous local expert IDs have been recorded yet.
     fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize]) -> Result<()> {
-        if last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("TLLM_DSV4_PREFETCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        });
+        if !enabled || last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
             return Ok(());
         }
         let MoeExperts::Tiered { layer: unified, .. } = &d.layers[il].experts else {

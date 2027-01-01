@@ -107,6 +107,33 @@ impl CanonicalWeightFormat {
     }
 }
 
+/// Estimated VRAM bytes after canonical `TLLM-INT8` repack (`W4MarlinKernels::i8tc_bytes`).
+///
+/// Most formats stay at `1.00×–1.03×` raw GGUF bytes, while `IQ2_*` (`IQ2P3`, `3.3125 bpw`) and
+/// `IQ3_XXS` expand significantly. Single source of truth used by `arch.rs` / `planner.rs` so
+/// `EP=4` vs `2× EP=2` auto-placement picks full-VRAM residency (e.g. `Ling-3.2-air IQ2_XXS`).
+pub fn i8tc_repack_bytes(ty: GgmlType, raw_bytes: u64) -> u64 {
+    let (num, den): (u64, u64) = match ty {
+        // IQ2P3 = 3.3125 bpw (53/128 B/w) vs raw IQ1_S (25/128), IQ1_M (28/128),
+        // IQ2_XXS (33/128), IQ2_XS (37/128), IQ2_S (41/128)
+        GgmlType::IQ1S => (53, 25),
+        GgmlType::IQ1M => (53, 28),
+        GgmlType::IQ2XXS => (53, 33),
+        GgmlType::IQ2XS => (53, 37),
+        GgmlType::IQ2S => (53, 41),
+        // IQ3_XXS: 138/98 (~1.41x); IQ3_S: 138/110 (~1.25x)
+        GgmlType::IQ3XXS => (69, 49),
+        GgmlType::IQ3S => (69, 55),
+        // Q3_K: 114/110; Q4_K: 148/144; Q5_K: 180/176; IQ4_XS: 138/136
+        GgmlType::Q3K => (57, 55),
+        GgmlType::Q4K => (148, 144),
+        GgmlType::Q5K => (180, 176),
+        GgmlType::IQ4XS => (138, 136),
+        _ => (1, 1),
+    };
+    raw_bytes.saturating_mul(num).div_ceil(den)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +150,22 @@ mod tests {
         assert_eq!(s.mins_bytes, 0);
         assert_eq!(s.q4_bytes, 6656 * 4096 / 2);
         assert_eq!(s.scales_bytes, (6656 / 32) * 4096 * 2);
+    }
+
+    #[test]
+    fn i8tc_repack_bytes_tracks_iq2_and_iq3_expansion() {
+        let raw = 10_000_000_000u64;
+        let iq1s = i8tc_repack_bytes(GgmlType::IQ1S, raw);
+        let iq1m = i8tc_repack_bytes(GgmlType::IQ1M, raw);
+        let iq2xxs = i8tc_repack_bytes(GgmlType::IQ2XXS, raw);
+        assert_eq!(iq1s, 21_200_000_000);
+        assert!(iq1m > 18_900_000_000 && iq1m < 19_000_000_000, "got {iq1m}");
+        assert!(iq2xxs > 16_000_000_000 && iq2xxs < 16_100_000_000, "got {iq2xxs}");
+        assert_eq!(i8tc_repack_bytes(GgmlType::Q8_0, raw), raw);
+        assert_eq!(i8tc_repack_bytes(GgmlType::Q2_0, raw), raw);
+        assert_eq!(i8tc_repack_bytes(GgmlType::Q1_0, raw), raw);
+        assert_eq!(i8tc_repack_bytes(GgmlType::Q5_0, raw), raw);
+        assert!(i8tc_repack_bytes(GgmlType::Q3K, raw) > raw && i8tc_repack_bytes(GgmlType::Q3K, raw) < 10_400_000_000);
+        assert!(i8tc_repack_bytes(GgmlType::Q4K, raw) > raw && i8tc_repack_bytes(GgmlType::Q4K, raw) < 10_300_000_000);
     }
 }

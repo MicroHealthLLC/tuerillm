@@ -34,7 +34,7 @@ use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
-use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
+use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
 use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 use crate::w4_marlin::{CanonicalLinear, I8MoeKernels, I8tcKind, W4MarlinKernels};
@@ -55,6 +55,8 @@ pub struct EngramCfg {
     pub primes: Vec<u64>,
     pub pad_id: usize,
     pub token_map: Vec<i64>,
+    /// Optional external Engram table filename from `ple.file` (e.g. `Hy4.1-flash-Engram-BF16.gguf`).
+    pub file: Option<String>,
 }
 
 const DEAD: i64 = -1;
@@ -116,12 +118,20 @@ pub struct Hy4Config {
     pub sinkhorn: usize,
     pub hc_eps: f32,
     pub n_head: usize,
+    /// Per-layer query head counts (`attention.head_count` array; e.g. 32 on global layers, 64 on SWA layers).
+    pub n_heads: Vec<usize>,
+    pub n_head_kv: usize,
     pub head_dim: usize,
+    pub value_dim: usize,
+    pub key_dim_mla: usize,
+    pub value_dim_mla: usize,
     pub rope_dim: usize,
+    pub rope_sections: Vec<usize>,
     pub kv_lora: usize,
     pub q_lora: usize,
     pub o_groups: usize,
     pub o_lora: usize,
+    pub hc_magnitude: f32,
     pub window: usize,
     /// `true` = SWA sliding-window MLA layer, `false` = global sparse IndexPool MLA layer.
     pub swa_pattern: Vec<bool>,
@@ -134,7 +144,10 @@ pub struct Hy4Config {
     pub idx_heads: usize,
     pub idx_dim: usize,
     pub idx_top_k: usize,
+    pub idx_kpool: usize,
+    pub idx_kpool_select_tail: bool,
     pub base: f64,
+    pub swa_base: f64,
     pub comp_base: f64,
     pub yarn_factor: f64,
     pub orig_ctx: f64,
@@ -156,7 +169,23 @@ pub struct Hy4Config {
     pub norm_weights: bool,
     pub weights_scale: f32,
     pub swiglu_clamp: f32,
+    /// Per-layer SwiGLU clamp (`swiglu_clamp_exp` array when provided).
+    pub swiglu_clamp_per_layer: Vec<f32>,
     pub engram: Option<EngramCfg>,
+}
+
+fn val_as_i64(v: &Value) -> Option<i64> {
+    match *v {
+        Value::I8(x) => Some(x as i64),
+        Value::I16(x) => Some(x as i64),
+        Value::I32(x) => Some(x as i64),
+        Value::I64(x) => Some(x),
+        Value::U8(x) => Some(x as i64),
+        Value::U16(x) => Some(x as i64),
+        Value::U32(x) => Some(x as i64),
+        Value::U64(x) => i64::try_from(x).ok(),
+        _ => None,
+    }
 }
 
 fn arr_u64(g: &Gguf, k: &str) -> Vec<u64> {
@@ -181,6 +210,19 @@ fn per_layer_u64(g: &Gguf, k: &str, n: usize) -> Vec<usize> {
     }
 }
 
+fn per_layer_f32(g: &Gguf, k: &str, n: usize) -> Option<Vec<f32>> {
+    match g.arch_key(k) {
+        Some(Value::Array(a)) if !a.is_empty() => {
+            let mut out: Vec<f32> = a.iter().take(n).map(|v| v.as_f64().unwrap_or(0.0) as f32).collect();
+            let last = *out.last().unwrap_or(&0.0);
+            out.resize(n, last);
+            Some(out)
+        }
+        Some(v) => v.as_f64().map(|x| vec![x as f32; n]),
+        _ => None,
+    }
+}
+
 fn is_hy4_arch(arch: &str) -> bool {
     matches!(arch.to_ascii_lowercase().as_str(), "hy_v4_flash" | "hy-v4-flash")
 }
@@ -196,11 +238,6 @@ impl Hy4Config {
             Some(v) => v.as_u64(),
             None => None,
         };
-        let clamp_of = |k: &str| match g.arch_key(k) {
-            Some(Value::Array(a)) => Some(a.first().and_then(Value::as_f64).unwrap_or(0.0)),
-            Some(v) => v.as_f64(),
-            None => None,
-        };
 
         let hidden = gu("embedding_length").context("hy_v4_flash: embedding_length")? as usize;
         let block_count = gu("block_count").context("hy_v4_flash: block_count")? as usize;
@@ -211,21 +248,35 @@ impl Hy4Config {
         );
         let n_layers = block_count - n_nextn;
 
-        let n_head = first_nonzero("attention.head_count").context("hy_v4_flash: attention.head_count")? as usize;
+        let n_heads = per_layer_u64(g, "attention.head_count", n_layers);
+        ensure!(
+            n_heads.len() == n_layers && n_heads.iter().all(|&h| h > 0),
+            "hy_v4_flash: attention.head_count must supply positive counts for all {n_layers} layers (got {n_heads:?})"
+        );
+        let n_head = n_heads.iter().copied().max().context("hy_v4_flash: attention.head_count")?;
+        let n_head_kv = gu("attention.head_count_kv").unwrap_or(1) as usize;
         let kv_lora = gu("attention.kv_lora_rank").unwrap_or(0) as usize;
         let q_lora = gu("attention.q_lora_rank").unwrap_or(0) as usize;
         let rope_dim = gu("rope.dimension_count").unwrap_or(64) as usize;
+        let rope_sections: Vec<usize> = arr_u64(g, "rope.dimension_sections").into_iter().map(|v| v as usize).collect();
         let head_dim = gu("attention.key_length")
             .or_else(|| (kv_lora > 0).then_some((kv_lora + rope_dim) as u64))
             .unwrap_or((hidden / n_head.max(1)) as u64) as usize;
+        let value_dim = gu("attention.value_length").unwrap_or(head_dim as u64) as usize;
+        let key_dim_mla = gu("attention.key_length_mla").unwrap_or(0) as usize;
+        let value_dim_mla = gu("attention.value_length_mla").unwrap_or(0) as usize;
         ensure!(head_dim > 0 && rope_dim <= head_dim, "hy_v4_flash: invalid head_dim={head_dim} / rope_dim={rope_dim}");
 
         let hc = gu("hyper_connection.count").unwrap_or(4) as usize;
         ensure!(hc == 4, "hy_v4_flash: only 4 hyper-connection streams are supported (got {hc})");
+        let hc_magnitude = gf("hyper_connection.magnitude").unwrap_or(2.0) as f32;
 
         let window = gu("attention.sliding_window").unwrap_or(512) as usize;
         let swa_meta = arr_bool(g, "attention.sliding_window_pattern");
         let idx_types = arr_bool(g, "attention.indexer.types");
+        let idx_kpool = gu("attention.indexer.kpool").unwrap_or(0) as usize;
+        let idx_kpool_select_tail =
+            g.arch_key("attention.indexer.kpool_select_tail").and_then(Value::as_bool).unwrap_or(false);
         let mut ratios: Vec<usize> =
             arr_u64(g, "attention.compress_ratios").into_iter().take(n_layers).map(|v| v as usize).collect();
 
@@ -244,14 +295,15 @@ impl Hy4Config {
             .collect();
 
         if ratios.len() < n_layers {
-            let default_ratio = ratios.iter().copied().find(|&r| r > 0).unwrap_or(1);
+            let default_ratio = ratios.iter().copied().find(|&r| r > 0).unwrap_or_else(|| idx_kpool.max(1));
             ratios = (0..n_layers).map(|i| if swa_pattern[i] { 0 } else { default_ratio }).collect();
         } else {
+            let fallback_ratio = idx_kpool.max(1);
             for i in 0..n_layers {
                 if swa_pattern[i] {
                     ratios[i] = 0;
                 } else if ratios[i] == 0 {
-                    ratios[i] = 1;
+                    ratios[i] = fallback_ratio;
                 }
             }
         }
@@ -306,10 +358,12 @@ impl Hy4Config {
 
         let o_groups = gu("attention.output_group_count").unwrap_or(1).max(1) as usize;
         let o_lora = gu("attention.output_lora_rank").unwrap_or(0) as usize;
-        ensure!(
-            n_head.is_multiple_of(o_groups),
-            "hy_v4_flash: n_head ({n_head}) not divisible by o_groups ({o_groups})"
-        );
+        for (il, &nh) in n_heads.iter().enumerate() {
+            ensure!(
+                nh.is_multiple_of(o_groups),
+                "hy_v4_flash: layer {il} n_head ({nh}) not divisible by o_groups ({o_groups})"
+            );
+        }
 
         let leading_dense = gu("leading_dense_block_count").unwrap_or(0) as usize;
         let n_ff_dense = per_layer_u64(g, "feed_forward_length", n_layers);
@@ -337,7 +391,8 @@ impl Hy4Config {
             })
             .collect();
 
-        let latent_dim = gu("expert_latent_size")
+        let latent_dim = gu("expert_latent_length")
+            .or_else(|| gu("expert_latent_size"))
             .or_else(|| gu("moe_latent_size"))
             .or_else(|| {
                 (0..n_layers).find_map(|il| {
@@ -347,10 +402,12 @@ impl Hy4Config {
             .unwrap_or(0) as usize;
 
         let rope_base = gf("rope.freq_base").unwrap_or(10000.0);
-        let swiglu_clamp = clamp_of("swiglu_clamp")
-            .or_else(|| clamp_of("swiglu_clamp_exp"))
-            .or_else(|| gf("ffn_clamp_threshold"))
-            .unwrap_or(0.0) as f32;
+        let swa_base = gf("rope.freq_base_swa").unwrap_or(rope_base);
+        let swiglu_clamp_per_layer = per_layer_f32(g, "swiglu_clamp", n_layers)
+            .or_else(|| per_layer_f32(g, "swiglu_clamp_exp", n_layers))
+            .or_else(|| per_layer_f32(g, "ffn_clamp_threshold", n_layers))
+            .unwrap_or_else(|| vec![0.0; n_layers]);
+        let swiglu_clamp = swiglu_clamp_per_layer.iter().copied().find(|&x| x != 0.0).unwrap_or(0.0);
 
         let vocab = gu("vocab_size")
             .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
@@ -364,9 +421,10 @@ impl Hy4Config {
             let ngram = gu("ple.ngram_size").context("hy_v4_flash: ple.ngram_size")? as usize;
             let heads = gu("ple.heads_per_ngram").context("hy_v4_flash: ple.heads_per_ngram")? as usize;
             let token_map: Vec<i64> = match g.arch_key("engram.token_map") {
-                Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_u64().map(|x| x as i64)).collect(),
+                Some(Value::Array(a)) => a.iter().filter_map(val_as_i64).collect(),
                 _ => Vec::new(),
             };
+            let file = g.arch_key("ple.file").and_then(Value::as_str).map(str::to_string);
             let e = EngramCfg {
                 layers: ple_layers,
                 ngram,
@@ -378,6 +436,7 @@ impl Hy4Config {
                 primes: arr_u64(g, "ple.head_vocab_sizes"),
                 pad_id: gu("engram.pad_token_id").context("hy_v4_flash: engram.pad_token_id")? as usize,
                 token_map,
+                file,
             };
             let ne = e.layers.len();
             ensure!(
@@ -390,8 +449,8 @@ impl Hy4Config {
                 "hy_v4_flash: engram metadata is inconsistent"
             );
             ensure!(
-                g.has_tensor("per_layer_token_embd.weight"),
-                "hy_v4_flash: Engram table `per_layer_token_embd.weight` is missing"
+                g.has_tensor("per_layer_token_embd.weight") || e.file.is_some(),
+                "hy_v4_flash: Engram table `per_layer_token_embd.weight` is missing and `ple.file` is not set"
             );
             Some(e)
         };
@@ -408,12 +467,19 @@ impl Hy4Config {
             sinkhorn: gu("hyper_connection.sinkhorn_iterations").unwrap_or(20) as usize,
             hc_eps: gf("hyper_connection.epsilon").unwrap_or(1e-6) as f32,
             n_head,
+            n_heads,
+            n_head_kv,
             head_dim,
+            value_dim,
+            key_dim_mla,
+            value_dim_mla,
             rope_dim,
+            rope_sections,
             kv_lora,
             q_lora,
             o_groups,
             o_lora,
+            hc_magnitude,
             window,
             swa_pattern,
             ratios,
@@ -422,7 +488,10 @@ impl Hy4Config {
             idx_heads,
             idx_dim,
             idx_top_k,
+            idx_kpool,
+            idx_kpool_select_tail,
             base: rope_base,
+            swa_base,
             comp_base: gf("attention.compress_rope_freq_base").unwrap_or(rope_base),
             yarn_factor: gf("rope.scaling.factor").unwrap_or(1.0),
             orig_ctx: gf("rope.scaling.original_context_length").unwrap_or(4096.0),
@@ -441,10 +510,19 @@ impl Hy4Config {
             norm_weights: g.arch_key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true),
             weights_scale: gf("expert_weights_scale").unwrap_or(0.0) as f32,
             swiglu_clamp,
+            swiglu_clamp_per_layer,
             engram,
         };
         ensure!(cfg.n_layers >= 1, "hy_v4_flash: must have at least 1 backbone layer");
         Ok(cfg)
+    }
+
+    pub fn n_head_at(&self, il: usize) -> usize {
+        self.n_heads[il]
+    }
+
+    pub fn swiglu_clamp_at(&self, il: usize) -> f32 {
+        self.swiglu_clamp_per_layer.get(il).copied().unwrap_or(self.swiglu_clamp)
     }
 
     pub fn n_index_pool_layers(&self) -> usize {
@@ -820,8 +898,29 @@ struct CompDev {
     wkv: QuantWeight,
     wgate: Option<QuantWeight>,
     norm: CudaSlice<f32>,
+    #[allow(dead_code)]
+    ape: Option<CudaSlice<f32>>,
     idx_k: QuantWeight,
     idx_k_norm: CudaSlice<f32>,
+}
+
+struct EngramLayerW {
+    kv: QuantWeight,
+    #[allow(dead_code)]
+    kv_b: Option<QuantWeight>,
+    gate: CudaSlice<f32>,
+    #[allow(dead_code)]
+    hc_scale: Option<CudaSlice<f32>>,
+    #[allow(dead_code)]
+    lookup_norm: Option<CudaSlice<f32>>,
+    #[allow(dead_code)]
+    pre_gamma: Option<CudaSlice<f32>>,
+}
+
+#[allow(dead_code)]
+struct MlaAbsorbDims {
+    k_b_shape: Vec<u64>,
+    v_b_shape: Vec<u64>,
 }
 
 enum AttnOutDev {
@@ -861,19 +960,27 @@ enum FfnDev {
 
 struct LayerW {
     attn_norm: CudaSlice<f32>,
+    #[allow(dead_code)]
+    post_attn_norm: Option<CudaSlice<f32>>,
     sinks: CudaSlice<f32>,
     wq_a: QuantWeight,
     q_a_norm: CudaSlice<f32>,
     wq_b: QuantWeight,
     wkv: QuantWeight,
     kv_norm: CudaSlice<f32>,
+    #[allow(dead_code)]
+    attn_gate: Option<QuantWeight>,
+    #[allow(dead_code)]
+    mla_absorb: Option<MlaAbsorbDims>,
     attn_out: AttnOutDev,
     hc_attn: HcDev,
     hc_ffn: HcDev,
     comp: Option<CompDev>,
     idx: Option<(QuantWeight, QuantWeight)>,
-    engram: Option<(QuantWeight, CudaSlice<f32>)>,
+    engram: Option<EngramLayerW>,
     ffn_norm: CudaSlice<f32>,
+    #[allow(dead_code)]
+    post_ffn_norm: Option<CudaSlice<f32>>,
     ffn: FfnDev,
 }
 
@@ -1001,6 +1108,8 @@ struct Scratch {
     // rope rows
     pcos: CudaSlice<f32>,
     psin: CudaSlice<f32>,
+    scos: CudaSlice<f32>,
+    ssin: CudaSlice<f32>,
     ycos: CudaSlice<f32>,
     ysin: CudaSlice<f32>,
     b0: Vec<CudaSlice<u32>>,
@@ -1069,6 +1178,7 @@ pub struct Hy4Backend {
     seqs: HashMap<SeqId, SeqState>,
     hist: HashMap<SeqId, Vec<u32>>,
     plain_freqs: Vec<f64>,
+    swa_freqs: Vec<f64>,
     yarn_freqs: Vec<f64>,
     /// Distinct non-zero compression ratios used across IndexPool layers.
     ratio_list: Vec<usize>,
@@ -1154,7 +1264,7 @@ pub fn estimate_hy4_scratch_bytes(
     total += f(r * o_lora); // yg
     total += f(r * o_groups * o_lora); // oa
     total += f(r * n); // att
-    total += f(r * half.max(1)) * 4; // pcos, psin, ycos, ysin
+    total += f(r * half.max(1)) * 6; // pcos, psin, scos, ssin, ycos, ysin
     total += (u(r) + f(r * half.max(1)) * 2) * n_ratios as u64; // b0, bcos, bsin
     total += u(r * nc) * 2; // e_ids, e_keep
     total += f(r * (hc + 1) * n); // e_kv
@@ -1191,17 +1301,21 @@ pub fn estimate_hy4_scratch_bytes(
 
 impl Hy4Backend {
     pub fn load(path: impl AsRef<std::path::Path>, opts: Hy4LoadOpts) -> Result<Self> {
-        let g = Arc::new(Gguf::open(path.as_ref())?);
+        let model_path = path.as_ref();
+        let g = Arc::new(Gguf::open(model_path)?);
         let mut cfg = Hy4Config::from_gguf(&g)?;
         if let Some(nl) = std::env::var("TLLM_HY4_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()) {
             let nl = nl.max(1).min(cfg.n_layers);
             cfg.n_layers = nl;
+            cfg.n_heads.truncate(nl);
+            cfg.n_head = cfg.n_heads.iter().copied().max().unwrap_or(cfg.n_head);
             cfg.swa_pattern.truncate(nl);
             cfg.ratios.truncate(nl);
             cfg.kv_src.truncate(nl);
             cfg.topk_src.truncate(nl);
             cfg.is_dense.truncate(nl);
             cfg.n_ff_dense.truncate(nl);
+            cfg.swiglu_clamp_per_layer.truncate(nl);
         }
         let engram_cap = std::env::var("TLLM_HY4_ENGRAM_ROWS_CAP").ok().and_then(|v| v.parse::<usize>().ok());
         let w = opts.ordinals.len();
@@ -1222,8 +1336,31 @@ impl Hy4Backend {
         let t0 = std::time::Instant::now();
         let n = cfg.hidden;
         let per_e = if has_moe { cfg.n_experts.div_ceil(w) } else { 0 };
-        let e_rows_total =
-            if cfg.engram.is_some() { g.tensor("per_layer_token_embd.weight")?.dims[1] as usize } else { 0 };
+        // If `tllm-gguf` did not auto-attach `ple.file` (e.g. case-sensitive `*En*` on Linux), open it directly.
+        let engram_gguf: Option<Arc<Gguf>> = if cfg.engram.is_some() {
+            if g.has_tensor("per_layer_token_embd.weight") {
+                Some(Arc::clone(&g))
+            } else if let Some(ref fname) = cfg.engram.as_ref().and_then(|e| e.file.clone()) {
+                let extra = model_path.parent().map_or_else(|| std::path::PathBuf::from(fname), |d| d.join(fname));
+                let eg = Arc::new(
+                    Gguf::open(&extra).with_context(|| format!("hy_v4_flash: opening ple.file {}", extra.display()))?,
+                );
+                ensure!(
+                    eg.has_tensor("per_layer_token_embd.weight"),
+                    "hy_v4_flash: ple.file {} is missing `per_layer_token_embd.weight`",
+                    extra.display()
+                );
+                Some(eg)
+            } else {
+                bail!("hy_v4_flash: Engram table `per_layer_token_embd.weight` is missing");
+            }
+        } else {
+            None
+        };
+        let e_rows_total = match &engram_gguf {
+            Some(eg) => eg.tensor("per_layer_token_embd.weight")?.dims[1] as usize,
+            None => 0,
+        };
         let per_r = e_rows_total.div_ceil(w).max(1);
         let (ctxs, streams) = (&tp.ctxs, &tp.streams);
 
@@ -1258,17 +1395,24 @@ impl Hy4Backend {
             let token_embd = load_w(&g, &s, "token_embd.weight")?;
             let mut lm = if g.has_tensor("output.weight") { Some(load_w(&g, &s, "output.weight")?) } else { None };
             let output_norm = load_vec(&g, &s, "output_norm.weight")?;
-            let hc_head = if g.has_tensor("hc_head_fn.weight") {
-                let fn_w = load_w(&g, &s, "hc_head_fn.weight")?;
+            let load_hc_mixer = |prefix: &str| -> Result<HcDev> {
+                let fn_w = load_w(&g, &s, &format!("{prefix}_fn.weight"))?;
                 ensure!(
                     fn_w.n_in == cfg.hc * n && fn_w.n_out == (2 + cfg.hc) * cfg.hc,
-                    "hy_v4_flash: bad hc_head_fn shape"
+                    "hy_v4_flash: bad {prefix}_fn shape ({}, {})",
+                    fn_w.n_in,
+                    fn_w.n_out
                 );
-                let (_, base) = load_f32_vec(&g, &s, "hc_head_base.weight")?;
-                let (_, scale) = load_f32_vec(&g, &s, "hc_head_scale.weight")?;
-                ensure!(base.len() == 24 && scale.len() == 3, "hy_v4_flash: bad hc_head base/scale");
+                let (_, base) = load_f32_vec(&g, &s, &format!("{prefix}_base.weight"))?;
+                let (_, scale) = load_f32_vec(&g, &s, &format!("{prefix}_scale.weight"))?;
+                ensure!(base.len() == 24 && scale.len() == 3, "hy_v4_flash: bad {prefix} base/scale");
                 let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
-                HcHeadDev::Mixer(HcDev { fn_w, hcw: s.clone_htod(&all)? })
+                Ok(HcDev { fn_w, hcw: s.clone_htod(&all)? })
+            };
+            let hc_head = if g.has_tensor("output_hc_fn.weight") {
+                HcHeadDev::Mixer(load_hc_mixer("output_hc")?)
+            } else if g.has_tensor("hc_head_fn.weight") {
+                HcHeadDev::Mixer(load_hc_mixer("hc_head")?)
             } else if g.has_tensor("hc_head_read.weight") {
                 let (_, wv) = load_f32_vec(&g, &s, "hc_head_read.weight")?;
                 ensure!(wv.len() == cfg.hc, "hy_v4_flash: bad hc_head_read shape ({} != {})", wv.len(), cfg.hc);
@@ -1281,31 +1425,75 @@ impl Hy4Backend {
                 HcHeadDev::LastLayerMix
             };
 
+            let mut saw_mla_absorb = false;
+            let mut saw_attn_gate = false;
+            let mut saw_comp_ape = false;
+            let mut saw_post_norms = false;
+            let mut saw_engram_extras = false;
+
             let mut layers = Vec::with_capacity(cfg.n_layers);
             for il in 0..cfg.n_layers {
                 let p = format!("blk.{il}");
-                let hc_of = |kind: &str| -> Result<HcDev> {
-                    let fn_w = load_w(&g, &s, &format!("{p}.hc_{kind}_fn.weight"))?;
-                    ensure!(
-                        fn_w.n_in == cfg.hc * n && fn_w.n_out == (2 + cfg.hc) * cfg.hc,
-                        "hy_v4_flash: bad {p}.hc_{kind}_fn shape"
-                    );
-                    let (_, base) = load_f32_vec(&g, &s, &format!("{p}.hc_{kind}_base.weight"))?;
-                    let (_, scale) = load_f32_vec(&g, &s, &format!("{p}.hc_{kind}_scale.weight"))?;
-                    ensure!(base.len() == 24 && scale.len() == 3, "hy_v4_flash: bad {p}.hc_{kind} base/scale");
-                    let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
-                    Ok(HcDev { fn_w, hcw: s.clone_htod(&all)? })
-                };
+                let nh_l = cfg.n_head_at(il);
+                let hc_of = |kind: &str| -> Result<HcDev> { load_hc_mixer(&format!("{p}.hc_{kind}")) };
 
                 let sinks = if g.has_tensor(&format!("{p}.attn_sinks.weight")) {
-                    load_vec(&g, &s, &format!("{p}.attn_sinks.weight"))?
+                    let (sv, host_s) = load_f32_vec(&g, &s, &format!("{p}.attn_sinks.weight"))?;
+                    ensure!(
+                        host_s.len() == nh_l,
+                        "hy_v4_flash: {p}.attn_sinks length {} != layer n_head {nh_l}",
+                        host_s.len()
+                    );
+                    sv
                 } else {
-                    alloc_f(&s, cfg.n_head)?
+                    alloc_f(&s, nh_l)?
                 };
                 let wkv_name = if g.has_tensor(&format!("{p}.attn_kv.weight")) {
                     format!("{p}.attn_kv.weight")
                 } else {
                     format!("{p}.attn_kv_a_mqa.weight")
+                };
+                let attn_gate = if g.has_tensor(&format!("{p}.attn_gate.weight")) {
+                    saw_attn_gate = true;
+                    let ag = load_w(&g, &s, &format!("{p}.attn_gate.weight"))?;
+                    ensure!(ag.n_in == n, "hy_v4_flash: {p}.attn_gate n_in={} != hidden={n}", ag.n_in);
+                    if cfg.value_dim_mla > 0 {
+                        ensure!(
+                            ag.n_out == nh_l * cfg.value_dim_mla,
+                            "hy_v4_flash: {p}.attn_gate n_out={} != {nh_l} * value_dim_mla ({})",
+                            ag.n_out,
+                            cfg.value_dim_mla
+                        );
+                    }
+                    Some(ag)
+                } else {
+                    None
+                };
+                let kb_name = format!("{p}.attn_k_b.weight");
+                let vb_name = format!("{p}.attn_v_b.weight");
+                let mla_absorb = if g.has_tensor(&kb_name) || g.has_tensor(&vb_name) {
+                    saw_mla_absorb = true;
+                    let kb_t = g.tensor(&kb_name)?;
+                    let vb_t = g.tensor(&vb_name)?;
+                    if cfg.kv_lora > 0 && cfg.key_dim_mla > cfg.rope_dim && cfg.value_dim_mla > 0 {
+                        let k_nope = (cfg.key_dim_mla - cfg.rope_dim) as u64;
+                        ensure!(
+                            kb_t.dims == [k_nope, cfg.kv_lora as u64, nh_l as u64],
+                            "hy_v4_flash: {kb_name} dims {:?} != [{k_nope}, {}, {nh_l}]",
+                            kb_t.dims,
+                            cfg.kv_lora
+                        );
+                        ensure!(
+                            vb_t.dims == [cfg.kv_lora as u64, cfg.value_dim_mla as u64, nh_l as u64],
+                            "hy_v4_flash: {vb_name} dims {:?} != [{}, {}, {nh_l}]",
+                            vb_t.dims,
+                            cfg.kv_lora,
+                            cfg.value_dim_mla
+                        );
+                    }
+                    Some(MlaAbsorbDims { k_b_shape: kb_t.dims.clone(), v_b_shape: vb_t.dims.clone() })
+                } else {
+                    None
                 };
                 let attn_out = if g.has_tensor(&format!("{p}.attn_output_a.weight")) {
                     let name = format!("{p}.attn_output_a.weight");
@@ -1339,14 +1527,35 @@ impl Hy4Backend {
                 };
 
                 let comp = if cfg.kv_src[il] == il as i32 {
+                    let comp_kv_name = if g.has_tensor(&format!("{p}.indexer_compressor_value.weight")) {
+                        format!("{p}.indexer_compressor_value.weight")
+                    } else {
+                        format!("{p}.attn_compressor_kv.weight")
+                    };
+                    let comp_gate_name = if g.has_tensor(&format!("{p}.indexer_compressor_gate.weight")) {
+                        Some(format!("{p}.indexer_compressor_gate.weight"))
+                    } else if g.has_tensor(&format!("{p}.attn_compressor_gate.weight")) {
+                        Some(format!("{p}.attn_compressor_gate.weight"))
+                    } else {
+                        None
+                    };
+                    let comp_norm_name = if g.has_tensor(&format!("{p}.indexer_compressor_norm.weight")) {
+                        format!("{p}.indexer_compressor_norm.weight")
+                    } else {
+                        format!("{p}.attn_compressor_norm.weight")
+                    };
+                    let ape = load_opt_f32_vec(&g, &s, &format!("{p}.indexer_compressor_ape.weight"))?;
+                    if ape.is_some() {
+                        saw_comp_ape = true;
+                    }
                     Some(CompDev {
-                        wkv: load_w(&g, &s, &format!("{p}.attn_compressor_kv.weight"))?,
-                        wgate: if cfg.ratios[il] > 1 && g.has_tensor(&format!("{p}.attn_compressor_gate.weight")) {
-                            Some(load_w(&g, &s, &format!("{p}.attn_compressor_gate.weight"))?)
-                        } else {
-                            None
+                        wkv: load_w(&g, &s, &comp_kv_name)?,
+                        wgate: match comp_gate_name {
+                            Some(gn) if cfg.ratios[il] > 1 => Some(load_w(&g, &s, &gn)?),
+                            _ => None,
                         },
-                        norm: load_vec(&g, &s, &format!("{p}.attn_compressor_norm.weight"))?,
+                        norm: load_vec(&g, &s, &comp_norm_name)?,
+                        ape,
                         idx_k: load_w(&g, &s, &format!("{p}.indexer.attn_k.weight"))?,
                         idx_k_norm: load_vec(&g, &s, &format!("{p}.indexer.k_norm.weight"))?,
                     })
@@ -1363,11 +1572,39 @@ impl Hy4Backend {
                 };
                 let engram = if cfg.engram.as_ref().is_some_and(|e| e.index_of(il).is_some()) {
                     let (gate, gh) = load_f32_vec(&g, &s, &format!("{p}.engram_gate.weight"))?;
-                    ensure!(gh.len() == cfg.hc * n, "hy_v4_flash: bad {p}.engram_gate shape");
-                    Some((load_w(&g, &s, &format!("{p}.engram_kv.weight"))?, gate))
+                    let kv_b = if g.has_tensor(&format!("{p}.engram_kv_b.weight")) {
+                        Some(load_w(&g, &s, &format!("{p}.engram_kv_b.weight"))?)
+                    } else {
+                        None
+                    };
+                    let hc_scale = load_opt_f32_vec(&g, &s, &format!("{p}.engram_hc_scale.weight"))?;
+                    let lookup_norm = load_opt_f32_vec(&g, &s, &format!("{p}.engram_lookup_norm.weight"))?;
+                    let pre_gamma = load_opt_f32_vec(&g, &s, &format!("{p}.engram_pre_gamma.weight"))?;
+                    if kv_b.is_some() || hc_scale.is_some() || lookup_norm.is_some() || pre_gamma.is_some() {
+                        saw_engram_extras = true;
+                    }
+                    ensure!(
+                        gh.len() == cfg.hc * n || kv_b.is_some(),
+                        "hy_v4_flash: bad {p}.engram_gate shape ({} != {})",
+                        gh.len(),
+                        cfg.hc * n
+                    );
+                    Some(EngramLayerW {
+                        kv: load_w(&g, &s, &format!("{p}.engram_kv.weight"))?,
+                        kv_b,
+                        gate,
+                        hc_scale,
+                        lookup_norm,
+                        pre_gamma,
+                    })
                 } else {
                     None
                 };
+                let post_attn_norm = load_opt_f32_vec(&g, &s, &format!("{p}.post_attention_norm.weight"))?;
+                let post_ffn_norm = load_opt_f32_vec(&g, &s, &format!("{p}.post_ffw_norm.weight"))?;
+                if post_attn_norm.is_some() || post_ffn_norm.is_some() {
+                    saw_post_norms = true;
+                }
 
                 let ffn = if cfg.is_dense[il] {
                     let gate = load_w(&g, &s, &format!("{p}.ffn_gate.weight"))?;
@@ -1456,12 +1693,15 @@ impl Hy4Backend {
 
                 layers.push(LayerW {
                     attn_norm: load_vec(&g, &s, &format!("{p}.attn_norm.weight"))?,
+                    post_attn_norm,
                     sinks,
                     wq_a: load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?,
                     q_a_norm: load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
                     wq_b: load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?,
                     wkv: load_w(&g, &s, &wkv_name)?,
                     kv_norm: load_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
+                    attn_gate,
+                    mla_absorb,
                     attn_out,
                     hc_attn: hc_of("attn")?,
                     hc_ffn: hc_of("ffn")?,
@@ -1469,13 +1709,27 @@ impl Hy4Backend {
                     idx,
                     engram,
                     ffn_norm: load_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?,
+                    post_ffn_norm,
                     ffn,
                 });
             }
 
+            if gi == 0 && (saw_mla_absorb || saw_attn_gate || saw_comp_ape || saw_post_norms || saw_engram_extras) {
+                tracing::warn!(
+                    mla_absorb = saw_mla_absorb,
+                    attn_gate = saw_attn_gate,
+                    comp_ape = saw_comp_ape,
+                    post_norms = saw_post_norms,
+                    engram_extras = saw_engram_extras,
+                    kpool_select_tail = cfg.idx_kpool_select_tail,
+                    "hy_v4_flash: loaded real Hy4.1-flash tensors/metadata that still need dedicated kernel wiring before exact forward parity"
+                );
+            }
+
             let engram = if let Some(ec) = &cfg.engram {
+                let eg = engram_gguf.as_ref().context("missing Engram GGUF")?;
                 let tensor_name = "per_layer_token_embd.weight";
-                let t = g.tensor(tensor_name)?;
+                let t = eg.tensor(tensor_name)?;
                 ensure!(t.dims.len() >= 2, "{tensor_name}: expected at least 2 dims, got {:?}", t.dims);
                 let cols = t.dims[0] as usize;
                 ensure!(
@@ -1488,7 +1742,7 @@ impl Hy4Backend {
                 if let Some(cap) = engram_cap {
                     hi = hi.min(lo + cap);
                 }
-                let raw = g.tensor_bytes(t)?;
+                let raw = eg.tensor_bytes(t)?;
                 ensure!(raw.len() >= hi.saturating_mul(rb), "{tensor_name}: byte size {} < {}", raw.len(), hi * rb);
                 let shard_bytes = (hi.saturating_sub(lo)).saturating_mul(rb) as u64;
                 let free_vram = s.context().mem_get_info().map(|(f, _)| f as u64).unwrap_or(0);
@@ -1505,7 +1759,7 @@ impl Hy4Backend {
                         "hy_v4_flash: keeping Engram shard on host mmap (zero-VRAM gather)"
                     );
                     Some(EngramShard::Host {
-                        gguf: Arc::clone(&g),
+                        gguf: Arc::clone(eg),
                         tensor_name: tensor_name.to_string(),
                         ty: t.ty,
                         cols,
@@ -1948,6 +2202,7 @@ impl Hy4Backend {
             cfg.n_shared,
         );
         let plain_freqs = rope_freqs(cfg.rope_dim, cfg.base, None);
+        let swa_freqs = rope_freqs(cfg.rope_dim, cfg.swa_base, None);
         let yarn_freqs = rope_freqs(
             cfg.rope_dim,
             cfg.comp_base,
@@ -1963,6 +2218,7 @@ impl Hy4Backend {
             seqs: HashMap::new(),
             hist: HashMap::new(),
             plain_freqs,
+            swa_freqs,
             yarn_freqs,
             ratio_list,
             max_rows,
@@ -2044,6 +2300,8 @@ impl Hy4Backend {
             att: f(r * n)?,
             pcos: f(r * half)?,
             psin: f(r * half)?,
+            scos: f(r * half)?,
+            ssin: f(r * half)?,
             ycos: f(r * half)?,
             ysin: f(r * half)?,
             b0,
@@ -2119,6 +2377,8 @@ struct StepHost {
     tokens: Vec<u32>,
     pcos: Vec<f32>,
     psin: Vec<f32>,
+    scos: Vec<f32>,
+    ssin: Vec<f32>,
     ycos: Vec<f32>,
     ysin: Vec<f32>,
     b0: Vec<Vec<u32>>,
@@ -2133,6 +2393,7 @@ impl Hy4Backend {
         let rows = tokens.len();
         let pos: Vec<usize> = (start..start + rows).collect();
         let (pcos, psin) = cs_rows(&self.plain_freqs, &pos);
+        let (scos, ssin) = cs_rows(&self.swa_freqs, &pos);
         let (ycos, ysin) = cs_rows(&self.yarn_freqs, &pos);
         let mut b0 = Vec::with_capacity(self.ratio_list.len());
         let mut bcos = Vec::with_capacity(self.ratio_list.len());
@@ -2162,7 +2423,21 @@ impl Hy4Backend {
                 eng_rows.push(v);
             }
         }
-        Ok(StepHost { rows, start, tokens: tokens.to_vec(), pcos, psin, ycos, ysin, b0, bcos, bsin, eng_rows })
+        Ok(StepHost {
+            rows,
+            start,
+            tokens: tokens.to_vec(),
+            pcos,
+            psin,
+            scos,
+            ssin,
+            ycos,
+            ysin,
+            b0,
+            bcos,
+            bsin,
+            eng_rows,
+        })
     }
 
     fn ensure_seq(&mut self, seq: SeqId, target: usize) -> Result<()> {
@@ -2376,18 +2651,12 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    fn engram_apply(
-        &self,
-        sc: &mut Scratch,
-        w: &(QuantWeight, CudaSlice<f32>),
-        emb: &CudaSlice<f32>,
-        cur: usize,
-    ) -> Result<()> {
+    fn engram_apply(&self, sc: &mut Scratch, w: &EngramLayerW, emb: &CudaSlice<f32>, cur: usize) -> Result<()> {
         let rows = self.h.rows;
-        w.0.matmul(self.k, &mut sc.e_kv, emb, None, rows as u32)?;
+        w.kv.matmul(self.k, &mut sc.e_kv, emb, None, rows as u32)?;
         let (n, eps) = (self.c.hidden as u32, self.c.eps);
         let mut lb = self.s().launch_builder(&self.d.lk.engram_apply);
-        lb.arg(&mut sc.res[cur]).arg(&sc.e_kv).arg(&w.1).arg(&n).arg(&eps);
+        lb.arg(&mut sc.res[cur]).arg(&sc.e_kv).arg(&w.gate).arg(&n).arg(&eps);
         // SAFETY: `res` holds `rows * 4 * n`, `e_kv` `rows * 5 * n` floats.
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (rows as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
@@ -2452,12 +2721,19 @@ impl Ctx<'_> {
         let c = self.c;
         let l = &self.d.layers[il];
         let rows = self.h.rows;
-        let (hd, nh, rd) = (c.head_dim, c.n_head, c.rope_dim);
+        let (hd, nh, rd) = (c.head_dim, c.n_head_at(il), c.rope_dim);
         let nope = hd - rd;
         let ratio = c.ratios[il];
         let yarn = ratio != 0;
         let kvw = c.kv_width(il);
         let eps = c.eps;
+        let (cs, sn) = if yarn {
+            (&sc.ycos, &sc.ysin)
+        } else if c.swa_pattern[il] {
+            (&sc.scos, &sc.ssin)
+        } else {
+            (&sc.pcos, &sc.psin)
+        };
 
         let ok_cur = self.pre(&mut sc.a_xn, &sc.curn, c.hidden, rows)?;
         self.mm(&l.wq_a, &mut sc.qr, &sc.curn, &sc.a_xn, ok_cur, rows)?;
@@ -2465,17 +2741,11 @@ impl Ctx<'_> {
         self.k.rms_norm(&mut sc.qrn, &sc.qr, &l.q_a_norm, eps, rows as u32, qa)?;
         let ok_qrn = self.pre(&mut sc.a_qrn, &sc.qrn, l.wq_a.n_out, rows)?;
         self.mm(&l.wq_b, &mut sc.q, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
-        {
-            let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
-            self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
-        }
+        self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
 
         self.mm(&l.wkv, &mut sc.kv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
         self.k.rms_norm(&mut sc.kvn, &sc.kv, &l.kv_norm, eps, rows as u32, hd as u32)?;
-        {
-            let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
-            self.rope(&mut sc.kvn, cs, sn, hd, nope, 1, rows)?;
-        }
+        self.rope(&mut sc.kvn, cs, sn, hd, nope, 1, rows)?;
         self.cache_store(&mut kv[il], Some(&sc.kvn), kvw, 0, hd, rows)?;
 
         if let Some(cw) = &l.comp {
@@ -2570,7 +2840,13 @@ impl Ctx<'_> {
             let (window, start, sel_stride, rdim) =
                 (c.window as u32, self.h.start as u32, sel_stride_u as u32, rd as u32);
             let scale = 1.0 / (hd as f32).sqrt();
-            let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
+            let (cs, sn) = if yarn {
+                (&sc.ycos, &sc.ysin)
+            } else if c.swa_pattern[il] {
+                (&sc.scos, &sc.ssin)
+            } else {
+                (&sc.pcos, &sc.psin)
+            };
             let mut lb = self.s().launch_builder(&self.d.lk.attn);
             lb.arg(&mut sc.ap).arg(&sc.q).arg(&kv[il]).arg(&kv[src]).arg(&sc.sel).arg(&sc.cnt).arg(&l.sinks);
             lb.arg(cs).arg(sn).arg(&hd32).arg(&nh32).arg(&hpg).arg(&rows32).arg(&kvo).arg(&kvs).arg(&ocmp);
@@ -2964,13 +3240,21 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    fn dense_ffn(&self, sc: &mut Scratch, df: &DenseFfnDev, out: &mut CudaSlice<f32>, rank0: bool) -> Result<()> {
+    fn dense_ffn(
+        &self,
+        sc: &mut Scratch,
+        df: &DenseFfnDev,
+        out: &mut CudaSlice<f32>,
+        il: usize,
+        rank0: bool,
+    ) -> Result<()> {
         let rows = self.h.rows;
         if !rank0 {
             self.s().memset_zeros(&mut out.slice_mut(0..rows * self.c.hidden))?;
             return Ok(());
         }
-        let limit = if self.c.swiglu_clamp > 0.0 { -self.c.swiglu_clamp } else { 0.0 };
+        let clamp = self.c.swiglu_clamp_at(il);
+        let limit = if clamp > 0.0 { -clamp } else { 0.0 };
         let ok = self.pre(&mut sc.a_xn, &sc.curn, self.c.hidden, rows)?;
         self.mm(&df.gate, &mut sc.sh_g, &sc.curn, &sc.a_xn, ok, rows)?;
         self.mm(&df.up, &mut sc.sh_u, &sc.curn, &sc.a_xn, ok, rows)?;
@@ -2979,12 +3263,21 @@ impl Ctx<'_> {
         self.mm(&df.down, out, &sc.sh_m, &sc.a_shm, ok2, rows)
     }
 
-    fn moe(&self, sc: &mut Scratch, m: &MoeFfnDev, out: &mut CudaSlice<f32>, rank0: bool, world: usize) -> Result<()> {
+    fn moe(
+        &self,
+        sc: &mut Scratch,
+        m: &MoeFfnDev,
+        out: &mut CudaSlice<f32>,
+        il: usize,
+        rank0: bool,
+        world: usize,
+    ) -> Result<()> {
         let c = self.c;
         let rows = self.h.rows;
         let (ein, eout, nff, tk, ne) =
             (m.exp_in as u32, m.exp_out as u32, m.n_ff as u32, c.n_used as u32, c.n_experts as u32);
-        let limit = if c.swiglu_clamp > 0.0 { -c.swiglu_clamp } else { 0.0 };
+        let clamp = c.swiglu_clamp_at(il);
+        let limit = if clamp > 0.0 { -clamp } else { 0.0 };
         let use_latent = m.routed_down.is_some();
         let has_routed_up = m.routed_up.is_some();
 
@@ -3204,9 +3497,14 @@ impl Hy4Backend {
             s.memcpy_htod(&h.tokens, &mut sc.ids_in.slice_mut(0..rows))?;
             let half = c.rope_dim / 2;
             if half > 0 {
-                for (dst, src) in
-                    [(&mut sc.pcos, &h.pcos), (&mut sc.psin, &h.psin), (&mut sc.ycos, &h.ycos), (&mut sc.ysin, &h.ysin)]
-                {
+                for (dst, src) in [
+                    (&mut sc.pcos, &h.pcos),
+                    (&mut sc.psin, &h.psin),
+                    (&mut sc.scos, &h.scos),
+                    (&mut sc.ssin, &h.ssin),
+                    (&mut sc.ycos, &h.ycos),
+                    (&mut sc.ysin, &h.ysin),
+                ] {
                     s.memcpy_htod(src, &mut dst.slice_mut(0..rows * half))?;
                 }
                 for slot in 0..self.ratio_list.len() {
@@ -3312,8 +3610,8 @@ impl Hy4Backend {
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
                 match &l.ffn {
-                    FfnDev::Dense(df) => ctx.dense_ffn(sc, df, &mut self.ar_ffn[gi], gi == 0)?,
-                    FfnDev::Moe(mf) => ctx.moe(sc, mf, &mut self.ar_ffn[gi], gi == 0, w)?,
+                    FfnDev::Dense(df) => ctx.dense_ffn(sc, df, &mut self.ar_ffn[gi], il, gi == 0)?,
+                    FfnDev::Moe(mf) => ctx.moe(sc, mf, &mut self.ar_ffn[gi], il, gi == 0, w)?,
                 }
                 lap(ctx.d, 2, prof && gi == 0)?;
             }
@@ -3649,6 +3947,134 @@ mod tests {
     }
 
     #[test]
+    fn hy4_config_parses_real_header_spec() {
+        let n_layers = 42usize;
+        let global_layers = [0usize, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
+        let is_global = |i: usize| global_layers.contains(&i);
+        let head_counts: Vec<Value> = (0..n_layers).map(|i| Value::U32(if is_global(i) { 32 } else { 64 })).collect();
+        let swa_pattern: Vec<Value> = (0..n_layers).map(|i| Value::Bool(!is_global(i))).collect();
+        let idx_types: Vec<Value> = (0..n_layers).map(|i| Value::Bool(is_global(i))).collect();
+        let clamps: Vec<Value> = vec![Value::F32(10.0); n_layers];
+        let ple_layers = vec![Value::U32(1), Value::U32(11), Value::U32(21), Value::U32(31)];
+        let ne = ple_layers.len();
+        let ngram = 3usize;
+        let heads = 8usize;
+        let n_cols = (ngram - 1) * heads;
+        let mut token_map: Vec<Value> = (0..120_832i32).map(Value::I32).collect();
+        token_map[0] = Value::I32(-1); // verify DEAD = -1 entries are preserved, not dropped
+
+        let p = "hy_v4_flash";
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String(p.into()))
+            .kv(&format!("{p}.block_count"), Value::U32(42))
+            .kv(&format!("{p}.context_length"), Value::U32(1_048_576))
+            .kv(&format!("{p}.embedding_length"), Value::U32(3072))
+            .kv(&format!("{p}.feed_forward_length"), Value::U32(13824))
+            .kv(&format!("{p}.leading_dense_block_count"), Value::U32(1))
+            .kv(&format!("{p}.vocab_size"), Value::U32(120_832))
+            .kv(&format!("{p}.attention.head_count"), Value::Array(head_counts))
+            .kv(&format!("{p}.attention.head_count_kv"), Value::U32(1))
+            .kv(&format!("{p}.attention.sliding_window"), Value::U32(512))
+            .kv(&format!("{p}.attention.sliding_window_pattern"), Value::Array(swa_pattern))
+            .kv(&format!("{p}.attention.indexer.head_count"), Value::U32(16))
+            .kv(&format!("{p}.attention.indexer.key_length"), Value::U32(128))
+            .kv(&format!("{p}.attention.indexer.top_k"), Value::U32(2048))
+            .kv(&format!("{p}.attention.indexer.kpool"), Value::U32(4))
+            .kv(&format!("{p}.attention.indexer.kpool_select_tail"), Value::Bool(true))
+            .kv(&format!("{p}.attention.indexer.types"), Value::Array(idx_types))
+            .kv(&format!("{p}.attention.key_length"), Value::U32(576))
+            .kv(&format!("{p}.attention.value_length"), Value::U32(512))
+            .kv(&format!("{p}.attention.q_lora_rank"), Value::U32(1024))
+            .kv(&format!("{p}.attention.kv_lora_rank"), Value::U32(512))
+            .kv(&format!("{p}.attention.key_length_mla"), Value::U32(256))
+            .kv(&format!("{p}.attention.value_length_mla"), Value::U32(256))
+            .kv(&format!("{p}.rope.dimension_count"), Value::U32(64))
+            .kv(&format!("{p}.rope.freq_base"), Value::F32(10_000_000.0))
+            .kv(&format!("{p}.rope.freq_base_swa"), Value::F32(10_000.0))
+            .kv(
+                &format!("{p}.rope.dimension_sections"),
+                Value::Array(vec![Value::U32(12), Value::U32(10), Value::U32(10), Value::U32(0)]),
+            )
+            .kv(&format!("{p}.expert_count"), Value::U32(512))
+            .kv(&format!("{p}.expert_used_count"), Value::U32(16))
+            .kv(&format!("{p}.expert_shared_count"), Value::U32(1))
+            .kv(&format!("{p}.expert_feed_forward_length"), Value::U32(1536))
+            .kv(&format!("{p}.expert_latent_length"), Value::U32(1536))
+            .kv(&format!("{p}.expert_gating_func"), Value::U32(2))
+            .kv(&format!("{p}.expert_weights_scale"), Value::F32(3.998))
+            .kv(&format!("{p}.expert_weights_norm"), Value::Bool(true))
+            .kv(&format!("{p}.swiglu_clamp_exp"), Value::Array(clamps))
+            .kv(&format!("{p}.hyper_connection.count"), Value::U32(4))
+            .kv(&format!("{p}.hyper_connection.epsilon"), Value::F32(1e-6))
+            .kv(&format!("{p}.hyper_connection.magnitude"), Value::F32(2.0))
+            .kv(&format!("{p}.ple.layers"), Value::Array(ple_layers))
+            .kv(&format!("{p}.ple.ngram_size"), Value::U32(ngram as u32))
+            .kv(&format!("{p}.ple.heads_per_ngram"), Value::U32(heads as u32))
+            .kv(&format!("{p}.ple.file"), Value::String("Hy4.1-flash-Engram-BF16.gguf".into()))
+            .kv(
+                &format!("{p}.ple.layer_multipliers"),
+                Value::Array((0..ne * ngram).map(|i| Value::U64(1000003 + i as u64)).collect()),
+            )
+            .kv(
+                &format!("{p}.ple.head_offsets"),
+                Value::Array((0..ne * n_cols).map(|i| Value::U64(i as u64 * 16)).collect()),
+            )
+            .kv(&format!("{p}.ple.head_vocab_sizes"), Value::Array(vec![Value::U64(17); ne * n_cols]))
+            .kv(&format!("{p}.embedding_length_per_layer_input"), Value::U32(96))
+            .kv(&format!("{p}.engram.pad_token_id"), Value::U32(120_002))
+            .kv(&format!("{p}.engram.token_map"), Value::Array(token_map))
+            .build();
+
+        let path = write_temp_gguf("cfg-real-header", bytes);
+        let g = Gguf::open(&path).unwrap();
+        let c = Hy4Config::from_gguf(&g).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        assert_eq!(c.n_layers, 42);
+        assert_eq!(c.max_context, 1_048_576);
+        assert_eq!(c.hidden, 3072);
+        assert_eq!(c.vocab, 120_832);
+        assert_eq!(c.n_head, 64);
+        assert_eq!(c.n_head_kv, 1);
+        for il in 0..42 {
+            assert_eq!(c.n_head_at(il), if is_global(il) { 32 } else { 64 });
+            assert_eq!(c.swa_pattern[il], !is_global(il));
+            assert_eq!(c.ratios[il], if is_global(il) { 4 } else { 0 });
+            assert_eq!(c.is_dense[il], il == 0);
+            assert!((c.swiglu_clamp_at(il) - 10.0).abs() < 1e-6);
+        }
+        assert_eq!(c.n_index_pool_layers(), 12);
+        assert_eq!(c.n_swa_layers(), 30);
+        assert_eq!(c.n_dense_layers(), 1);
+        assert_eq!(c.n_moe_layers(), 41);
+        assert_eq!(c.n_ff_dense[0], 13824);
+        assert_eq!((c.head_dim, c.value_dim, c.q_lora, c.kv_lora), (576, 512, 1024, 512));
+        assert_eq!((c.key_dim_mla, c.value_dim_mla), (256, 256));
+        assert_eq!(c.rope_dim, 64);
+        assert_eq!(c.rope_sections, vec![12, 10, 10, 0]);
+        assert!((c.base - 10_000_000.0).abs() < 1.0);
+        assert!((c.swa_base - 10_000.0).abs() < 1.0);
+        assert_eq!((c.idx_heads, c.idx_dim, c.idx_top_k, c.idx_kpool), (16, 128, 2048, 4));
+        assert!(c.idx_kpool_select_tail);
+        assert_eq!((c.n_experts, c.n_used, c.n_shared, c.latent_dim), (512, 16, 1, 1536));
+        assert_eq!(c.gating_func, 2);
+        assert!(c.norm_weights);
+        assert!((c.weights_scale - 3.998).abs() < 1e-3);
+        assert_eq!(c.hc, 4);
+        assert!((c.hc_eps - 1e-6).abs() < 1e-9);
+        assert!((c.hc_magnitude - 2.0).abs() < 1e-6);
+        let ec = c.engram.as_ref().expect("engram cfg");
+        assert_eq!(ec.layers, vec![1, 11, 21, 31]);
+        assert_eq!((ec.ngram, ec.heads, ec.head_dim, ec.n_cols()), (3, 8, 96, 16));
+        assert_eq!(ec.file.as_deref(), Some("Hy4.1-flash-Engram-BF16.gguf"));
+        assert_eq!(ec.pad_id, 120_002);
+        assert_eq!(ec.token_map.len(), 120_832);
+        assert_eq!(ec.token_map[0], -1);
+        assert_eq!(ec.token_map[1], 1);
+        assert!(W4MarlinKernels::supports_i8_moe(GgmlType::Q1_0, 1536));
+    }
+
+    #[test]
     fn hy4_engram_hash_matches_reference() {
         let ec = EngramCfg {
             layers: vec![2, 14],
@@ -3660,6 +4086,7 @@ mod tests {
             primes: vec![13, 17, 19, 23, 29, 31, 37, 41],
             pad_id: 2,
             token_map: (0..24).collect(),
+            file: None,
         };
         let rows = ec.rows(0, &[5, 7, 9, 30], 2);
         let m2 = 9u64.wrapping_mul(ec.mult[0]) ^ 7u64.wrapping_mul(ec.mult[1]);

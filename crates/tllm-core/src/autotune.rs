@@ -408,6 +408,7 @@ mod tests {
             weight_bytes: 5 * GIB,
             routed_expert_bytes: 0,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 5 * GIB,
             weight_types: vec!["Q4_K".into()],
             below_quality_floor: vec![],

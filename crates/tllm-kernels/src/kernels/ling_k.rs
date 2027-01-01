@@ -588,6 +588,227 @@ pub unsafe extern "ptx-kernel" fn mla_attn_f32(
     }
 }
 
+/// NoPE (`rot = 0`, `lat = 512`, `row = 512`) variant of [`mla_attn_f32`] for models such as `GLM-5.3-Flash`.
+/// Launch: grid `(rows, nh)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mla_attn_nope_f32(
+    ctx: *mut f32,
+    qv: *const f32,
+    pool: *mut u16,
+    tables: *const u32,
+    row_seg: *const u32,
+    row_pos: *const u32,
+    nh: u32,
+    tstride: u32,
+    bs: u32,
+    scale: f32,
+) {
+    let sm = smem_f32();
+    let r = _block_idx_x() as usize;
+    let h = _block_idx_y() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t >> 5;
+    const LAT: usize = 512;
+    let seg = *row_seg.add(r) as usize;
+    let pos = *row_pos.add(r) as usize;
+    let q = qv.add((r * nh as usize + h) * LAT);
+    let mut qr = [[0.0f32; 2]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let d = 2 * (lane + 32 * i);
+        qr[i] = [*q.add(d), *q.add(d + 1)];
+        i += 1;
+    }
+    let mut m = f32::NEG_INFINITY;
+    let mut l = 0.0f32;
+    let mut acc = [[0.0f32; 2]; 8];
+    let mut j = warp;
+    while j <= pos {
+        let kr = mla_row(pool, tables, tstride, seg, j, bs, LAT as u32) as *const u32;
+        let mut words = [0u32; 8];
+        i = 0;
+        while i < 8 {
+            words[i] = *kr.add(lane + 32 * i);
+            i += 1;
+        }
+        let mut sc = 0.0f32;
+        i = 0;
+        while i < 8 {
+            let lo = h2f(words[i] as u16);
+            let hi = h2f((words[i] >> 16) as u16);
+            sc += qr[i][0] * lo + qr[i][1] * hi;
+            i += 1;
+        }
+        let sc = warp_sum(sc) * scale;
+        let mn = if sc > m { sc } else { m };
+        let corr = math::expf(m - mn);
+        let p = math::expf(sc - mn);
+        l = l * corr + p;
+        i = 0;
+        while i < 8 {
+            let lo = h2f(words[i] as u16);
+            let hi = h2f((words[i] >> 16) as u16);
+            acc[i][0] = acc[i][0] * corr + p * lo;
+            acc[i][1] = acc[i][1] * corr + p * hi;
+            i += 1;
+        }
+        m = mn;
+        j += 8;
+    }
+    let ml = sm;
+    let o_s = sm.add(16);
+    if lane == 0 {
+        *ml.add(warp) = m;
+        *ml.add(8 + warp) = l;
+    }
+    i = 0;
+    while i < 8 {
+        let d = 2 * (lane + 32 * i);
+        *o_s.add(warp * LAT + d) = acc[i][0];
+        *o_s.add(warp * LAT + d + 1) = acc[i][1];
+        i += 1;
+    }
+    _syncthreads();
+    let mut mx = f32::NEG_INFINITY;
+    let mut w = 0;
+    while w < 8 {
+        let x = *ml.add(w);
+        if x > mx {
+            mx = x;
+        }
+        w += 1;
+    }
+    let mut den = 0.0f32;
+    w = 0;
+    while w < 8 {
+        let mw = *ml.add(w);
+        if mw > f32::NEG_INFINITY {
+            den += *ml.add(8 + w) * math::expf(mw - mx);
+        }
+        w += 1;
+    }
+    let inv = 1.0 / den;
+    let dst = ctx.add((r * nh as usize + h) * LAT);
+    let mut d = t;
+    while d < LAT {
+        let mut sum = 0.0f32;
+        w = 0;
+        while w < 8 {
+            let mw = *ml.add(w);
+            if mw > f32::NEG_INFINITY {
+                sum += *o_s.add(w * LAT + d) * math::expf(mw - mx);
+            }
+            w += 1;
+        }
+        *dst.add(d) = sum * inv;
+        d += 256;
+    }
+}
+
+/// NoPE (`rot = 0`, `lat = 512`, `row = 512`) prefill variant of [`mla_attn2_f32`].
+/// `nh % 16 == 0`. Launch: grid `(rows, nh / 16)`, block 256.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mla_attn2_nope_f32(
+    ctx: *mut f32,
+    qv: *const f32,
+    pool: *mut u16,
+    tables: *const u32,
+    row_seg: *const u32,
+    row_pos: *const u32,
+    nh: u32,
+    tstride: u32,
+    bs: u32,
+    scale: f32,
+) {
+    let sm_ptr: u64;
+    core::arch::asm!(
+        ".shared .align 16 .b8 tllm_mla2_nope_smem[32768];",
+        "cvta.shared.u64 {0}, tllm_mla2_nope_smem;",
+        out(reg64) sm_ptr,
+    );
+    let ks = sm_ptr as *mut u32; // [32 keys][256 words]
+    let r = _block_idx_x() as usize;
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t >> 5;
+    const LAT: usize = 512;
+    let seg = *row_seg.add(r) as usize;
+    let pos = *row_pos.add(r) as usize;
+    let h0 = _block_idx_y() as usize * 16 + warp * 2;
+    let mut qr = [[[0.0f32; 2]; 8]; 2];
+    un2(|a| {
+        let q = qv.add((r * nh as usize + h0 + a) * LAT);
+        let mut i = 0;
+        while i < 8 {
+            let d = 2 * (lane + 32 * i);
+            qr[a][i] = [*q.add(d), *q.add(d + 1)];
+            i += 1;
+        }
+    });
+    let mut m = [f32::NEG_INFINITY; 2];
+    let mut l = [0.0f32; 2];
+    let mut acc = [[[0.0f32; 2]; 8]; 2];
+    let mut j0 = 0usize;
+    while j0 <= pos {
+        let n = if pos + 1 - j0 < 32 { pos + 1 - j0 } else { 32 };
+        // 64 x 16-byte chunks per key row
+        let mut idx = t;
+        while idx < n * 64 {
+            let (kk, c) = (idx / 64, idx % 64);
+            let src = mla_row(pool, tables, tstride, seg, j0 + kk, bs, LAT as u32) as *const u32;
+            *(ks.add(kk * 256 + c * 4) as *mut [u32; 4]) = *(src.add(c * 4) as *const [u32; 4]);
+            idx += 256;
+        }
+        _syncthreads();
+        let mut kk = 0;
+        while kk < n {
+            let kw = ks.add(kk * 256);
+            let mut kf = [[0.0f32; 2]; 8];
+            let mut i = 0;
+            while i < 8 {
+                let w = *kw.add(lane + 32 * i);
+                kf[i] = [h2f(w as u16), h2f((w >> 16) as u16)];
+                i += 1;
+            }
+            un2(|a| {
+                let mut sc = 0.0f32;
+                let mut i = 0;
+                while i < 8 {
+                    sc += qr[a][i][0] * kf[i][0] + qr[a][i][1] * kf[i][1];
+                    i += 1;
+                }
+                let sc = warp_sum(sc) * scale;
+                let mn = if sc > m[a] { sc } else { m[a] };
+                let corr = math::expf(m[a] - mn);
+                let p = math::expf(sc - mn);
+                l[a] = l[a] * corr + p;
+                i = 0;
+                while i < 8 {
+                    acc[a][i][0] = acc[a][i][0] * corr + p * kf[i][0];
+                    acc[a][i][1] = acc[a][i][1] * corr + p * kf[i][1];
+                    i += 1;
+                }
+                m[a] = mn;
+            });
+            kk += 1;
+        }
+        _syncthreads();
+        j0 += 32;
+    }
+    un2(|a| {
+        let inv = 1.0 / l[a];
+        let dst = ctx.add((r * nh as usize + h0 + a) * LAT);
+        let mut i = 0;
+        while i < 8 {
+            let d = 2 * (lane + 32 * i);
+            *dst.add(d) = acc[a][i][0] * inv;
+            *dst.add(d + 1) = acc[a][i][1] * inv;
+            i += 1;
+        }
+    });
+}
+
 /// Prefill variant of [`mla_attn_f32`]: one block (8 warps) per `(row, 16 heads)`; each warp owns two heads, the keys
 /// are staged through shared memory in tiles of 32 so every latent row is read from the pool once per 16 heads
 /// instead of once per head (the pool reads dominate the per-head kernel). `nh % 16 == 0`. Launch: grid

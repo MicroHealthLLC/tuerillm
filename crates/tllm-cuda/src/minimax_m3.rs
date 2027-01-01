@@ -2,9 +2,10 @@
 //!
 //! Architecture (`Arch::MiniMaxM3`, 428B total / 23B active, `unsloth/MiniMax-M3.1-Flash-GGUF`):
 //! - **60 transformer layers**, all using **MSA (MiniMax Sparse Attention)**: GQA (`head_count` /
-//!   `head_count_kv`, `key_length`) with per-layer sparse indexer gating via
-//!   `attention.indexer.types` (bool array), `attention.indexer.top_k`, and
-//!   `attention.indexer.key_length`.
+//!   `head_count_kv`, `key_length`) with sparse indexer gating via `attention.indexer.top_k`
+//!   (scaled by `attention.indexer.block_size` when `> 1`), `attention.indexer.local_blocks`,
+//!   `attention.indexer.key_length`, and optional `attention.indexer.types` (bool array; defaults
+//!   to all layers enabled when `top_k > 0 && key_length > 0`).
 //! - **3 leading dense FFN layers + 57 MoE layers** (128 routed experts, top-4 + 1 shared expert).
 //! - Native GGUF quants (including 1-bit `Q1_0`/`IQ1_S`/`IQ1_M`, 2-bit `Q2_0`/`IQ2_*`, `Q3_K`,
 //!   `Q4_K`, `Q5_0`, `Q8_0`, `NVFP4`, etc.) all route through
@@ -24,19 +25,23 @@
 //! Real-GGUF tensor-name assumptions to verify on first download of `unsloth/MiniMax-M3.1-Flash-GGUF`:
 //! - Global: `token_embd.weight`, `output_norm.weight`, optional `output.weight` (tied fallback).
 //! - Attention: `blk.{il}.attn_norm.weight`, `attn_q.weight`, `attn_k.weight`, `attn_v.weight`,
-//!   `attn_output.weight`, optional `attn_q_norm.weight` / `attn_k_norm.weight`.
+//!   `attn_output.weight`, optional `attn_q_norm.weight` / `attn_k_norm.weight` (`(head_dim,)` F32).
 //! - Sparse indexer (when `attention.indexer.types[il]` is true):
-//!   - `indexer.attn_q.weight` / `indexer.attn_q_b.weight` / `attn_indexer_q.weight`
-//!   - `indexer.attn_k.weight` / `attn_indexer_k.weight`
-//!   - optional `indexer.k_norm.weight` / `attn_indexer_k_norm.weight`
-//!   - optional `indexer.q_norm.weight` / `attn_indexer_q_norm.weight`
+//!   - `indexer.q_proj.weight` (F32, `(hidden, idx_heads * idx_dim)`)
+//!     (fallback: `indexer.attn_q.weight` / `indexer.attn_q_b.weight` / `attn_indexer_q.weight`)
+//!   - `indexer.k_proj.weight` (F32, `(hidden, idx_dim)`)
+//!     (fallback: `indexer.attn_k.weight` / `attn_indexer_k.weight`)
+//!   - optional `indexer.q_norm.weight` / `attn_indexer_q_norm.weight` (`(idx_dim,)` F32)
+//!   - optional `indexer.k_norm.weight` / `attn_indexer_k_norm.weight` (`(idx_dim,)` F32)
 //!   - optional `indexer.proj.weight` / `indexer.wk_proj.weight` / `attn_indexer_proj.weight`
+//!     (absent on `MiniMax-M3.1-Flash-UD-IQ1_M`: defaults to uniform `1.0` head weights)
 //!
 //!   If a GGUF omits indexer tensors on an indexer-flagged layer, that layer logs once and runs
 //!   dense paged attention.
 //! - FFN/MoE: `blk.{il}.ffn_norm.weight`; dense `ffn_{gate,up,down}.weight`; MoE
 //!   `ffn_gate_inp.weight`, optional `exp_probs_b.bias` / `ffn_gate_inp.bias`,
-//!   `ffn_{gate,up,down}_exps.weight`, optional `ffn_{gate,up,down}_shexp.weight`.
+//!   `ffn_{gate,up,down}_exps.weight` (supports mixed per-matrix quants, e.g. `IQ1_M`/`IQ2_XXS`
+//!   gate/up with `IQ3_XXS` down), optional `ffn_{gate,up,down}_shexp.weight`.
 //! - RoPE layout: assumes NEOX (`rope_neox = true`); verify `rope.dimension_count` and
 //!   `rope.freq_base` against the downloaded GGUF.
 //! - Router gating: `expert_gating_func == 1` => softmax, `2` => sigmoid; if omitted, defaults to
@@ -84,6 +89,8 @@ pub struct MiniMaxM3Config {
     pub kv_heads: Vec<usize>,
     pub head_dim: usize,
     pub idx_top_k: usize,
+    pub idx_block_size: usize,
+    pub idx_local_blocks: usize,
     pub idx_dim: usize,
     pub idx_heads: usize,
     pub indexer_types: Vec<bool>,
@@ -167,7 +174,22 @@ impl MiniMaxM3Config {
             .collect();
         kv_heads.resize(n_layers, n_heads);
 
-        let idx_top_k = gu("attention.indexer.top_k").unwrap_or(0) as usize;
+        let max_context = gu("context_length").unwrap_or(1_048_576) as usize;
+        let raw_idx_top_k = gu("attention.indexer.top_k").unwrap_or(0) as usize;
+        let idx_block_size = gu("attention.indexer.block_size").unwrap_or(1).max(1) as usize;
+        let idx_local_blocks = gu("attention.indexer.local_blocks").unwrap_or(0) as usize;
+        // Real Unsloth MiniMax-M3.1-Flash GGUFs encode `attention.indexer.top_k` in blocks
+        // (e.g. top_k=16, block_size=128 -> 2048 tokens) rather than raw tokens.
+        let idx_top_k = if idx_block_size > 1 {
+            let eff = raw_idx_top_k.saturating_mul(idx_block_size);
+            if max_context > 0 {
+                eff.min(max_context)
+            } else {
+                eff
+            }
+        } else {
+            raw_idx_top_k
+        };
         let idx_dim = gu("attention.indexer.key_length").unwrap_or(0) as usize;
         let idx_heads = gu("attention.indexer.head_count").unwrap_or(1).max(1) as usize;
         let indexer_types: Vec<bool> = match g.arch_key("attention.indexer.types") {
@@ -216,7 +238,7 @@ impl MiniMaxM3Config {
             n_layers,
             n_nextn,
             vocab,
-            max_context: gu("context_length").unwrap_or(1_048_576) as usize,
+            max_context,
             eps: gf("attention.layer_norm_rms_epsilon").or_else(|| gf("attention.layer_norm_epsilon")).unwrap_or(1e-6)
                 as f32,
             rope_theta,
@@ -226,6 +248,8 @@ impl MiniMaxM3Config {
             kv_heads,
             head_dim,
             idx_top_k,
+            idx_block_size,
+            idx_local_blocks,
             idx_dim,
             idx_heads,
             indexer_types,
@@ -995,15 +1019,36 @@ impl MiniMaxM3Backend {
                     )
                 };
                 let q_norm = load_opt_f32_vec(g_ref, &s, &format!("{p}.attn_q_norm.weight"))?;
+                if let Some(qn) = q_norm.as_ref() {
+                    ensure!(
+                        qn.len() == cfg_ref.head_dim,
+                        "minimax-m3: layer {il} attn_q_norm.weight len {} != head_dim {}",
+                        qn.len(),
+                        cfg_ref.head_dim
+                    );
+                }
                 let k_norm = load_opt_f32_vec(g_ref, &s, &format!("{p}.attn_k_norm.weight"))?;
+                if let Some(kn) = k_norm.as_ref() {
+                    ensure!(
+                        kn.len() == cfg_ref.head_dim,
+                        "minimax-m3: layer {il} attn_k_norm.weight len {} != head_dim {}",
+                        kn.len(),
+                        cfg_ref.head_dim
+                    );
+                }
 
                 let indexer = if cfg_ref.has_indexer(il) {
                     let q_cands = [
+                        format!("{p}.indexer.q_proj.weight"),
                         format!("{p}.indexer.attn_q.weight"),
                         format!("{p}.indexer.attn_q_b.weight"),
                         format!("{p}.attn_indexer_q.weight"),
                     ];
-                    let k_cands = [format!("{p}.indexer.attn_k.weight"), format!("{p}.attn_indexer_k.weight")];
+                    let k_cands = [
+                        format!("{p}.indexer.k_proj.weight"),
+                        format!("{p}.indexer.attn_k.weight"),
+                        format!("{p}.attn_indexer_k.weight"),
+                    ];
                     let q_refs: Vec<&str> = q_cands.iter().map(String::as_str).collect();
                     let k_refs: Vec<&str> = k_cands.iter().map(String::as_str).collect();
                     match (first_tensor_name(g_ref, &q_refs), first_tensor_name(g_ref, &k_refs)) {
@@ -1022,12 +1067,44 @@ impl MiniMaxM3Backend {
                             let pr_refs: Vec<&str> = pr_cands.iter().map(String::as_str).collect();
                             let wq_i = load_w(g_ref, &s, qn)?;
                             let wk_i = load_w(g_ref, &s, kn)?;
+                            ensure!(
+                                wq_i.n_out == cfg_ref.idx_heads * cfg_ref.idx_dim,
+                                "minimax-m3: layer {il} {qn} n_out {} != idx_heads * idx_dim {}",
+                                wq_i.n_out,
+                                cfg_ref.idx_heads * cfg_ref.idx_dim
+                            );
+                            ensure!(
+                                wk_i.n_in == cfg_ref.hidden && wk_i.n_out == cfg_ref.idx_dim,
+                                "minimax-m3: layer {il} {kn} shape ({}, {}) != ({}, {})",
+                                wk_i.n_in,
+                                wk_i.n_out,
+                                cfg_ref.hidden,
+                                cfg_ref.idx_dim
+                            );
                             let idx_qn = match first_tensor_name(g_ref, &qn_refs) {
-                                Some(t) => Some(load_vec(g_ref, &s, t)?),
+                                Some(t) => {
+                                    let v = load_vec(g_ref, &s, t)?;
+                                    ensure!(
+                                        v.len() == cfg_ref.idx_dim,
+                                        "minimax-m3: layer {il} {t} len {} != idx_dim {}",
+                                        v.len(),
+                                        cfg_ref.idx_dim
+                                    );
+                                    Some(v)
+                                }
                                 None => None,
                             };
                             let idx_kn = match first_tensor_name(g_ref, &kn_refs) {
-                                Some(t) => Some(load_vec(g_ref, &s, t)?),
+                                Some(t) => {
+                                    let v = load_vec(g_ref, &s, t)?;
+                                    ensure!(
+                                        v.len() == cfg_ref.idx_dim,
+                                        "minimax-m3: layer {il} {t} len {} != idx_dim {}",
+                                        v.len(),
+                                        cfg_ref.idx_dim
+                                    );
+                                    Some(v)
+                                }
                                 None => None,
                             };
                             let proj = match first_tensor_name(g_ref, &pr_refs) {
@@ -1041,7 +1118,7 @@ impl MiniMaxM3Backend {
                                 warned_missing_idx = true;
                                 tracing::warn!(
                                     layer = il,
-                                    "minimax-m3: attention.indexer.types[{il}]=true but indexer tensors are missing; \
+                                    "minimax-m3: indexer enabled on layer {il} but indexer tensors are missing; \
                                      falling back to dense paged attention"
                                 );
                             }
@@ -2838,29 +2915,37 @@ mod tests {
 
     fn build_minimax_m3_meta_gguf() -> Gguf {
         let a = "minimax-m3";
-        let n_layers = 60usize;
-        let idx_types: Vec<Value> = (0..n_layers).map(|i| Value::Bool(i % 2 == 0)).collect();
+        // Exact metadata dumped from `unsloth/MiniMax-M3.1-Flash-GGUF`
+        // (`MiniMax-M3.1-Flash-UD-IQ1_M-00001-of-00004.gguf`). Note `attention.indexer.types`
+        // is absent and `attention.indexer.top_k = 16` is in blocks of `block_size = 128`.
         let bytes = Builder::new()
             .kv("general.architecture", Value::String(a.into()))
-            .kv(&format!("{a}.block_count"), Value::U32(n_layers as u32))
+            .kv(&format!("{a}.block_count"), Value::U32(60))
             .kv(&format!("{a}.context_length"), Value::U32(1_048_576))
-            .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+            .kv(&format!("{a}.embedding_length"), Value::U32(6144))
+            .kv(&format!("{a}.feed_forward_length"), Value::U32(12288))
             .kv(&format!("{a}.attention.head_count"), Value::U32(64))
-            .kv(&format!("{a}.attention.head_count_kv"), Value::U32(8))
-            .kv(&format!("{a}.attention.key_length"), Value::U32(128))
-            .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
-            .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
-            .kv(&format!("{a}.attention.indexer.head_count"), Value::U32(4))
-            .kv(&format!("{a}.attention.indexer.types"), Value::Array(idx_types))
-            .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
-            .kv(&format!("{a}.feed_forward_length"), Value::U32(16384))
-            .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(2048))
-            .kv(&format!("{a}.expert_shared_feed_forward_length"), Value::U32(2048))
+            .kv(&format!("{a}.attention.head_count_kv"), Value::U32(4))
+            .kv(&format!("{a}.rope.freq_base"), Value::F32(10_000_000.0))
+            .kv(&format!("{a}.attention.layer_norm_rms_epsilon"), Value::F32(1e-6))
             .kv(&format!("{a}.expert_count"), Value::U32(128))
             .kv(&format!("{a}.expert_used_count"), Value::U32(4))
+            .kv(&format!("{a}.expert_gating_func"), Value::U32(2))
+            .kv(&format!("{a}.attention.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.value_length"), Value::U32(128))
+            .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(3072))
+            .kv(&format!("{a}.rope.dimension_count"), Value::U32(64))
             .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+            .kv(&format!("{a}.expert_weights_scale"), Value::F32(2.0))
+            .kv(&format!("{a}.expert_weights_norm"), Value::Bool(true))
+            .kv(&format!("{a}.attention.indexer.head_count"), Value::U32(4))
+            .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(16))
+            .kv(&format!("{a}.attention.indexer.block_size"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.local_blocks"), Value::U32(1))
+            .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
             .kv(&format!("{a}.vocab_size"), Value::U32(200_000))
-            .tensor("token_embd.weight", &[4096, 1], GgmlType::BF16, vec![0; 4096 * 2])
+            .tensor("token_embd.weight", &[6144, 1], GgmlType::BF16, vec![0; 6144 * 2])
             .build();
         // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test synthetic GGUF fixture
         let path = std::env::temp_dir().join(format!("tllm-minimax-m3-test-{}.gguf", std::process::id()));
@@ -2871,31 +2956,76 @@ mod tests {
     }
 
     #[test]
-    fn minimax_m3_config_parses_60l_msa_3_dense_57_moe_and_scratch() {
+    fn minimax_m3_config_parses_real_unsloth_header_and_scratch() {
         let g = build_minimax_m3_meta_gguf();
         let c = MiniMaxM3Config::from_gguf(&g).unwrap();
         assert_eq!(c.n_layers, 60);
-        assert_eq!(c.hidden, 4096);
+        assert_eq!(c.hidden, 6144);
         assert_eq!(c.vocab, 200_000);
         assert_eq!(c.max_context, 1_048_576);
-        assert_eq!((c.n_heads, c.max_kv_heads(), c.head_dim), (64, 8, 128));
-        assert_eq!((c.idx_top_k, c.idx_dim, c.idx_heads), (2048, 128, 4));
-        assert_eq!(c.n_indexer_layers(), 30);
-        assert!(c.has_indexer(0) && !c.has_indexer(1));
+        assert_eq!((c.n_heads, c.max_kv_heads(), c.head_dim), (64, 4, 128));
+        assert_eq!(c.rope_dim, 64);
+        assert_eq!(c.rope_theta, 10_000_000.0);
+        assert!((c.eps - 1e-6).abs() < 1e-9);
+        assert_eq!((c.idx_top_k, c.idx_block_size, c.idx_local_blocks, c.idx_dim, c.idx_heads), (2048, 128, 1, 128, 4));
+        // Missing `attention.indexer.types` defaults all layers with `idx_top_k > 0` to enabled.
+        assert_eq!(c.n_indexer_layers(), 60);
+        assert!(c.has_indexer(0) && c.has_indexer(59));
         assert_eq!(c.n_leading_dense, 3);
         assert_eq!(c.n_dense_layers(), 3);
         assert_eq!(c.n_moe_layers(), 57);
         assert!(!c.is_moe(0) && !c.is_moe(2) && c.is_moe(3) && c.is_moe(59));
         assert_eq!((c.n_experts, c.top_k, c.n_shared), (128, 4, 1));
-        assert_eq!(c.max_dense_ff(), 16384);
-        assert_eq!(c.max_expert_ff(), 2048);
+        assert_eq!(c.max_dense_ff(), 12288);
+        assert_eq!(c.max_expert_ff(), 3072);
+        assert_eq!(c.shared_ff_len, 3072);
+        assert!(c.use_sigmoid);
+        assert!(c.norm_weights);
+        assert_eq!(c.weights_scale, 2.0);
 
-        // Scratch estimate sanity for single-GPU (64Q/8KV) and TP4 (16Q/2KV) at 32k ctx, max_rows=512.
-        let s1 = estimate_minimax_m3_scratch_bytes(&c, 64, 8, 2048, 16384, 512, 32_768, 64);
-        let s4 = estimate_minimax_m3_scratch_bytes(&c, 16, 2, 2048, 16384, 512, 32_768, 64);
+        // Scratch estimate sanity for single-GPU (64Q/4KV) and TP4 (16Q/1KV) at 32k ctx, max_rows=512.
+        let s1 = estimate_minimax_m3_scratch_bytes(&c, 64, 4, 3072, 12288, 512, 32_768, 64);
+        let s4 = estimate_minimax_m3_scratch_bytes(&c, 16, 1, 3072, 12288, 512, 32_768, 64);
         assert!(s1 > s4, "sharded attention scratch ({s4}) must be smaller than unsharded ({s1})");
         assert!(s1 > 128u64 << 20);
         assert!(s1 < 2u64 << 30, "unexpectedly large scratch estimate: {s1} B");
+    }
+
+    #[test]
+    fn minimax_m3_config_preserves_explicit_indexer_types_and_clamps_top_k() {
+        let a = "minimax-m3";
+        let n_layers = 60usize;
+        let idx_types: Vec<Value> = (0..n_layers).map(|i| Value::Bool(i % 2 == 0)).collect();
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String(a.into()))
+            .kv(&format!("{a}.block_count"), Value::U32(n_layers as u32))
+            .kv(&format!("{a}.context_length"), Value::U32(1024))
+            .kv(&format!("{a}.embedding_length"), Value::U32(6144))
+            .kv(&format!("{a}.attention.head_count"), Value::U32(64))
+            .kv(&format!("{a}.attention.head_count_kv"), Value::U32(4))
+            .kv(&format!("{a}.attention.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.head_count"), Value::U32(4))
+            .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(16))
+            .kv(&format!("{a}.attention.indexer.block_size"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.local_blocks"), Value::U32(1))
+            .kv(&format!("{a}.attention.indexer.types"), Value::Array(idx_types))
+            .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
+            .kv(&format!("{a}.feed_forward_length"), Value::U32(12288))
+            .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(3072))
+            .kv(&format!("{a}.expert_count"), Value::U32(128))
+            .kv(&format!("{a}.expert_used_count"), Value::U32(4))
+            .kv(&format!("{a}.vocab_size"), Value::U32(200_000))
+            .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test synthetic GGUF fixture
+        let path = std::env::temp_dir().join(format!("tllm-minimax-m3-idx-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let c = MiniMaxM3Config::from_gguf(&g).unwrap();
+        assert_eq!((c.idx_top_k, c.idx_block_size, c.idx_local_blocks), (1024, 128, 1));
+        assert_eq!(c.n_indexer_layers(), 30);
+        assert!(c.has_indexer(0) && !c.has_indexer(1));
     }
 
     #[test]
@@ -2929,6 +3059,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let c = MiniMaxM3Config::from_gguf(&g).unwrap();
             assert_eq!(c.n_layers, 60);
+            assert_eq!((c.idx_top_k, c.idx_block_size, c.idx_local_blocks), (128, 1, 0));
             assert_eq!(c.n_indexer_layers(), 60);
             assert_eq!((c.n_dense_layers(), c.n_moe_layers()), (3, 57));
         }

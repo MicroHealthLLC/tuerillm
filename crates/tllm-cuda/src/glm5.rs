@@ -72,6 +72,10 @@ pub struct Glm5Config {
     pub idx_heads: usize,
     pub idx_dim: usize,
     pub idx_top_k: usize,
+    pub idx_kpool: usize,
+    pub idx_kpool_select_tail: bool,
+    /// Per-layer indexer enable flags (`attention.indexer.types`).
+    pub idx_types: Vec<bool>,
     /// FFN / MoE parameters.
     pub n_dense: usize,
     pub n_ff_dense: usize,
@@ -148,6 +152,7 @@ impl Glm5Config {
         let hc_eps = f("hyper_connection.epsilon").unwrap_or(1e-6) as f32;
 
         let kv_lora = u("attention.kv_lora_rank").unwrap_or(512) as usize;
+        // Real `glm5-next` (`GLM-5.3-Flash`) uses NoPE (`rope.dimension_count = 0`).
         let qk_rope = u("rope.dimension_count").unwrap_or(64) as usize;
         let qk_head = u("attention.key_length_mla").unwrap_or((128 + qk_rope) as u64) as usize;
         ensure!(qk_head > qk_rope, "glm5: key_length_mla ({qk_head}) must exceed rope.dimension_count ({qk_rope})");
@@ -162,6 +167,18 @@ impl Glm5Config {
         let idx_dim = u("attention.indexer.key_length").unwrap_or(0) as usize;
         let idx_heads = u("attention.indexer.head_count").unwrap_or(if idx_dim > 0 { 32 } else { 0 }) as usize;
         let idx_top_k = u("attention.indexer.top_k").unwrap_or(0) as usize;
+        let idx_kpool = u("attention.indexer.kpool").unwrap_or(1).max(1) as usize;
+        let idx_kpool_select_tail =
+            g.arch_key("attention.indexer.kpool_select_tail").and_then(Value::as_bool).unwrap_or(false);
+        let idx_types: Vec<bool> = match g.arch_key("attention.indexer.types") {
+            Some(Value::Array(a)) => {
+                let mut v: Vec<bool> = a.iter().take(n_layers).map(|x| x.as_bool().unwrap_or(false)).collect();
+                v.resize(n_layers, idx_dim > 0);
+                v
+            }
+            Some(v) => vec![v.as_bool().unwrap_or(idx_dim > 0); n_layers],
+            None => vec![idx_dim > 0; n_layers],
+        };
 
         let n_ff_dense = u("feed_forward_length").unwrap_or(12288) as usize;
         let n_ff_exp = need("expert_feed_forward_length")? as usize;
@@ -211,6 +228,9 @@ impl Glm5Config {
             idx_heads,
             idx_dim,
             idx_top_k,
+            idx_kpool,
+            idx_kpool_select_tail,
+            idx_types,
             n_dense: u("leading_dense_block_count").unwrap_or(0) as usize,
             n_ff_dense,
             n_experts,
@@ -231,12 +251,9 @@ impl Glm5Config {
             ensure!(cfg.kda_dim == 128, "glm5: KDA kernels are specialised to head_dim 128 (got {})", cfg.kda_dim);
             ensure!(cfg.d_conv >= 2 && cfg.d_conv <= 8, "glm5: KDA conv kernel {} out of range 2..=8", cfg.d_conv);
         }
-        if cfg.n_mla_layers() > 0 {
-            ensure!(
-                cfg.mla.kernel_supported(),
-                "glm5: absorbed-MLA kernels require kv_lora=512, qk_rope=64, qk_nope=128, v_dim=128"
-            );
-        }
+        // Note: absorbed-MLA kernel shape compatibility (`cfg.mla.kernel_supported()`) is checked in
+        // `Glm5Backend::load` so `Glm5Config::from_gguf` can parse real `GLM-5.3-Flash` metadata
+        // (`qk_rope=0` NoPE, `qk_nope=256`, `v_dim=256`).
         ensure!(
             cfg.n_experts <= 512 && cfg.top_k <= 32,
             "glm5: unsupported router shape ({}, {})",
@@ -712,7 +729,11 @@ struct KdaW {
     k: QuantWeight,
     v: QuantWeight,
     f_a: QuantWeight,
+    /// Optional low-rank up-projection (`ssm_f_b.weight`, present in real `GLM-5.3-Flash`: `4096 -> 128 -> 8192`).
+    f_b: Option<QuantWeight>,
     g_a: QuantWeight,
+    /// Optional low-rank up-projection (`ssm_g_b.weight`, present in real `GLM-5.3-Flash`: `4096 -> 128 -> 8192`).
+    g_b: Option<QuantWeight>,
     beta: QuantWeight,
     out: QuantWeight,
     conv: CudaSlice<f32>,
@@ -730,7 +751,14 @@ struct IndexerW {
     q_b: QuantWeight,
     k: QuantWeight,
     k_norm: Option<CudaSlice<f32>>,
+    /// Optional LayerNorm bias (`indexer.k_norm.bias`, present in `GLM-5.3-Flash`).
+    k_norm_bias: Option<CudaSlice<f32>>,
     proj: QuantWeight,
+    /// Optional `kpool` compressor tensors (`indexer_compressor_{ape,gate}.weight`, loaded & validated;
+    /// pooled-tail scoring awaits kernel support in `dsv4_idx_score_f32` / `mla_attn_sparse_f32`).
+    #[allow(dead_code)]
+    comp_ape: Option<CudaSlice<f32>>,
+    comp_gate: Option<QuantWeight>,
 }
 
 struct MlaW {
@@ -815,7 +843,13 @@ fn for_each_dense_mut(
                 f(&mut k.k)?;
                 f(&mut k.v)?;
                 f(&mut k.f_a)?;
+                if let Some(fb) = k.f_b.as_mut() {
+                    f(fb)?;
+                }
                 f(&mut k.g_a)?;
+                if let Some(gb) = k.g_b.as_mut() {
+                    f(gb)?;
+                }
                 f(&mut k.beta)?;
                 f(&mut k.out)?;
             }
@@ -836,6 +870,9 @@ fn for_each_dense_mut(
                     f(&mut ix.q_b)?;
                     f(&mut ix.k)?;
                     f(&mut ix.proj)?;
+                    if let Some(cg) = ix.comp_gate.as_mut() {
+                        f(cg)?;
+                    }
                 }
             }
         }
@@ -893,6 +930,7 @@ struct Scratch {
     kq: CudaSlice<f32>,
     kk: CudaSlice<f32>,
     kv: CudaSlice<f32>,
+    kda_lora: CudaSlice<f32>,
     kf: CudaSlice<f32>,
     kg: CudaSlice<f32>,
     beta: CudaSlice<f32>,
@@ -918,6 +956,7 @@ struct Scratch {
     // Lightning Indexer
     idx_q: CudaSlice<f32>,
     idx_k: CudaSlice<f32>,
+    idx_k_ln: CudaSlice<f32>,
     idx_w: CudaSlice<f32>,
     idx_cos: CudaSlice<f32>,
     idx_sin: CudaSlice<f32>,
@@ -942,6 +981,7 @@ struct Scratch {
     // Pre-quantized ActQ8 scratch
     a_xn: CudaSlice<u8>,
     a_di: CudaSlice<u8>,
+    a_kda_lora: CudaSlice<u8>,
     a_qa: CudaSlice<u8>,
     a_mid: CudaSlice<u8>,
     a_dense: CudaSlice<u8>,
@@ -1012,9 +1052,11 @@ fn alloc_b(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u8>> {
 
 /// Exact byte upper bound for [`Glm5Backend::scratch`] + `ar_ffn` + allocation slack so zero-env-var
 /// automatic `Resident` ↔ `Tiered` placement never OOMs right after layer load.
+#[allow(clippy::too_many_arguments)]
 fn estimate_glm5_scratch_bytes(
     c: &Glm5Config,
     max_qa: usize,
+    max_kda_rank: usize,
     max_n_ff: usize,
     max_n_dense_or_sh: usize,
     r: usize,
@@ -1045,6 +1087,7 @@ fn estimate_glm5_scratch_bytes(
     total += f(r * n) * 2; // cur, curn
                            // KDA
     total += f(r * di) * 7; // kq, kk, kv, kf, kg, kdec, scan_out
+    total += f(r * max_kda_rank.max(1)); // kda_lora
     total += f(r * c.n_heads); // beta
     total += f(r * 3 * di); // conv_out
     total += u(1) * 2; // seg_row0, seg_len
@@ -1062,7 +1105,7 @@ fn estimate_glm5_scratch_bytes(
     total += u(table_stride.max(1)); // tables
                                      // Lightning Indexer
     total += f(r * idx_h * idx_d); // idx_q
-    total += f(r * idx_d); // idx_k
+    total += f(r * idx_d) * 2; // idx_k, idx_k_ln
     total += f(r * idx_h); // idx_w
     total += f(r * half.max(1)) * 2; // idx_cos, idx_sin
     total += f(r * score_cap.max(1)); // idx_scores
@@ -1082,6 +1125,7 @@ fn estimate_glm5_scratch_bytes(
                                           // ActQ8 scratch
     total += act(r * n); // a_xn
     total += act(r * di.max(mla.n_heads * mla.v_dim)); // a_di
+    total += act(r * max_kda_rank.max(1)); // a_kda_lora
     total += act(r * max_qa.max(1)); // a_qa
     total += act(r * tk * max_n_ff.max(1)); // a_mid
     total += act(r * max_n_dense_or_sh.max(1)); // a_dense
@@ -1106,6 +1150,17 @@ impl Glm5Backend {
     pub fn load(path: impl AsRef<std::path::Path>, opts: Glm5LoadOpts) -> Result<Self> {
         let g = Arc::new(Gguf::open(path.as_ref())?);
         let cfg = Glm5Config::from_gguf(&g)?;
+        if cfg.n_mla_layers() > 0 {
+            ensure!(
+                cfg.mla.kernel_supported(),
+                "glm5: absorbed-MLA kernels require kv_lora=512, qk_rope in {{0,64}}, 4-aligned qk_nope>0, v_dim>0 \
+                 (got kv_lora={}, qk_rope={}, qk_nope={}, v_dim={})",
+                cfg.mla.kv_lora,
+                cfg.mla.qk_rope,
+                cfg.mla.qk_nope,
+                cfg.mla.v_dim
+            );
+        }
         let w = opts.ordinals.len();
         ensure!(w >= 1, "glm5 needs at least one GPU");
         ensure!(w <= cfg.n_experts, "glm5: {w} GPUs exceeds {} experts", cfg.n_experts);
@@ -1163,6 +1218,7 @@ impl Glm5Backend {
 
             let mut layers = Vec::with_capacity(cfg.n_layers);
             let mut max_qa = 0usize;
+            let mut max_kda_rank = 0usize;
             let mut max_n_ff = 0usize;
             let mut max_n_dense_or_sh = 0usize;
 
@@ -1184,22 +1240,103 @@ impl Glm5Backend {
                 };
 
                 let mixer = if cfg.recurrent[il] {
+                    let di = cfg.d_inner();
                     let mut conv = host_f32(&g, &format!("{p}.ssm_conv1d_q.weight"))?;
                     conv.extend(host_f32(&g, &format!("{p}.ssm_conv1d_k.weight"))?);
                     conv.extend(host_f32(&g, &format!("{p}.ssm_conv1d_v.weight"))?);
-                    ensure!(conv.len() == 3 * cfg.d_inner() * cfg.d_conv, "glm5: layer {il} bad KDA conv shape");
+                    ensure!(conv.len() == 3 * di * cfg.d_conv, "glm5: layer {il} bad KDA conv shape");
+                    let q = load_w(&g, &s, &format!("{p}.attn_q.weight"))?;
+                    let k = load_w(&g, &s, &format!("{p}.attn_k.weight"))?;
+                    let v = load_w(&g, &s, &format!("{p}.attn_v.weight"))?;
+                    let out = load_w(&g, &s, &format!("{p}.attn_output.weight"))?;
+                    ensure!(
+                        q.n_in == n && q.n_out == di && k.n_in == n && k.n_out == di && v.n_in == n && v.n_out == di,
+                        "glm5: layer {il} bad KDA q/k/v shapes"
+                    );
+                    ensure!(
+                        out.n_in == di && out.n_out == n,
+                        "glm5: layer {il} bad KDA attn_output shape ([{}, {}] != [{di}, {n}])",
+                        out.n_in,
+                        out.n_out
+                    );
+                    let f_a = load_w(&g, &s, &format!("{p}.ssm_f_a.weight"))?;
+                    let fb_name = format!("{p}.ssm_f_b.weight");
+                    let f_b = if g.has_tensor(&fb_name) {
+                        let fb = load_w(&g, &s, &fb_name)?;
+                        ensure!(
+                            f_a.n_in == n && f_a.n_out == fb.n_in && fb.n_out == di,
+                            "glm5: layer {il} bad ssm_f_a/ssm_f_b shapes ([{}, {}] -> [{}, {}], expected {n} -> r -> {di})",
+                            f_a.n_in,
+                            f_a.n_out,
+                            fb.n_in,
+                            fb.n_out
+                        );
+                        max_kda_rank = max_kda_rank.max(f_a.n_out);
+                        Some(fb)
+                    } else {
+                        ensure!(
+                            f_a.n_in == n && f_a.n_out == di,
+                            "glm5: layer {il} bad ssm_f_a shape ([{}, {}] != [{n}, {di}])",
+                            f_a.n_in,
+                            f_a.n_out
+                        );
+                        None
+                    };
+                    let g_a = load_w(&g, &s, &format!("{p}.ssm_g_a.weight"))?;
+                    let gb_name = format!("{p}.ssm_g_b.weight");
+                    let g_b = if g.has_tensor(&gb_name) {
+                        let gb = load_w(&g, &s, &gb_name)?;
+                        ensure!(
+                            g_a.n_in == n && g_a.n_out == gb.n_in && gb.n_out == di,
+                            "glm5: layer {il} bad ssm_g_a/ssm_g_b shapes ([{}, {}] -> [{}, {}], expected {n} -> r -> {di})",
+                            g_a.n_in,
+                            g_a.n_out,
+                            gb.n_in,
+                            gb.n_out
+                        );
+                        max_kda_rank = max_kda_rank.max(g_a.n_out);
+                        Some(gb)
+                    } else {
+                        ensure!(
+                            g_a.n_in == n && g_a.n_out == di,
+                            "glm5: layer {il} bad ssm_g_a shape ([{}, {}] != [{n}, {di}])",
+                            g_a.n_in,
+                            g_a.n_out
+                        );
+                        None
+                    };
+                    let beta = load_w(&g, &s, &format!("{p}.ssm_beta.weight"))?;
+                    ensure!(
+                        beta.n_in == n && beta.n_out == cfg.n_heads,
+                        "glm5: layer {il} bad ssm_beta shape ([{}, {}] != [{n}, {}])",
+                        beta.n_in,
+                        beta.n_out,
+                        cfg.n_heads
+                    );
+                    let (a, a_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_a"))?;
+                    let (dt_b, dt_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_dt.bias"))?;
+                    let (o_norm, on_host) = load_f32_vec(&g, &s, &format!("{p}.ssm_norm.weight"))?;
+                    ensure!(
+                        a_host.len() == cfg.n_heads && dt_host.len() == di && on_host.len() == cfg.kda_dim,
+                        "glm5: layer {il} bad KDA vector shapes (a={}, dt_b={}, ssm_norm={})",
+                        a_host.len(),
+                        dt_host.len(),
+                        on_host.len()
+                    );
                     MixerW::Kda(KdaW {
-                        q: load_w(&g, &s, &format!("{p}.attn_q.weight"))?,
-                        k: load_w(&g, &s, &format!("{p}.attn_k.weight"))?,
-                        v: load_w(&g, &s, &format!("{p}.attn_v.weight"))?,
-                        f_a: load_w(&g, &s, &format!("{p}.ssm_f_a.weight"))?,
-                        g_a: load_w(&g, &s, &format!("{p}.ssm_g_a.weight"))?,
-                        beta: load_w(&g, &s, &format!("{p}.ssm_beta.weight"))?,
-                        out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
+                        q,
+                        k,
+                        v,
+                        f_a,
+                        f_b,
+                        g_a,
+                        g_b,
+                        beta,
+                        out,
                         conv: s.clone_htod(&conv)?,
-                        a: load_vec(&g, &s, &format!("{p}.ssm_a"))?,
-                        dt_b: load_vec(&g, &s, &format!("{p}.ssm_dt.bias"))?,
-                        o_norm: load_vec(&g, &s, &format!("{p}.ssm_norm.weight"))?,
+                        a,
+                        dt_b,
+                        o_norm,
                     })
                 } else {
                     let m = &cfg.mla;
@@ -1209,46 +1346,129 @@ impl Glm5Backend {
                     ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "glm5: layer {il} bad attn_v_b shape");
                     let q = if cfg.q_lora > 0 {
                         let a = load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?;
+                        let (norm, norm_host) = load_f32_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?;
+                        let b = load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?;
+                        ensure!(
+                            a.n_in == n
+                                && a.n_out == cfg.q_lora
+                                && norm_host.len() == cfg.q_lora
+                                && b.n_in == cfg.q_lora
+                                && b.n_out == m.n_heads * m.q_head(),
+                            "glm5: layer {il} bad MLA q_a/q_a_norm/q_b shapes"
+                        );
                         max_qa = max_qa.max(a.n_out);
-                        QProj::Lora {
-                            a,
-                            norm: load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
-                            b: load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?,
-                        }
+                        QProj::Lora { a, norm, b }
                     } else {
-                        QProj::Plain(load_w(&g, &s, &format!("{p}.attn_q.weight"))?)
+                        let wq = load_w(&g, &s, &format!("{p}.attn_q.weight"))?;
+                        ensure!(
+                            wq.n_in == n && wq.n_out == m.n_heads * m.q_head(),
+                            "glm5: layer {il} bad MLA attn_q shape"
+                        );
+                        QProj::Plain(wq)
                     };
+                    let kv_a = load_w(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?;
+                    ensure!(
+                        kv_a.n_in == n && kv_a.n_out == m.row(),
+                        "glm5: layer {il} bad attn_kv_a_mqa shape ([{}, {}] != [{n}, {}])",
+                        kv_a.n_in,
+                        kv_a.n_out,
+                        m.row()
+                    );
+                    let (kv_norm, kv_norm_host) = load_f32_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?;
+                    ensure!(kv_norm_host.len() == m.kv_lora, "glm5: layer {il} bad attn_kv_a_norm len");
                     let gate_name = format!("{p}.attn_gate.weight");
-                    let gate = if g.has_tensor(&gate_name) { Some(load_w(&g, &s, &gate_name)?) } else { None };
+                    let gate = if g.has_tensor(&gate_name) {
+                        let gw = load_w(&g, &s, &gate_name)?;
+                        ensure!(
+                            gw.n_in == n && gw.n_out == m.n_heads,
+                            "glm5: layer {il} bad attn_gate shape ([{}, {}] != [{n}, {}])",
+                            gw.n_in,
+                            gw.n_out,
+                            m.n_heads
+                        );
+                        Some(gw)
+                    } else {
+                        None
+                    };
+                    let out = load_w(&g, &s, &format!("{p}.attn_output.weight"))?;
+                    ensure!(
+                        out.n_in == m.n_heads * m.v_dim && out.n_out == n,
+                        "glm5: layer {il} bad MLA attn_output shape ([{}, {}] != [{}, {n}])",
+                        out.n_in,
+                        out.n_out,
+                        m.n_heads * m.v_dim
+                    );
                     let idx_qb = format!("{p}.indexer.attn_q_b.weight");
                     let idx_k = format!("{p}.indexer.attn_k.weight");
                     let idx_proj = format!("{p}.indexer.proj.weight");
                     let indexer = if cfg.idx_dim > 0
+                        && cfg.idx_types.get(il).copied().unwrap_or(true)
                         && g.has_tensor(&idx_qb)
                         && g.has_tensor(&idx_k)
                         && g.has_tensor(&idx_proj)
                     {
                         let kn_name = format!("{p}.indexer.k_norm.weight");
-                        let k_norm = if g.has_tensor(&kn_name) { Some(load_vec(&g, &s, &kn_name)?) } else { None };
+                        let k_norm = if g.has_tensor(&kn_name) {
+                            let (kn, kn_host) = load_f32_vec(&g, &s, &kn_name)?;
+                            ensure!(kn_host.len() == cfg.idx_dim, "glm5: layer {il} bad indexer.k_norm.weight len");
+                            Some(kn)
+                        } else {
+                            None
+                        };
+                        let knb_name = format!("{p}.indexer.k_norm.bias");
+                        let k_norm_bias = if g.has_tensor(&knb_name) {
+                            let (kb, kb_host) = load_f32_vec(&g, &s, &knb_name)?;
+                            ensure!(kb_host.len() == cfg.idx_dim, "glm5: layer {il} bad indexer.k_norm.bias len");
+                            Some(kb)
+                        } else {
+                            None
+                        };
+                        let ape_name = format!("{p}.indexer_compressor_ape.weight");
+                        let comp_ape = if g.has_tensor(&ape_name) {
+                            let ape = host_f32(&g, &ape_name)?;
+                            ensure!(
+                                ape.len() == cfg.idx_dim * cfg.idx_kpool,
+                                "glm5: layer {il} bad indexer_compressor_ape len ({} != {} * {})",
+                                ape.len(),
+                                cfg.idx_dim,
+                                cfg.idx_kpool
+                            );
+                            Some(s.clone_htod(&ape)?)
+                        } else {
+                            None
+                        };
+                        let cg_name = format!("{p}.indexer_compressor_gate.weight");
+                        let comp_gate = if g.has_tensor(&cg_name) {
+                            let cg = load_w(&g, &s, &cg_name)?;
+                            ensure!(
+                                cg.n_in == n && cg.n_out == cfg.idx_dim,
+                                "glm5: layer {il} bad indexer_compressor_gate shape ([{}, {}] != [{n}, {}])",
+                                cg.n_in,
+                                cg.n_out,
+                                cfg.idx_dim
+                            );
+                            Some(cg)
+                        } else {
+                            None
+                        };
                         Some(IndexerW {
                             q_b: load_w(&g, &s, &idx_qb)?,
                             k: load_w(&g, &s, &idx_k)?,
                             k_norm,
+                            k_norm_bias,
                             proj: load_w(&g, &s, &idx_proj)?,
+                            comp_ape,
+                            comp_gate,
                         })
                     } else {
                         None
                     };
                     MixerW::Mla(MlaW {
                         q,
-                        kv_a: load_w(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?,
+                        kv_a,
                         gate,
-                        out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
-                        proj: MlaProj {
-                            k_b: s.clone_htod(&kb)?,
-                            v_b: s.clone_htod(&vb)?,
-                            kv_norm: load_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
-                        },
+                        out,
+                        proj: MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm },
                         indexer,
                     })
                 };
@@ -1434,6 +1654,7 @@ impl Glm5Backend {
             let scratch_est_bytes = estimate_glm5_scratch_bytes(
                 &cfg,
                 max_qa,
+                max_kda_rank,
                 max_n_ff,
                 max_n_dense_or_sh,
                 max_rows,
@@ -1685,7 +1906,11 @@ impl Glm5Backend {
             cfg.n_shared,
         );
 
-        let idx_freqs = rope_freqs(cfg.mla.qk_rope.min(cfg.idx_dim.max(cfg.mla.qk_rope)), cfg.rope_theta);
+        let idx_freqs = if cfg.idx_dim > 0 && cfg.mla.qk_rope > 0 {
+            rope_freqs(cfg.mla.qk_rope.min(cfg.idx_dim), cfg.rope_theta)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             cfg,
             tp,
@@ -1729,6 +1954,19 @@ impl Glm5Backend {
             })
             .max()
             .unwrap_or(1);
+        let max_kda_rank = layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                MixerW::Kda(k) => {
+                    let rf = k.f_b.as_ref().map(|_| k.f_a.n_out).unwrap_or(0);
+                    let rg = k.g_b.as_ref().map(|_| k.g_a.n_out).unwrap_or(0);
+                    Some(rf.max(rg))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let max_n_ff = layers
             .iter()
             .filter_map(|l| match &l.ffn {
@@ -1771,6 +2009,7 @@ impl Glm5Backend {
             kq: f(r * di)?,
             kk: f(r * di)?,
             kv: f(r * di)?,
+            kda_lora: f(r * max_kda_rank)?,
             kf: f(r * di)?,
             kg: f(r * di)?,
             beta: f(r * c.n_heads)?,
@@ -1794,6 +2033,7 @@ impl Glm5Backend {
             tables: u(table_stride.max(1))?,
             idx_q: f(r * idx_h * idx_d)?,
             idx_k: f(r * idx_d)?,
+            idx_k_ln: f(r * idx_d)?,
             idx_w: f(r * idx_h)?,
             idx_cos: f(r * half.max(1))?,
             idx_sin: f(r * half.max(1))?,
@@ -1816,6 +2056,7 @@ impl Glm5Backend {
             i8_up: if has_i8_moe { Some(f(r * tk * max_n_ff)?) } else { None },
             a_xn: act(r * n)?,
             a_di: act(r * di.max(mla.n_heads * mla.v_dim))?,
+            a_kda_lora: act(r * max_kda_rank)?,
             a_qa: act(r * max_qa)?,
             a_mid: act(r * tk * max_n_ff)?,
             a_dense: act(r * max_n_dense_or_sh)?,
@@ -2018,8 +2259,20 @@ impl Ctx<'_> {
         self.mm(&w.q, &mut sc.kq, &sc.curn, &sc.a_xn, ok_xn, rows)?;
         self.mm(&w.k, &mut sc.kk, &sc.curn, &sc.a_xn, ok_xn, rows)?;
         self.mm(&w.v, &mut sc.kv, &sc.curn, &sc.a_xn, ok_xn, rows)?;
-        self.mm(&w.f_a, &mut sc.kf, &sc.curn, &sc.a_xn, ok_xn, rows)?;
-        self.mm(&w.g_a, &mut sc.kg, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        if let Some(fb) = &w.f_b {
+            self.mm(&w.f_a, &mut sc.kda_lora, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            let ok_f = self.pre(&mut sc.a_kda_lora, &sc.kda_lora, w.f_a.n_out, rows)?;
+            self.mm(fb, &mut sc.kf, &sc.kda_lora, &sc.a_kda_lora, ok_f, rows)?;
+        } else {
+            self.mm(&w.f_a, &mut sc.kf, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        }
+        if let Some(gb) = &w.g_b {
+            self.mm(&w.g_a, &mut sc.kda_lora, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            let ok_g = self.pre(&mut sc.a_kda_lora, &sc.kda_lora, w.g_a.n_out, rows)?;
+            self.mm(gb, &mut sc.kg, &sc.kda_lora, &sc.a_kda_lora, ok_g, rows)?;
+        } else {
+            self.mm(&w.g_a, &mut sc.kg, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        }
         self.mm(&w.beta, &mut sc.beta, &sc.curn, &sc.a_xn, ok_xn, rows)?;
         let (div, dc, nh) = (di as u32, c.d_conv as u32, c.n_heads as u32);
         let st_conv = sc.st_conv.slice(ki..ki + 1);
@@ -2066,15 +2319,19 @@ impl Ctx<'_> {
         let c = self.c;
         let rows = self.rows;
         let m = &c.mla;
-        match &w.q {
-            QProj::Plain(wq) => self.mm(wq, &mut sc.q, &sc.curn, &sc.a_xn, ok_xn, rows)?,
+        let ok_qa = match &w.q {
+            QProj::Plain(wq) => {
+                self.mm(wq, &mut sc.q, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                false
+            }
             QProj::Lora { a, norm, b } => {
                 self.mm(a, &mut sc.qa, &sc.curn, &sc.a_xn, ok_xn, rows)?;
                 self.k.rms_norm_inplace(&mut sc.qa, norm, c.eps, rows as u32, c.q_lora as u32)?;
                 let ok_qa = self.pre(&mut sc.a_qa, &sc.qa, c.q_lora, rows)?;
                 self.mm(b, &mut sc.q, &sc.qa, &sc.a_qa, ok_qa, rows)?;
+                ok_qa
             }
-        }
+        };
         self.mm(&w.kv_a, &mut sc.kva, &sc.curn, &sc.a_xn, ok_xn, rows)?;
         let gate_ref = if let Some(gw) = &w.gate {
             self.mm(gw, &mut sc.gate, &sc.curn, &sc.a_xn, ok_xn, rows)?;
@@ -2089,10 +2346,6 @@ impl Ctx<'_> {
             let id = c.idx_dim;
             let ih = c.idx_heads;
             let rd = m.qk_rope.min(id);
-            let ok_qa = match &w.q {
-                QProj::Lora { .. } => self.pre(&mut sc.a_qa, &sc.qa, c.q_lora, rows)?,
-                QProj::Plain(_) => ok_xn,
-            };
             let (q_in, q_act, q_ok) = match &w.q {
                 QProj::Lora { .. } => (&sc.qa, &sc.a_qa, ok_qa),
                 QProj::Plain(_) => (&sc.curn, &sc.a_xn, ok_xn),
@@ -2101,10 +2354,25 @@ impl Ctx<'_> {
             self.mm(&ix.k, &mut sc.idx_k, &sc.curn, &sc.a_xn, ok_xn, rows)?;
             self.mm(&ix.proj, &mut sc.idx_w, &sc.curn, &sc.a_xn, ok_xn, rows)?;
             if let Some(kn) = &ix.k_norm {
-                self.k.rms_norm_inplace(&mut sc.idx_k, kn, c.eps, rows as u32, id as u32)?;
+                if ix.k_norm_bias.is_some() {
+                    self.k.layer_norm(
+                        &mut sc.idx_k_ln,
+                        &sc.idx_k,
+                        kn,
+                        ix.k_norm_bias.as_ref(),
+                        c.eps,
+                        rows as u32,
+                        id as u32,
+                    )?;
+                    std::mem::swap(&mut sc.idx_k, &mut sc.idx_k_ln);
+                } else {
+                    self.k.rms_norm_inplace(&mut sc.idx_k, kn, c.eps, rows as u32, id as u32)?;
+                }
             }
-            self.rope(&mut sc.idx_q, &sc.idx_cos, &sc.idx_sin, id, id - rd, ih, rd, rows)?;
-            self.rope(&mut sc.idx_k, &sc.idx_cos, &sc.idx_sin, id, id - rd, 1, rd, rows)?;
+            if rd > 0 {
+                self.rope(&mut sc.idx_q, &sc.idx_cos, &sc.idx_sin, id, id - rd, ih, rd, rows)?;
+                self.rope(&mut sc.idx_k, &sc.idx_cos, &sc.idx_sin, id, id - rd, 1, rd, rows)?;
+            }
             {
                 let (kvw, off, width, start) = (id as u32, 0u32, id as u32, self.start as u32);
                 let mut lb = self.s().launch_builder(&self.d.gk.cache_store);
@@ -2115,6 +2383,8 @@ impl Ctx<'_> {
             if c.idx_top_k > 0 {
                 let max_vis = self.start + rows;
                 let wscale = 1.0 / ((id * ih) as f32).sqrt();
+                // NOTE: `c.idx_kpool` / `c.idx_kpool_select_tail` pooled-tail indexing requires kernel support;
+                // `dsv4_idx_score_f32` currently scores unpooled slots (`ratio32 = 1`).
                 let (scs, kvw, oik, ratio32) = (self.score_cap as u32, id as u32, 0u32, 1u32);
                 let (ih32, id32, start) = (ih as u32, id as u32, self.start as u32);
                 {
@@ -2782,9 +3052,12 @@ impl Glm5Backend {
         let positions: Vec<usize> = (start..start + rows).collect();
         let row_pos_u32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
         let row_seg_u32 = vec![0u32; rows];
-        let mla_rope = rope_rows(&positions, c.mla.qk_rope, c.rope_theta);
-        let (idx_cos, idx_sin) =
-            if c.idx_dim > 0 { cs_rows(&self.idx_freqs, &positions) } else { (Vec::new(), Vec::new()) };
+        let mla_rope = if c.mla.qk_rope > 0 { rope_rows(&positions, c.mla.qk_rope, c.rope_theta) } else { Vec::new() };
+        let (idx_cos, idx_sin) = if c.idx_dim > 0 && c.mla.qk_rope > 0 {
+            cs_rows(&self.idx_freqs, &positions)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut table_pad = vec![0u32; self.table_stride.max(1)];
         for (i, &b) in st.block_table.iter().enumerate() {
             if i < table_pad.len() {
@@ -2807,7 +3080,9 @@ impl Glm5Backend {
                 s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..n_kda))?;
             }
             if c.n_mla_layers() > 0 {
-                s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+                if c.mla.qk_rope > 0 {
+                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+                }
                 s.memcpy_htod(&row_seg_u32, &mut sc.row_seg.slice_mut(0..rows))?;
                 s.memcpy_htod(&row_pos_u32, &mut sc.row_pos.slice_mut(0..rows))?;
                 s.memcpy_htod(&table_pad, &mut sc.tables.slice_mut(0..table_pad.len()))?;
@@ -3057,33 +3332,111 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("general.architecture".into(), Value::String(a.into()));
         m.insert(format!("{a}.block_count"), Value::U32(n_blocks as u32));
-        m.insert(format!("{a}.nextn_predict_layers"), Value::U32(n_nextn as u32));
+        if n_nextn > 0 {
+            m.insert(format!("{a}.nextn_predict_layers"), Value::U32(n_nextn as u32));
+        }
         m.insert(format!("{a}.context_length"), Value::U32(1_048_576));
         m.insert(format!("{a}.embedding_length"), Value::U32(4096));
-        m.insert(format!("{a}.attention.head_count"), Value::U32(32));
+        m.insert(format!("{a}.feed_forward_length"), Value::U32(12288));
+        m.insert(format!("{a}.attention.head_count"), Value::U32(64));
         m.insert(
             format!("{a}.attention.head_count_kv"),
             Value::Array((0..n_blocks).map(|i| Value::U32(kv_pattern(i))).collect()),
         );
-        m.insert(format!("{a}.attention.kv_lora_rank"), Value::U32(512));
-        m.insert(format!("{a}.attention.key_length_mla"), Value::U32(192));
-        m.insert(format!("{a}.attention.value_length_mla"), Value::U32(128));
+        m.insert(format!("{a}.attention.layer_norm_rms_epsilon"), Value::F32(1e-5));
+        m.insert(format!("{a}.attention.layer_norm_epsilon"), Value::F32(1e-6));
+        m.insert(format!("{a}.expert_count"), Value::U32(288));
+        m.insert(format!("{a}.expert_used_count"), Value::U32(8));
+        m.insert(format!("{a}.expert_group_count"), Value::U32(1));
+        m.insert(format!("{a}.expert_group_used_count"), Value::U32(1));
+        m.insert(format!("{a}.expert_gating_func"), Value::U32(2));
+        m.insert(format!("{a}.vocab_size"), Value::U32(154_880));
+        m.insert(format!("{a}.ssm.conv_kernel"), Value::U32(4));
+        m.insert(format!("{a}.kda.head_dim"), Value::U32(128));
+        m.insert(format!("{a}.kda.gate_lower_bound"), Value::F32(-5.0));
         m.insert(format!("{a}.attention.q_lora_rank"), Value::U32(1536));
-        m.insert(format!("{a}.rope.dimension_count"), Value::U32(64));
+        m.insert(format!("{a}.attention.kv_lora_rank"), Value::U32(512));
+        m.insert(format!("{a}.rope.dimension_count"), Value::U32(0));
+        m.insert(format!("{a}.attention.key_length"), Value::U32(512));
+        m.insert(format!("{a}.attention.value_length"), Value::U32(512));
+        m.insert(format!("{a}.attention.key_length_mla"), Value::U32(256));
+        m.insert(format!("{a}.attention.value_length_mla"), Value::U32(256));
         m.insert(format!("{a}.attention.indexer.head_count"), Value::U32(32));
         m.insert(format!("{a}.attention.indexer.key_length"), Value::U32(128));
         m.insert(format!("{a}.attention.indexer.top_k"), Value::U32(2048));
-        m.insert(format!("{a}.kda.head_dim"), Value::U32(128));
-        m.insert(format!("{a}.ssm.conv_kernel"), Value::U32(4));
+        m.insert(format!("{a}.attention.indexer.kpool"), Value::U32(4));
+        m.insert(format!("{a}.attention.indexer.kpool_select_tail"), Value::Bool(true));
+        m.insert(
+            format!("{a}.attention.indexer.types"),
+            Value::Array((0..n_blocks).map(|_| Value::Bool(true)).collect()),
+        );
+        m.insert(format!("{a}.hyper_connection.count"), Value::U32(4));
+        m.insert(format!("{a}.hyper_connection.sinkhorn_iterations"), Value::U32(20));
+        m.insert(format!("{a}.hyper_connection.epsilon"), Value::F32(1e-6));
         m.insert(format!("{a}.leading_dense_block_count"), Value::U32(3));
-        m.insert(format!("{a}.feed_forward_length"), Value::U32(12288));
-        m.insert(format!("{a}.expert_feed_forward_length"), Value::U32(1536));
-        m.insert(format!("{a}.expert_shared_feed_forward_length"), Value::U32(1536));
-        m.insert(format!("{a}.expert_count"), Value::U32(288));
-        m.insert(format!("{a}.expert_used_count"), Value::U32(8));
+        m.insert(format!("{a}.expert_feed_forward_length"), Value::U32(2048));
         m.insert(format!("{a}.expert_shared_count"), Value::U32(1));
-        m.insert(format!("{a}.vocab_size"), Value::U32(151_552));
+        m.insert(format!("{a}.expert_weights_scale"), Value::F32(2.5));
+        m.insert(format!("{a}.expert_weights_norm"), Value::Bool(true));
+        m.insert(format!("{a}.swiglu_clamp_exp"), Value::Array((0..n_blocks).map(|_| Value::F32(10.0)).collect()));
+        m.insert(format!("{a}.swiglu_clamp_shexp"), Value::Array((0..n_blocks).map(|_| Value::F32(10.0)).collect()));
         m
+    }
+
+    #[test]
+    fn glm5_config_matches_real_gguf_header() {
+        let g = Gguf::new_in_memory(glm5_meta(45, 0, |i| if (i + 1) % 4 == 0 { 1 } else { 0 }));
+        let c = Glm5Config::from_gguf(&g).unwrap();
+        assert_eq!(c.n_layers, 45);
+        assert_eq!(c.n_nextn, 0);
+        assert_eq!(c.max_context, 1_048_576);
+        assert_eq!(c.hidden, 4096);
+        assert_eq!(c.n_ff_dense, 12288);
+        assert_eq!(c.n_heads, 64);
+        assert_eq!(c.d_inner(), 64 * 128);
+        assert!((c.eps - 1e-5).abs() < 1e-9);
+        assert_eq!(c.vocab, 154_880);
+        assert_eq!(c.d_conv, 4);
+        assert_eq!(c.kda_dim, 128);
+        assert!((c.lower_bound - (-5.0)).abs() < 1e-6);
+        assert_eq!(c.q_lora, 1536);
+        assert_eq!(c.mla.kv_lora, 512);
+        assert_eq!(c.mla.qk_rope, 0, "NoPE when rope.dimension_count=0");
+        assert_eq!(c.mla.qk_nope, 256);
+        assert_eq!(c.mla.q_head(), 256);
+        assert_eq!(c.mla.row(), 512);
+        assert_eq!(c.mla.v_dim, 256);
+        assert!(c.mla.kernel_supported(), "shared MLA kernels support NoPE kv_lora=512 / qk_rope=0 / 4-aligned nope");
+        assert!(rope_freqs(c.mla.qk_rope, c.rope_theta).is_empty());
+        assert!(rope_rows(&[0, 1], c.mla.qk_rope, c.rope_theta).is_empty());
+        assert_eq!(c.idx_heads, 32);
+        assert_eq!(c.idx_dim, 128);
+        assert_eq!(c.idx_top_k, 2048);
+        assert_eq!(c.idx_kpool, 4);
+        assert!(c.idx_kpool_select_tail);
+        assert_eq!(c.idx_types.len(), 45);
+        assert!(c.idx_types.iter().all(|&b| b));
+        assert_eq!(c.hc, 4);
+        assert_eq!(c.sinkhorn, 20);
+        assert!((c.hc_eps - 1e-6).abs() < 1e-9);
+        assert_eq!(c.n_dense_layers(), 3);
+        assert_eq!(c.n_moe_layers(), 42);
+        assert_eq!(c.n_ff_exp, 2048);
+        assert_eq!(c.n_ff_shared, 2048);
+        assert_eq!(c.n_experts, 288);
+        assert_eq!(c.top_k, 8);
+        assert_eq!(c.n_shared, 1);
+        assert_eq!(c.n_groups, 1);
+        assert_eq!(c.groups_used, 1);
+        assert_eq!(c.gating_func, 2);
+        assert!((c.weights_scale - 2.5).abs() < 1e-6);
+        assert!(c.norm_weights);
+        assert_eq!(c.clamp_exp.len(), 45);
+        assert_eq!(c.clamp_shared.len(), 45);
+        assert!(c.clamp_exp.iter().all(|&v| (v - 10.0).abs() < 1e-6));
+        assert!(c.clamp_shared.iter().all(|&v| (v - 10.0).abs() < 1e-6));
+        assert_eq!(c.n_kda_layers(), 34);
+        assert_eq!(c.n_mla_layers(), 11);
     }
 
     #[test]
@@ -3100,8 +3453,7 @@ mod tests {
         assert_eq!(c.top_k, 8);
         assert_eq!(c.n_shared, 1);
         assert_eq!(c.hc, 4);
-        assert_eq!(c.d_inner(), 32 * 128);
-        assert!(c.mla.kernel_supported());
+        assert_eq!(c.d_inner(), 64 * 128);
         for i in 0..45 {
             assert_eq!(!c.recurrent[i], (i + 1) % 4 == 0, "layer {i}");
         }
@@ -3109,6 +3461,20 @@ mod tests {
         assert_eq!(c.mla_index(43), Some(10));
         assert_eq!(c.kda_index(0), Some(0));
         assert_eq!(c.kda_index(4), Some(3));
+    }
+
+    #[test]
+    fn glm5_config_scalar_swiglu_clamp_and_legacy_mla() {
+        let mut meta = glm5_meta(8, 0, |i| if (i + 1) % 4 == 0 { 1 } else { 0 });
+        meta.insert("glm5-next.swiglu_clamp_exp".into(), Value::F32(7.5));
+        meta.insert("glm5-next.swiglu_clamp_shexp".into(), Value::F32(5.0));
+        meta.insert("glm5-next.rope.dimension_count".into(), Value::U32(64));
+        meta.insert("glm5-next.attention.key_length_mla".into(), Value::U32(192));
+        meta.insert("glm5-next.attention.value_length_mla".into(), Value::U32(128));
+        let c = Glm5Config::from_gguf(&Gguf::new_in_memory(meta)).unwrap();
+        assert_eq!(c.clamp_exp, vec![7.5; 8]);
+        assert_eq!(c.clamp_shared, vec![5.0; 8]);
+        assert!(c.mla.kernel_supported());
     }
 
     #[test]
@@ -3127,22 +3493,25 @@ mod tests {
     #[test]
     fn glm5_supports_i8_moe_gating() {
         if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() {
+            assert!(supports_i8_moe(GgmlType::Q2K, 4096));
+            assert!(supports_i8_moe(GgmlType::Q2K, 2048));
             assert!(supports_i8_moe(GgmlType::Q4K, 4096));
-            assert!(supports_i8_moe(GgmlType::Q8_0, 1536));
+            assert!(supports_i8_moe(GgmlType::Q8_0, 2048));
             assert!(!supports_i8_moe(GgmlType::F32, 4096));
             assert!(!supports_i8_moe(GgmlType::Q4K, 300));
-            assert!(i8_expert_bytes(GgmlType::Q4K, 4096, 1536, 72) > 0);
+            assert!(i8_expert_bytes(GgmlType::Q2K, 4096, 2048, 72) > 0);
+            assert!(i8_expert_bytes(GgmlType::Q4K, 4096, 2048, 72) > 0);
         }
-        assert_eq!(i8_expert_bytes(GgmlType::F32, 4096, 1536, 72), 0);
+        assert_eq!(i8_expert_bytes(GgmlType::F32, 4096, 2048, 72), 0);
     }
 
     #[test]
     fn glm5_scratch_estimate_covers_dominant_buffers() {
-        let g = Gguf::new_in_memory(glm5_meta(45, 1, |i| if i < 45 && (i + 1) % 4 == 0 { 1 } else { 0 }));
+        let g = Gguf::new_in_memory(glm5_meta(45, 0, |i| if (i + 1) % 4 == 0 { 1 } else { 0 }));
         let c = Glm5Config::from_gguf(&g).unwrap();
         let r = 64usize;
-        let est = estimate_glm5_scratch_bytes(&c, 1536, 1536, 12288, r, 4098, 256);
-        let dominant = (r * c.vocab * 4 + r * c.hc * c.hidden * 12 + r * c.top_k * 1536 * 8 + r * 12288 * 12) as u64
+        let est = estimate_glm5_scratch_bytes(&c, 1536, 128, 2048, 12288, r, 4098, 256);
+        let dominant = (r * c.vocab * 4 + r * c.hc * c.hidden * 12 + r * c.top_k * 2048 * 8 + r * 12288 * 12) as u64
             + (128u64 << 20);
         assert!(est > dominant, "est={est} dominant={dominant}");
         assert!(est > (128u64 << 20) && est < (4u64 << 30), "unexpected est={} MiB", est >> 20);

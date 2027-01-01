@@ -49,10 +49,19 @@ pub struct LingConfig {
     pub n_heads: usize,
     pub kda_dim: usize,
     pub d_conv: usize,
+    pub safe_gate: bool,
     pub lower_bound: f32,
     pub mla: MlaDims,
     pub q_lora: usize,
     pub rope_theta: f64,
+    pub rope_sections: Option<[usize; 4]>,
+    /// Optional sparse-indexer metadata (`attention.indexer.*`, Ling-3.3-flash). Currently `ling.rs`
+    /// runs dense absorbed MLA and does not load `indexer.*` / `indexer_compressor_*` tensors.
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_top_k: usize,
+    pub idx_kpool: usize,
+    pub idx_kpool_select_tail: bool,
     pub n_dense: usize,
     pub n_ff_dense: usize,
     pub n_experts: usize,
@@ -108,8 +117,21 @@ impl LingConfig {
         let mut clamp_shared = arr_f("swiglu_clamp_shexp");
         clamp_exp.resize(block_count, 0.0);
         clamp_shared.resize(block_count, 0.0);
+        let safe_gate = g.arch_key("kda.safe_gate").and_then(Value::as_bool).unwrap_or(true);
+        ensure!(safe_gate, "KDA kernels require {arch}.kda.safe_gate = true");
         let lower_bound = g.arch_key("kda.gate_lower_bound").and_then(Value::as_f64).unwrap_or(-5.0) as f32;
         ensure!(lower_bound < 0.0, "kda.gate_lower_bound must be negative");
+        let gating_func = u("expert_gating_func").unwrap_or(2);
+        ensure!(gating_func == 2, "Ling router requires {arch}.expert_gating_func = 2 (sigmoid), got {gating_func}");
+        let rope_sections = match g.arch_key("rope.dimension_sections") {
+            Some(Value::Array(a)) if a.len() >= 4 => Some([
+                a[0].as_u64().unwrap_or(0) as usize,
+                a[1].as_u64().unwrap_or(0) as usize,
+                a[2].as_u64().unwrap_or(0) as usize,
+                a[3].as_u64().unwrap_or(0) as usize,
+            ]),
+            _ => None,
+        };
         let n_ff_exp = need("expert_feed_forward_length")? as usize;
         let cfg = Self {
             hidden: need("embedding_length")? as usize,
@@ -125,6 +147,7 @@ impl LingConfig {
             n_heads,
             kda_dim: need("kda.head_dim")? as usize,
             d_conv: need("ssm.conv_kernel")? as usize,
+            safe_gate,
             lower_bound,
             mla: MlaDims {
                 n_heads,
@@ -135,6 +158,15 @@ impl LingConfig {
             },
             q_lora: u("attention.q_lora_rank").unwrap_or(0) as usize,
             rope_theta: g.arch_key("rope.freq_base").and_then(Value::as_f64).unwrap_or(1e6),
+            rope_sections,
+            idx_heads: u("attention.indexer.head_count").unwrap_or(0) as usize,
+            idx_dim: u("attention.indexer.key_length").unwrap_or(0) as usize,
+            idx_top_k: u("attention.indexer.top_k").unwrap_or(0) as usize,
+            idx_kpool: u("attention.indexer.kpool").unwrap_or(1).max(1) as usize,
+            idx_kpool_select_tail: g
+                .arch_key("attention.indexer.kpool_select_tail")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             n_dense: u("leading_dense_block_count").unwrap_or(0) as usize,
             n_ff_dense: need("feed_forward_length")? as usize,
             n_experts: need("expert_count")? as usize,
@@ -275,6 +307,13 @@ struct Experts {
     dev: CudaSlice<u8>,
     ptrs: CudaSlice<u64>,
     ty: GgmlType,
+}
+
+/// True when `ling_k.rs`'s `row_dot_q8` (`ling_moe_{up,down}_q8_f32`) implements `ty`.
+/// Its `raw_load` / `raw_parts` only handle types 16, 18, 21, 22 (`_ =>` assumes `IQ3_S`),
+/// so passing e.g. `IQ1_M` (type 29) would misread 56-byte blocks as 110-byte `IQ3_S` blocks.
+fn supports_ling_q8_moe(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ2S)
 }
 
 /// True when `TLLM-INT8` MoE kernels (`launch_m1` / `launch_grouped`) support `(ty, n_in)`.
@@ -1047,6 +1086,16 @@ impl LingBackend {
         };
         let n_kda = (lo..hi).filter(|&i| c.recurrent[i]).count();
         let n_mla = hi - lo - n_kda;
+        if first && c.idx_top_k > 0 {
+            tracing::info!(
+                idx_heads = c.idx_heads,
+                idx_dim = c.idx_dim,
+                idx_top_k = c.idx_top_k,
+                idx_kpool = c.idx_kpool,
+                idx_kpool_select_tail = c.idx_kpool_select_tail,
+                "Ling: running dense absorbed MLA (sparse indexer / compressor tensors are not loaded)"
+            );
+        }
         tracing::info!("Ling: dense weights loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
         // ---- scratch, latent KV pool ---------------------------------------------------------
@@ -1924,15 +1973,13 @@ impl LingBackend {
         Ok(())
     }
 
-    /// True when the integer-dot decode kernels apply to this layer's experts (IQ types, 256-aligned widths).
+    /// True when the integer-dot decode kernels (`ling_moe_{up,down}_q8_f32`) apply to this layer's experts.
     fn q8_experts(&self, gate: &Experts, up: &Experts, down: &Experts) -> bool {
         let c = &self.cfg;
         !self.skipped("noq8")
             && c.hidden.is_multiple_of(256)
             && c.n_ff_exp.is_multiple_of(256)
-            && [gate.ty, up.ty, down.ty]
-                .iter()
-                .all(|&t| crate::w4_marlin::W4MarlinKernels::supports_i8_moe(t, c.hidden))
+            && [gate.ty, up.ty, down.ty].iter().all(|&t| supports_ling_q8_moe(t))
     }
 
     /// Run a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
@@ -2926,6 +2973,120 @@ mod tests {
         assert_eq!(cfg.n_mla_layers(), 7);
         assert_eq!(cfg.n_experts, 256);
         assert_eq!(cfg.q_lora, 0);
+    }
+
+    #[test]
+    fn ling_33_flash_real_metadata() {
+        let arch = "bailingmoe3";
+        let kv_per_layer: Vec<Value> = (0..72).map(|i| Value::U32(if (i + 1) % 8 == 0 { 1 } else { 0 })).collect();
+        let clamp: Vec<Value> = (0..72).map(|i| Value::F32(if i < 64 { 0.0 } else { 10.0 })).collect();
+        let b = tllm_gguf::write::Builder::new()
+            .kv("general.architecture", Value::String(arch.into()))
+            .kv("bailingmoe3.block_count", Value::U32(72))
+            .kv("bailingmoe3.context_length", Value::U32(1_048_576))
+            .kv("bailingmoe3.embedding_length", Value::U32(4096))
+            .kv("bailingmoe3.feed_forward_length", Value::U32(10240))
+            .kv("bailingmoe3.leading_dense_block_count", Value::U32(4))
+            .kv("bailingmoe3.vocab_size", Value::U32(157184))
+            .kv("bailingmoe3.attention.head_count", Value::U32(64))
+            .kv("bailingmoe3.attention.head_count_kv", Value::Array(kv_per_layer))
+            .kv("bailingmoe3.rope.freq_base", Value::F64(20_000_000.0))
+            .kv("bailingmoe3.rope.dimension_count", Value::U32(64))
+            .kv(
+                "bailingmoe3.rope.dimension_sections",
+                Value::Array([8u32, 12, 12, 0].into_iter().map(Value::U32).collect()),
+            )
+            .kv("bailingmoe3.attention.key_length", Value::U32(576))
+            .kv("bailingmoe3.attention.value_length", Value::U32(128))
+            .kv("bailingmoe3.attention.q_lora_rank", Value::U32(1536))
+            .kv("bailingmoe3.attention.kv_lora_rank", Value::U32(512))
+            .kv("bailingmoe3.attention.key_length_mla", Value::U32(192))
+            .kv("bailingmoe3.attention.value_length_mla", Value::U32(128))
+            .kv("bailingmoe3.ssm.conv_kernel", Value::U32(4))
+            .kv("bailingmoe3.kda.head_dim", Value::U32(128))
+            .kv("bailingmoe3.kda.safe_gate", Value::Bool(true))
+            .kv("bailingmoe3.kda.gate_lower_bound", Value::F32(-5.0))
+            .kv("bailingmoe3.attention.indexer.head_count", Value::U32(32))
+            .kv("bailingmoe3.attention.indexer.key_length", Value::U32(128))
+            .kv("bailingmoe3.attention.indexer.top_k", Value::U32(2048))
+            .kv("bailingmoe3.attention.indexer.kpool", Value::U32(4))
+            .kv("bailingmoe3.attention.indexer.kpool_select_tail", Value::Bool(true))
+            .kv("bailingmoe3.expert_count", Value::U32(512))
+            .kv("bailingmoe3.expert_used_count", Value::U32(8))
+            .kv("bailingmoe3.expert_group_count", Value::U32(8))
+            .kv("bailingmoe3.expert_group_used_count", Value::U32(4))
+            .kv("bailingmoe3.expert_gating_func", Value::U32(2))
+            .kv("bailingmoe3.expert_feed_forward_length", Value::U32(1280))
+            .kv("bailingmoe3.expert_shared_feed_forward_length", Value::U32(1280))
+            .kv("bailingmoe3.expert_shared_count", Value::U32(1))
+            .kv("bailingmoe3.expert_weights_scale", Value::F32(2.5))
+            .kv("bailingmoe3.expert_weights_norm", Value::Bool(true))
+            .kv("bailingmoe3.swiglu_clamp_exp", Value::Array(clamp.clone()))
+            .kv("bailingmoe3.swiglu_clamp_shexp", Value::Array(clamp));
+        let path = std::env::temp_dir().join(format!("tllm_ling_33_real_{}.gguf", std::process::id()));
+        std::fs::write(&path, b.build()).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layers, 72);
+        assert_eq!(cfg.n_nextn, 0);
+        assert_eq!(cfg.hidden, 4096);
+        assert_eq!(cfg.n_ff_dense, 10240);
+        assert_eq!(cfg.n_dense, 4);
+        assert_eq!(cfg.vocab, 157184);
+        assert_eq!(cfg.n_heads, 64);
+        assert_eq!(cfg.d_inner(), 8192);
+        assert_eq!(cfg.n_kda_layers(), 63);
+        assert_eq!(cfg.n_mla_layers(), 9);
+        for l in 0..72 {
+            assert_eq!(!cfg.recurrent[l], matches!(l, 7 | 15 | 23 | 31 | 39 | 47 | 55 | 63 | 71));
+        }
+        assert_eq!(cfg.kda_dim, 128);
+        assert_eq!(cfg.d_conv, 4);
+        assert!(cfg.safe_gate);
+        assert_eq!(cfg.lower_bound, -5.0);
+        assert_eq!(cfg.q_lora, 1536);
+        assert_eq!(cfg.mla.kv_lora, 512);
+        assert_eq!(cfg.mla.qk_nope, 128);
+        assert_eq!(cfg.mla.qk_rope, 64);
+        assert_eq!(cfg.mla.v_dim, 128);
+        assert_eq!(cfg.mla.row(), 576);
+        assert_eq!(cfg.mla.q_head(), 192);
+        assert_eq!(cfg.mla.n_heads * cfg.mla.q_head(), 12288);
+        assert!(cfg.mla.kernel_supported());
+        assert_eq!(cfg.rope_theta, 20_000_000.0);
+        assert_eq!(cfg.rope_sections, Some([8, 12, 12, 0]));
+        assert_eq!(cfg.idx_heads, 32);
+        assert_eq!(cfg.idx_dim, 128);
+        assert_eq!(cfg.idx_top_k, 2048);
+        assert_eq!(cfg.idx_kpool, 4);
+        assert!(cfg.idx_kpool_select_tail);
+        assert_eq!(cfg.n_experts, 512);
+        assert_eq!(cfg.top_k, 8);
+        assert_eq!(cfg.n_groups, 8);
+        assert_eq!(cfg.groups_used, 4);
+        assert_eq!(cfg.n_ff_exp, 1280);
+        assert_eq!(cfg.n_ff_shared, 1280);
+        assert_eq!(cfg.weights_scale, 2.5);
+        assert!(cfg.norm_weights);
+        assert_eq!(cfg.clamp_exp.len(), 72);
+        assert_eq!(cfg.clamp_shared.len(), 72);
+        assert!(cfg.clamp_exp[..64].iter().all(|&v| v == 0.0));
+        assert!(cfg.clamp_exp[64..].iter().all(|&v| v == 10.0));
+        assert!(cfg.clamp_shared[..64].iter().all(|&v| v == 0.0));
+        assert!(cfg.clamp_shared[64..].iter().all(|&v| v == 10.0));
+    }
+
+    #[test]
+    fn ling_q8_moe_excludes_iq1_m() {
+        assert!(supports_ling_q8_moe(GgmlType::IQ2XXS));
+        assert!(supports_ling_q8_moe(GgmlType::IQ3XXS));
+        assert!(supports_ling_q8_moe(GgmlType::IQ3S));
+        assert!(supports_ling_q8_moe(GgmlType::IQ2S));
+        assert!(!supports_ling_q8_moe(GgmlType::IQ1M));
+        assert!(!supports_ling_q8_moe(GgmlType::IQ1S));
+        assert!(!supports_ling_q8_moe(GgmlType::Q4K));
     }
 
     #[test]

@@ -36,9 +36,14 @@ impl MlaDims {
         self.qk_nope + self.qk_rope
     }
 
-    /// The attention kernel is specialised to the DeepSeek / Kimi / Ling latent shape.
+    /// The attention kernels support `kv_lora == 512` with either `qk_rope == 64` (DeepSeek / Kimi / Ling / Hy4.1)
+    /// or `qk_rope == 0` NoPE (GLM-5.3-Flash), any 4-aligned `qk_nope`, and any `v_dim`.
     pub fn kernel_supported(&self) -> bool {
-        self.kv_lora == 512 && self.qk_rope == 64 && self.qk_nope == 128 && self.v_dim == 128
+        self.kv_lora == 512
+            && (self.qk_rope == 64 || self.qk_rope == 0)
+            && self.qk_nope > 0
+            && self.qk_nope.is_multiple_of(4)
+            && self.v_dim > 0
     }
 }
 
@@ -104,10 +109,12 @@ pub struct MlaKernels {
     store: CudaFunction,
     qabs: CudaFunction,
     attn: CudaFunction,
+    attn_nope: CudaFunction,
     vb: CudaFunction,
     /// prefill variants (row / head batched)
     qabs8: CudaFunction,
     attn2: CudaFunction,
+    attn2_nope: CudaFunction,
     vb8: CudaFunction,
 }
 
@@ -139,9 +146,11 @@ impl MlaKernels {
             store: f("mla_store_f32")?,
             qabs: f("mla_qabs_f32")?,
             attn: f("mla_attn_f32")?,
+            attn_nope: f("mla_attn_nope_f32")?,
             vb: f("mla_vb_f32")?,
             qabs8: f("mla_qabs8_f32")?,
             attn2: f("mla_attn2_f32")?,
+            attn2_nope: f("mla_attn2_nope_f32")?,
             vb8: f("mla_vb8_f32")?,
         })
     }
@@ -187,12 +196,17 @@ impl MlaKernels {
         ctx: &mut CudaSlice<f32>,
         scale: f32,
     ) -> Result<()> {
-        ensure!(d.kernel_supported(), "MLA kernels are specialised to kv_lora 512 / rope 64 / nope 128 / v 128");
+        ensure!(
+            d.kernel_supported(),
+            "MLA kernels require kv_lora=512, qk_rope in {{0,64}}, 4-aligned qk_nope>0, v_dim>0 (got {:?})",
+            d
+        );
         let (nh, lat, nope, rot) = (d.n_heads as u32, d.kv_lora as u32, d.qk_nope as u32, d.qk_rope as u32);
         let rows = step.rows as u32;
         // prefill (many rows): row / head batched kernels that read each weight / latent row once per 8 rows / 16 heads
+        // Note: `mla_qabs8_f32` is specialized to `qk_nope == 128` (`lane * 4` once per warp lane).
         let batched = rows >= PREFILL_ROWS && nh.is_multiple_of(16);
-        if batched {
+        if batched && d.qk_nope == 128 {
             let mut lb = s.launch_builder(&self.qabs8);
             lb.arg(&mut *qv).arg(q).arg(&proj.k_b).arg(step.rope).arg(&rows).arg(&nh).arg(&lat).arg(&nope).arg(&rot);
             // SAFETY: as above.
@@ -213,7 +227,13 @@ impl MlaKernels {
         }
         {
             let (tstride, bs) = (step.table_stride as u32, pool.block_size as u32);
-            let mut lb = s.launch_builder(if batched { &self.attn2 } else { &self.attn });
+            let attn_fn = match (d.qk_rope == 0, batched) {
+                (true, true) => &self.attn2_nope,
+                (true, false) => &self.attn_nope,
+                (false, true) => &self.attn2,
+                (false, false) => &self.attn,
+            };
+            let mut lb = s.launch_builder(attn_fn);
             lb.arg(&mut *ctx).arg(&*qv).arg(&mut pool.data).arg(step.tables).arg(step.row_seg).arg(step.row_pos);
             lb.arg(&nh).arg(&tstride).arg(&bs).arg(&scale);
             // SAFETY: as above; static shared memory only.
@@ -303,9 +323,17 @@ mod tests {
 
     #[test]
     fn dims_row_and_support() {
-        let d = MlaDims { n_heads: 32, kv_lora: 512, qk_nope: 128, qk_rope: 64, v_dim: 128 };
-        assert_eq!(d.row(), 576);
-        assert_eq!(d.q_head(), 192);
-        assert!(d.kernel_supported());
+        let ling = MlaDims { n_heads: 32, kv_lora: 512, qk_nope: 128, qk_rope: 64, v_dim: 128 };
+        assert_eq!(ling.row(), 576);
+        assert_eq!(ling.q_head(), 192);
+        assert!(ling.kernel_supported());
+        let hy4 = MlaDims { n_heads: 32, kv_lora: 512, qk_nope: 192, qk_rope: 64, v_dim: 256 };
+        assert_eq!(hy4.row(), 576);
+        assert!(hy4.kernel_supported());
+        let glm5 = MlaDims { n_heads: 64, kv_lora: 512, qk_nope: 256, qk_rope: 0, v_dim: 256 };
+        assert_eq!(glm5.row(), 512);
+        assert!(glm5.kernel_supported());
+        let bad = MlaDims { n_heads: 32, kv_lora: 512, qk_nope: 128, qk_rope: 32, v_dim: 128 };
+        assert!(!bad.kernel_supported());
     }
 }

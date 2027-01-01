@@ -314,6 +314,10 @@ pub struct ModelSpec {
     /// and host-gathered token embeddings).
     #[serde(default)]
     pub host_table_bytes: u64,
+    /// Extra VRAM bytes required after canonical `TLLM-INT8` repack (e.g. `IQ2_XXS -> IQ2P3`
+    /// expands ~1.61x so `planner.rs` picks `EP=4` full residency instead of spilling on `2x EP=2`).
+    #[serde(default)]
+    pub repack_extra_bytes: u64,
     /// Bytes read from memory to produce one token (dense part + active experts).
     pub active_bytes_per_token: u64,
     /// Lowest-precision weight type present, e.g. "Q8_0".
@@ -649,18 +653,25 @@ impl ModelSpec {
         let mut weight_bytes = 0u64;
         let mut routed = 0u64;
         let mut host_table = 0u64;
+        let mut repack_extra = 0u64;
         let mut embd = 0u64;
         let mut types = std::collections::BTreeSet::new();
         let mut low = std::collections::BTreeSet::new();
         for t in &g.tensors {
             let b = t.n_bytes() as u64;
             weight_bytes += b;
+            let mut is_host = false;
             if t.name.contains("_exps") {
                 routed += b;
             } else if (engram_on_host && t.name == "per_layer_token_embd.weight")
                 || (embd_on_host && t.name == "token_embd.weight")
             {
                 host_table += b;
+                is_host = true;
+            }
+            if !is_host && t.dims.len() >= 2 && t.name.contains("_exps") {
+                let rep = crate::w4w8::i8tc_repack_bytes(t.ty, b);
+                repack_extra = repack_extra.saturating_add(rep.saturating_sub(b));
             }
             if t.name == "token_embd.weight" {
                 embd = b;
@@ -714,6 +725,7 @@ impl ModelSpec {
             weight_bytes,
             routed_expert_bytes: routed,
             host_table_bytes: host_table,
+            repack_extra_bytes: repack_extra,
             active_bytes_per_token: active as u64,
             weight_types: types.into_iter().collect(),
             below_quality_floor: low.into_iter().collect(),
@@ -754,6 +766,7 @@ impl ModelSpec {
             weight_bytes,
             routed_expert_bytes: 0,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: weight_bytes,
             weight_types: vec!["BF16".into()],
             below_quality_floor: vec![],
@@ -904,6 +917,7 @@ impl ModelSpec {
             weight_bytes,
             routed_expert_bytes: 0,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: weight_bytes,
             weight_types: vec!["SAFETENSORS".into()],
             below_quality_floor: vec![],

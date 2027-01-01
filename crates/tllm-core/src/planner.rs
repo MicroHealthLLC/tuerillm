@@ -143,8 +143,8 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
     let budget = |g: &GpuInfo| ((g.free_bytes as f64 * inp.memory_fraction) as u64).saturating_sub(reserve);
     let min_budget = gpus.iter().map(|g| budget(g)).min().unwrap();
     let one_seq = spec.seq_cache_bytes(inp.context, inp.kv_dtype_bytes).max(1);
-    let vram_weights = spec.weight_bytes.saturating_sub(spec.host_table_bytes);
-    let dense_bytes = vram_weights.saturating_sub(spec.routed_expert_bytes);
+    let vram_weights = spec.weight_bytes.saturating_sub(spec.host_table_bytes).saturating_add(spec.repack_extra_bytes);
+    let dense_bytes = vram_weights.saturating_sub(spec.routed_expert_bytes.saturating_add(spec.repack_extra_bytes));
     let is_moe = spec.moe.is_some() && spec.routed_expert_bytes > 0;
     let replicated_mqa = spec.arch == crate::arch::Arch::NemoChonk
         && spec.layers.iter().all(
@@ -156,6 +156,9 @@ pub fn plan(inp: &PlanInput) -> Result<Plan, PlanError> {
             "host-resident tables ({:.1} GiB) stay in RAM and are excluded from VRAM",
             spec.host_table_bytes as f64 / GIB as f64
         ));
+    }
+    if spec.repack_extra_bytes > 0 {
+        notes.push(format!("TLLM-INT8 expert repack adds {:.1} GiB VRAM", spec.repack_extra_bytes as f64 / GIB as f64));
     }
 
     let n = gpus.len();
@@ -466,6 +469,7 @@ mod tests {
             weight_bytes: 58 * GIB,
             routed_expert_bytes: 40 * GIB,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 18 * GIB + 40 * GIB * 10 / 512,
             weight_types: vec![],
             below_quality_floor: vec![],
@@ -500,6 +504,7 @@ mod tests {
             weight_bytes: 30 * GIB,
             routed_expert_bytes: 0,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 30 * GIB,
             weight_types: vec![],
             below_quality_floor: vec![],
@@ -611,6 +616,7 @@ mod tests {
             weight_bytes: 383 * GIB / 10,
             routed_expert_bytes: 135 * GIB / 10,
             host_table_bytes: 225 * GIB / 10,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 23 * GIB / 10 + 135 * GIB / 10 * 8 / 256,
             weight_types: vec!["Q3_K".into(), "BF16".into()],
             below_quality_floor: vec!["Q3_K".into()],
@@ -677,6 +683,7 @@ mod tests {
             weight_bytes: 214 * GIB,
             routed_expert_bytes: 202 * GIB,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 12 * GIB + 202 * GIB * 4 / 128,
             weight_types: vec!["Q4_K".into()],
             below_quality_floor: vec![],
@@ -725,6 +732,7 @@ mod tests {
             weight_bytes: 160 * GIB,
             routed_expert_bytes: 146 * GIB,
             host_table_bytes: 0,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 14 * GIB + 146 * GIB * 8 / 288,
             weight_types: vec!["Q4_K".into()],
             below_quality_floor: vec![],
@@ -771,6 +779,7 @@ mod tests {
             weight_bytes: 140 * GIB,
             routed_expert_bytes: 70 * GIB,
             host_table_bytes: 60 * GIB,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 10 * GIB + 70 * GIB * 16 / 512,
             weight_types: vec!["Q4_K".into()],
             below_quality_floor: vec![],
@@ -818,6 +827,7 @@ mod tests {
             weight_bytes: 2022 * GIB / 10,
             routed_expert_bytes: 85 * GIB,
             host_table_bytes: 103 * GIB,
+            repack_extra_bytes: 0,
             active_bytes_per_token: 142 * GIB / 10 + 85 * GIB * 8 / 256,
             weight_types: vec!["Q4_K".into()],
             below_quality_floor: vec![],
@@ -829,6 +839,53 @@ mod tests {
         let p = plan(&inp).unwrap();
         assert!(matches!(p.strategy, Strategy::TieredExperts { gpus: 4, .. }), "{:?}", p.strategy);
         assert!(p.notes.iter().any(|n| n.contains("host-resident tables")));
+    }
+
+    #[test]
+    fn ling32_iq2xxs_repack_expansion_auto_picks_ep4_on_4x_a5000() {
+        // Without repack_extra_bytes, ~45 GiB raw weights might look like it fits 2× EP=2 replicas.
+        // With IQ2_XXS -> IQ2P3 repack (+~15 GiB), planner must pick single EP=4 replica for full VRAM residency.
+        let ling = ModelSpec {
+            arch: Arch::Ling,
+            kind: ModelKind::Chat,
+            name: "ling-3.2-air-iq2_xxs".into(),
+            hidden: 4096,
+            vocab: 157_184,
+            n_heads: 32,
+            max_context: 131_072,
+            layers: (0..40)
+                .map(|i| Layer {
+                    mixer: if (i + 1) % 4 == 0 {
+                        Mixer::Attention {
+                            kv_heads: 1,
+                            head_dim: 512,
+                            window: None,
+                            sparse_topk: None,
+                            indexer_dim: 0,
+                            shares_kv: false,
+                        }
+                    } else {
+                        Mixer::Linear { state_bytes: 4 * 1024 * 1024 }
+                    },
+                    ffn: if i < 2 { Ffn::Dense } else { Ffn::Moe },
+                })
+                .collect(),
+            moe: Some(MoeSpec { experts: 256, used: 8, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 36 * GIB,
+            routed_expert_bytes: 25 * GIB,
+            host_table_bytes: 0,
+            repack_extra_bytes: crate::w4w8::i8tc_repack_bytes(tllm_gguf::GgmlType::IQ2XXS, 25 * GIB) - 25 * GIB,
+            active_bytes_per_token: 11 * GIB + 25 * GIB * 8 / 256,
+            weight_types: vec!["IQ2_XXS".into()],
+            below_quality_floor: vec!["IQ2_XXS".into()],
+        };
+        let a5000_x4: Vec<_> = (0..4).map(|i| gpu(i, "NVIDIA RTX A5000", 24, (8, 6), 768.0)).collect();
+        let mut inp = input(&ling, &a5000_x4);
+        inp.context = 32_768;
+        let p = plan(&inp).unwrap();
+        assert_eq!(p.strategy, Strategy::ExpertParallel { degree: 4 }, "{:?} notes={:?}", p.strategy, p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("repack")), "notes={:?}", p.notes);
     }
 
     #[test]
