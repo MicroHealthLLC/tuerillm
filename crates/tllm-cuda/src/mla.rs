@@ -116,10 +116,12 @@ const PREFILL_ROWS: u32 = 16;
 ///
 /// Uses `ld.global.cs.v4.u32` (8 `bf16` weights per 16-byte streaming load) and exact bit-level `bf16 -> f32`
 /// expansion (`shl.b32 16` for low half, `and.b32 0xffff0000` for high half).
-/// - `mla_qabs_bf16`: grid `(rows, nh, 1)`, block `256` (8 warps, warp per `lat` output row).
+/// - `mla_qabs_bf16`: grid `(rows, nh, gz)`, block `256` (8 warps, warp per `lat` output row; `gz` splits `lat`
+///   across `ctaid.z` with zero atomics, only `ctaid.z == 0` writes the RoPE tail).
 ///   Fast path caches `q[row, h, 0..nope]` in registers when `nope <= 256` (`128`, `192`, `256`).
 ///   Handles `rot == 0`, `rot == 64` (and any even `rot`), and any `nope % 8 == 0`.
-/// - `mla_vb_bf16`: grid `(rows, nh, 1)`, block `256` (8 warps, warp per `vd` output row).
+/// - `mla_vb_bf16`: grid `(rows, nh, gz)`, block `256` (8 warps, warp per `vd` output row; `gz` splits `vd`
+///   across `ctaid.z` with zero atomics).
 ///   Fast path caches `ctx[row, h, 0..512]` in registers when `lat == 512`.
 ///   Handles any `lat % 8 == 0` and any `vd > 0`, multiplying by `sigmoid(gate[row, h])`.
 pub const MLA_BF16_PTX: &str = r#"
@@ -162,6 +164,10 @@ pub const MLA_BF16_PTX: &str = r#"
 	mov.u32 %r6, %tid.x;
 	and.b32 %r7, %r6, 31;
 	shr.u32 %r8, %r6, 5;
+	mov.u32 %r23, %ctaid.z;
+	mad.lo.u32 %r8, %r23, 8, %r8;
+	mov.u32 %r23, %nctaid.z;
+	shl.b32 %r23, %r23, 3;
 	setp.eq.u32 %p0, %r7, 0;
 
 	mad.lo.u32 %r9, %r4, %r0, %r5;
@@ -186,7 +192,8 @@ pub const MLA_BF16_PTX: &str = r#"
 	shl.b64 %rd11, %rd11, 1;
 	add.u64 %rd11, %rd10, %rd11;
 
-	mul.wide.u32 %rd12, %r2, 16;
+	mul.wide.u32 %rd12, %r2, %r23;
+	shl.b64 %rd12, %rd12, 1;
 	mul.wide.u32 %rd13, %r8, 4;
 	add.u64 %rd13, %rd7, %rd13;
 
@@ -254,8 +261,8 @@ QABS_FAST_O:
 	@%p0 st.global.f32 [%rd13], %f8;
 
 	add.u64 %rd15, %rd15, %rd12;
-	add.u64 %rd13, %rd13, 32;
-	add.u32 %r13, %r13, 8;
+	mad.wide.u32 %rd13, %r23, 4, %rd13;
+	add.u32 %r13, %r13, %r23;
 	setp.lt.u32 %p3, %r13, %r1;
 	@%p3 bra QABS_FAST_O;
 	bra QABS_ROPE;
@@ -329,12 +336,15 @@ QABS_GEN_RED:
 	@%p0 st.global.f32 [%rd13], %f8;
 
 	add.u64 %rd11, %rd11, %rd12;
-	add.u64 %rd13, %rd13, 32;
-	add.u32 %r13, %r13, 8;
+	mad.wide.u32 %rd13, %r23, 4, %rd13;
+	add.u32 %r13, %r13, %r23;
 	setp.lt.u32 %p3, %r13, %r1;
 	@%p3 bra QABS_GEN_O;
 
 QABS_ROPE:
+	mov.u32 %r22, %ctaid.z;
+	setp.eq.u32 %p5, %r22, 0;
+	@!%p5 bra QABS_DONE;
 	shr.u32 %r21, %r3, 1;
 	setp.lt.u32 %p5, %r6, %r21;
 	@!%p5 bra QABS_DONE;
@@ -417,6 +427,10 @@ QABS_DONE:
 	mov.u32 %r5, %tid.x;
 	and.b32 %r6, %r5, 31;
 	shr.u32 %r7, %r5, 5;
+	mov.u32 %r18, %ctaid.z;
+	mad.lo.u32 %r7, %r18, 8, %r7;
+	mov.u32 %r18, %nctaid.z;
+	shl.b32 %r18, %r18, 3;
 	setp.eq.u32 %p0, %r6, 0;
 	setp.lt.u32 %p1, %r7, %r2;
 	@!%p1 bra VB_DONE;
@@ -458,7 +472,6 @@ QABS_DONE:
 	shl.b64 %rd11, %rd11, 1;
 	add.u64 %rd11, %rd10, %rd11;
 
-	mul.wide.u32 %rd12, %r1, 16;
 	shl.b32 %r9, %r6, 3;
 
 	setp.eq.u32 %p2, %r1, 512;
@@ -551,14 +564,16 @@ VB_FAST_D:
 	mul.f32 %f16, %f16, %f20;
 	@%p0 st.global.f32 [%rd6], %f16;
 
-	add.u64 %rd14, %rd14, 8192;
-	add.u64 %rd6, %rd6, 32;
-	add.u32 %r10, %r10, 8;
+	mad.wide.u32 %rd14, %r18, 1024, %rd14;
+	mad.wide.u32 %rd6, %r18, 4, %rd6;
+	add.u32 %r10, %r10, %r18;
 	setp.lt.u32 %p1, %r10, %r2;
 	@%p1 bra VB_FAST_D;
 	bra VB_DONE;
 
 VB_GEN_START:
+	mul.wide.u32 %rd12, %r1, %r18;
+	shl.b64 %rd12, %rd12, 1;
 	mov.u32 %r10, %r7;
 
 VB_GEN_D:
@@ -626,8 +641,8 @@ VB_GEN_RED:
 	@%p0 st.global.f32 [%rd6], %f16;
 
 	add.u64 %rd11, %rd11, %rd12;
-	add.u64 %rd6, %rd6, 32;
-	add.u32 %r10, %r10, 8;
+	mad.wide.u32 %rd6, %r18, 4, %rd6;
+	add.u32 %r10, %r10, %r18;
 	setp.lt.u32 %p1, %r10, %r2;
 	@%p1 bra VB_GEN_D;
 
@@ -861,11 +876,12 @@ impl MlaKernels {
             .context("MLA bf16 kernels not loaded (call MlaKernels::load_with_bf16 or load_bf16)")?;
         let (nh, lat, nope, rot) = (d.n_heads as u32, d.kv_lora as u32, d.qk_nope as u32, d.qk_rope as u32);
         let rows = step.rows as u32;
+        let gz = bf16_split_z(rows, lat);
         let batched = rows >= PREFILL_ROWS && nh.is_multiple_of(16);
         let mut lb = s.launch_builder(qabs_bf16);
         lb.arg(&mut *qv).arg(q).arg(&proj.k_b).arg(step.rope).arg(&nh).arg(&lat).arg(&nope).arg(&rot);
         // SAFETY: `d.bf16_supported()` guarantees `nope % 8 == 0` so `k_b` rows are 16-byte aligned for `v4.u32`.
-        unsafe { lb.launch(LaunchConfig { grid_dim: (rows, nh, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        unsafe { lb.launch(LaunchConfig { grid_dim: (rows, nh, gz), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         self.launch_attn(s, d, pool, step, qv, ctx, scale, batched)
     }
 
@@ -927,13 +943,29 @@ impl MlaKernels {
             .as_ref()
             .context("MLA bf16 kernels not loaded (call MlaKernels::load_with_bf16 or load_bf16)")?;
         let (nh, lat, vd) = (d.n_heads as u32, d.kv_lora as u32, d.v_dim as u32);
+        let rows = rows as u32;
+        let gz = bf16_split_z(rows, vd);
         let mut lb = s.launch_builder(vb_bf16);
         lb.arg(out).arg(ctx).arg(&proj.v_b).arg(gate).arg(&nh).arg(&lat).arg(&vd);
         // SAFETY: `d.bf16_supported()` guarantees `lat % 8 == 0` so `v_b` rows are 16-byte aligned for `v4.u32`.
-        unsafe {
-            lb.launch(LaunchConfig { grid_dim: (rows as u32, nh, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
-        }?;
+        unsafe { lb.launch(LaunchConfig { grid_dim: (rows, nh, gz), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
         Ok(())
+    }
+}
+
+/// Zero-atomic `grid.z` split for `mla_qabs_bf16` / `mla_vb_bf16` to raise SM occupancy at small batch sizes.
+#[inline]
+fn bf16_split_z(rows: u32, dim: u32) -> u32 {
+    if rows <= 4 {
+        if dim >= 64 {
+            4
+        } else if dim >= 32 {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
     }
 }
 
@@ -1014,9 +1046,23 @@ mod tests {
         assert!(MLA_BF16_PTX.contains("shl.b32"));
         assert!(MLA_BF16_PTX.contains("and.b32"));
         assert!(MLA_BF16_PTX.contains("shfl.sync.bfly.b32"));
+        assert!(MLA_BF16_PTX.contains("%ctaid.z"));
+        assert!(MLA_BF16_PTX.contains("%nctaid.z"));
         // Verify balanced braces across the PTX module.
         let opens = MLA_BF16_PTX.chars().filter(|&c| c == '{').count();
         let closes = MLA_BF16_PTX.chars().filter(|&c| c == '}').count();
         assert_eq!(opens, closes, "unbalanced braces in MLA_BF16_PTX");
+    }
+
+    #[test]
+    fn bf16_split_z_policy() {
+        assert_eq!(bf16_split_z(1, 512), 4);
+        assert_eq!(bf16_split_z(4, 256), 4);
+        assert_eq!(bf16_split_z(1, 64), 4);
+        assert_eq!(bf16_split_z(1, 32), 2);
+        assert_eq!(bf16_split_z(4, 63), 2);
+        assert_eq!(bf16_split_z(1, 31), 1);
+        assert_eq!(bf16_split_z(5, 512), 1);
+        assert_eq!(bf16_split_z(32, 256), 1);
     }
 }
