@@ -2774,8 +2774,17 @@ impl NemotronHBackend {
             min_budget = min_budget.min(b);
         }
         let budget = if any_free || opts.kv_bytes_budget > 0 { min_budget } else { 0 };
-        let num_blocks = if budget == 0 || cfg.n_attn() == 0 {
-            ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
+        let num_blocks = if cfg.n_attn() == 0 {
+            64
+        } else if budget == 0 {
+            if any_free {
+                // Tight VRAM (`free <= reserve`, e.g. Cascade-3 TP1 with 64-seq recurrent state):
+                // allocate a compact KV pool (~64 MiB, enough for 32+ concurrent decode prompts)
+                // instead of falling back to 32,768 blocks (3.0 GiB) and OOMing at B=32.
+                ((64usize << 20) / bytes_per_block.max(1)).clamp(64, 1024)
+            } else {
+                ((opts.max_context / block_size + 1) * 16).clamp(64, 32768)
+            }
         } else {
             ((budget as usize) / bytes_per_block).clamp(64, 1 << 20)
         };

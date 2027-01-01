@@ -1371,9 +1371,9 @@ impl Fp8Kernels {
             }
         }
         let cfg = LaunchConfig {
-            grid_dim: (n_real.div_ceil(64) as u32, 1, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 3 * 64 * 4,
+            grid_dim: (n_real.div_ceil(16) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 7 * 16 * 4,
         };
         let (k_i, n_i) = (k as i32, n_real as i32);
         let null_ptr: u64 = 0;

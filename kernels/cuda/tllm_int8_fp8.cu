@@ -34,7 +34,7 @@
  *
  * Dynamic shared memory requirements:
  *   - GEMM (`m16`, `m16_at`, `m32`, `m32_at`): `3 * 1024 * sizeof(float)` = 12,288 B
- *   - GEMV (`m1_f32`)                        : `3 * 64 * sizeof(float)`   =    768 B
+ *   - GEMV (`m1_f32`)                        : `7 * 16 * sizeof(float)`   =    448 B
  */
 
 #include <cuda_fp16.h>
@@ -596,86 +596,140 @@ extern "C" __global__ __launch_bounds__(128, 4) void tllm_fp8_m32_at(
 /* ============================================================================================
  * 4. Zero-atomic `m=1` GEMV: `out[N_real] = (W_fp8 * x_f32) * row_scale`
  *    Reads the exact same packed `[K/32, N_pad/64, 128] uint4` tile (1.000x VRAM).
- *    Launch: `gridDim = (ceil(N_real / 64), 1, 1)`, `blockDim = (128, 1, 1)`,
- *            shared mem = `3 * 64 * sizeof(float)` = 768 B.
+ *
+ *    Each `nb` tile (`128 uint4 = 2048 B`) splits cleanly into 4 independent 512 B `j`-pairs
+ *    (16 contiguous output columns, 4 full 128 B cache lines, zero split cache lines!).
+ *    Launching 1 CTA per `j`-pair with 8 warps (256 threads) gives:
+ *      - 4x more CTAs (4096x4096: 256 CTAs = 4/SM; 4096x1536: 96 CTAs = all 64 SMs active)
+ *      - 2x more warps/CTA + 4x K-unrolled `ld.global.cs.v4.u32` (64 B/thread in flight)
+ *      - Zero atomics, zero memset, only 2 accumulators/thread and 448 B shared memory.
+ *      - On `sm_80/86`: branchless bitfield `e4m3x2 -> f16 * 2^(-8)` + explicit `cvt.f32.f16`
+ *        (no `.ftz` subnormal flush), folding `256.0f` once in the epilogue.
+ *      - On `sm_89+`: native `cvt.rn.f16x2.e4m3x2` hardware decode.
+ *
+ *    Launch: `gridDim = (ceil(N_real / 16), 1, 1)`, `blockDim = (256, 1, 1)`,
+ *            shared mem = `7 * 16 * sizeof(float)` = 448 B.
  * ============================================================================================ */
-__device__ __forceinline__ float fp8_dot4_f32(uint32_t w4, float4 x4) {
-    float2 p0 = e4m3x2_to_f2(w4);
-    float2 p1 = e4m3x2_to_f2(w4 >> 16);
-    float s = p0.x * x4.x;
-    s = fmaf(p0.y, x4.y, s);
-    s = fmaf(p1.x, x4.z, s);
-    s = fmaf(p1.y, x4.w, s);
+__device__ __forceinline__ float fp8_dot4_f32_scaled(uint32_t w4, float4 x4) {
+    float p0x, p0y, p1x, p1y;
+#if __CUDA_ARCH__ >= 890
+    uint32_t h0, h1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<uint16_t>(w4)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(static_cast<uint16_t>(w4 >> 16)));
+    float2 f0 = __half22float2(fp8_bits_h2(h0));
+    float2 f1 = __half22float2(fp8_bits_h2(h1));
+    p0x = f0.x; p0y = f0.y; p1x = f1.x; p1y = f1.y;
+#else
+    /* Exact branchless E4M3FN -> f16 * 2^(-8) -> f32 (no `.ftz` so subnormals are exact). */
+    uint32_t h0 = e4m3x2_to_h2bits_scaled_m8(w4);
+    uint32_t h1 = e4m3x2_to_h2bits_scaled_m8(w4 >> 16);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(p0x) : "h"(static_cast<uint16_t>(h0)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(p0y) : "h"(static_cast<uint16_t>(h0 >> 16)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(p1x) : "h"(static_cast<uint16_t>(h1)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(p1y) : "h"(static_cast<uint16_t>(h1 >> 16)));
+#endif
+    float s = p0x * x4.x;
+    s = fmaf(p0y, x4.y, s);
+    s = fmaf(p1x, x4.z, s);
+    s = fmaf(p1y, x4.w, s);
     return s;
 }
 
-extern "C" __global__ __launch_bounds__(128, 8) void tllm_fp8_m1_f32(
+extern "C" __global__ __launch_bounds__(256, 6) void tllm_fp8_m1_f32(
     float* __restrict__ out,
     const float* __restrict__ x_f32,
     const uint4* __restrict__ Q,
     const float* __restrict__ row_scale,
     int K, int N_real
 ) {
-    const int nb     = blockIdx.x;
+    const int jp     = blockIdx.x & 3;
+    const int nb     = blockIdx.x >> 2;
     const int n_blks = (N_real + 63) >> 6;
     const int k_grps = K >> 5;
-    const int n0     = nb << 6;
+    const int n0     = (nb << 6) + (jp << 4);
     const int warp   = threadIdx.x >> 5;
     const int lane   = threadIdx.x & 31;
     const int grp    = lane >> 2;
     const int t      = lane & 3;
 
-    float acc[8] = {};
-    const size_t q_step = (size_t)n_blks * 128;
-    const uint4* q_base = Q + nb * 128 + lane;
+    const size_t q_step    = (size_t)n_blks * 128;
+    const size_t q_stride  = q_step * 8;
+    const size_t q_stride2 = q_stride * 2;
+    const size_t q_stride3 = q_stride * 3;
+    const size_t q_stride4 = q_stride * 4;
 
-    for (int kg = warp; kg < k_grps; kg += 4) {
-        const uint4* qp = q_base + (size_t)kg * q_step;
-        uint4 q0 = fp8_ld_cs_u4(qp);
-        uint4 q1 = fp8_ld_cs_u4(qp + 32);
-        uint4 q2 = fp8_ld_cs_u4(qp + 64);
-        uint4 q3 = fp8_ld_cs_u4(qp + 96);
+    int kg = warp;
+    const uint4* qp = Q + (size_t)nb * 128 + (jp << 5) + lane + (size_t)kg * q_step;
+    const float* xp = x_f32 + (kg << 5) + (t << 2);
 
-        const float* xp = x_f32 + (kg << 5) + (t << 2);
-        float4 x0 = *reinterpret_cast<const float4*>(xp);
-        float4 x1 = *reinterpret_cast<const float4*>(xp + 16);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
 
-        acc[0] += fp8_dot4_f32(q0.x, x0) + fp8_dot4_f32(q0.y, x1);
-        acc[1] += fp8_dot4_f32(q0.z, x0) + fp8_dot4_f32(q0.w, x1);
-        acc[2] += fp8_dot4_f32(q1.x, x0) + fp8_dot4_f32(q1.y, x1);
-        acc[3] += fp8_dot4_f32(q1.z, x0) + fp8_dot4_f32(q1.w, x1);
-        acc[4] += fp8_dot4_f32(q2.x, x0) + fp8_dot4_f32(q2.y, x1);
-        acc[5] += fp8_dot4_f32(q2.z, x0) + fp8_dot4_f32(q2.w, x1);
-        acc[6] += fp8_dot4_f32(q3.x, x0) + fp8_dot4_f32(q3.y, x1);
-        acc[7] += fp8_dot4_f32(q3.z, x0) + fp8_dot4_f32(q3.w, x1);
+    /* 4x K-unrolled loop: keep 4x uint4 (64 B/thread) streaming loads in flight. */
+    #pragma unroll 1
+    for (; kg + 24 < k_grps; kg += 32, qp += q_stride4, xp += 1024) {
+        uint4 v0 = fp8_ld_cs_u4(qp);
+        uint4 v1 = fp8_ld_cs_u4(qp + q_stride);
+        uint4 v2 = fp8_ld_cs_u4(qp + q_stride2);
+        uint4 v3 = fp8_ld_cs_u4(qp + q_stride3);
+
+        float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+        float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 16));
+        acc0 += fp8_dot4_f32_scaled(v0.x, x0) + fp8_dot4_f32_scaled(v0.y, x1);
+        acc1 += fp8_dot4_f32_scaled(v0.z, x0) + fp8_dot4_f32_scaled(v0.w, x1);
+
+        x0 = __ldg(reinterpret_cast<const float4*>(xp + 256));
+        x1 = __ldg(reinterpret_cast<const float4*>(xp + 272));
+        acc0 += fp8_dot4_f32_scaled(v1.x, x0) + fp8_dot4_f32_scaled(v1.y, x1);
+        acc1 += fp8_dot4_f32_scaled(v1.z, x0) + fp8_dot4_f32_scaled(v1.w, x1);
+
+        x0 = __ldg(reinterpret_cast<const float4*>(xp + 512));
+        x1 = __ldg(reinterpret_cast<const float4*>(xp + 528));
+        acc0 += fp8_dot4_f32_scaled(v2.x, x0) + fp8_dot4_f32_scaled(v2.y, x1);
+        acc1 += fp8_dot4_f32_scaled(v2.z, x0) + fp8_dot4_f32_scaled(v2.w, x1);
+
+        x0 = __ldg(reinterpret_cast<const float4*>(xp + 768));
+        x1 = __ldg(reinterpret_cast<const float4*>(xp + 784));
+        acc0 += fp8_dot4_f32_scaled(v3.x, x0) + fp8_dot4_f32_scaled(v3.y, x1);
+        acc1 += fp8_dot4_f32_scaled(v3.z, x0) + fp8_dot4_f32_scaled(v3.w, x1);
     }
 
-    /* Reduce across t = 0..3 within each row group. */
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float s = acc[j];
-        s += __shfl_down_sync(0xFFFFFFFFu, s, 2);
-        s += __shfl_down_sync(0xFFFFFFFFu, s, 1);
-        if (t == 0 && warp > 0) {
-            fp8_sr[(warp - 1) * 64 + j * 8 + grp] = s;
-        }
-        acc[j] = s;
+    for (; kg < k_grps; kg += 8, qp += q_stride, xp += 256) {
+        uint4 v = fp8_ld_cs_u4(qp);
+        float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+        float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 16));
+        acc0 += fp8_dot4_f32_scaled(v.x, x0) + fp8_dot4_f32_scaled(v.y, x1);
+        acc1 += fp8_dot4_f32_scaled(v.z, x0) + fp8_dot4_f32_scaled(v.w, x1);
+    }
+
+    /* Reduce across t = 0..3 within each row group (grp = 0..7). */
+    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 2);
+    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 1);
+    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 2);
+    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 1);
+
+    if (t == 0 && warp > 0) {
+        fp8_sr[(warp - 1) * 16 + grp]     = acc0;
+        fp8_sr[(warp - 1) * 16 + grp + 8] = acc1;
     }
     __syncthreads();
 
     if (warp == 0 && t == 0) {
+        float s0 = acc0;
+        float s1 = acc1;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int col = n0 + j * 8 + grp;
-            if (col < N_real) {
-                float s = acc[j];
-                #pragma unroll
-                for (int w = 0; w < 3; ++w) {
-                    s += fp8_sr[w * 64 + j * 8 + grp];
-                }
-                if (row_scale) s *= row_scale[col];
-                out[col] = s;
-            }
+        for (int w = 0; w < 7; ++w) {
+            s0 += fp8_sr[w * 16 + grp];
+            s1 += fp8_sr[w * 16 + grp + 8];
         }
+#if __CUDA_ARCH__ < 890
+        /* Undo exact 2^(-8) bitfield shift from `e4m3x2_to_h2bits_scaled_m8`. */
+        s0 *= 256.0f;
+        s1 *= 256.0f;
+#endif
+        int col0 = n0 + grp;
+        int col1 = col0 + 8;
+        if (col0 < N_real) out[col0] = row_scale ? (s0 * row_scale[col0]) : s0;
+        if (col1 < N_real) out[col1] = row_scale ? (s1 * row_scale[col1]) : s1;
     }
 }
