@@ -22,12 +22,18 @@ use tllm_gguf::{GgmlType, Gguf};
 
 use crate::ptx::Kernels;
 use crate::quant::{IsqMode, QuantWeight};
+use crate::unified_moe::{free_host_alloc, try_alloc_mmap_pinned, HostAllocKind};
 
 /// Page-locked (pinned) or fallback heap host buffer holding `n_experts * bytes_per_expert` bytes.
+///
+/// On Linux for buffers `>= 256 MiB`, uses 2 MiB-aligned anonymous `mmap` + conditional
+/// `madvise(MADV_HUGEPAGE)` + `cuMemHostRegister_v2` to avoid `kcompactd` freezes, falling back
+/// cleanly to `cuMemHostAlloc` and then heap `Vec<u8>` (MIT-attributed: `tandem.cpp`
+/// `ggml/src/ggml-cuda/ggml-cuda.cu:2203-2258`).
 struct HostExpertSlab {
     ptr: *mut u8,
     len: usize,
-    pinned: bool,
+    alloc_kind: HostAllocKind,
     fallback: Vec<u8>,
 }
 
@@ -40,9 +46,16 @@ impl HostExpertSlab {
     fn from_bytes(src: &[u8]) -> Self {
         let len = src.len();
         if len == 0 {
-            return Self { ptr: std::ptr::null_mut(), len: 0, pinned: false, fallback: Vec::new() };
+            return Self { ptr: std::ptr::null_mut(), len: 0, alloc_kind: HostAllocKind::Heap, fallback: Vec::new() };
         }
         if crate::driver_present() {
+            if let Some((ptr, alloc_kind)) = try_alloc_mmap_pinned(len) {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — copy into registered mmap pinned buffer
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len);
+                }
+                return Self { ptr, len, alloc_kind, fallback: Vec::new() };
+            }
             let mut raw_ptr: *mut c_void = std::ptr::null_mut();
             // CU_MEMHOSTALLOC_PORTABLE = 0x01 so any CUDA context/stream can DMA from it at full PCIe BW.
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
@@ -52,18 +65,28 @@ impl HostExpertSlab {
                 unsafe {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), raw_ptr as *mut u8, len);
                 }
-                return Self { ptr: raw_ptr as *mut u8, len, pinned: true, fallback: Vec::new() };
+                return Self {
+                    ptr: raw_ptr as *mut u8,
+                    len,
+                    alloc_kind: HostAllocKind::CudaHostAlloc,
+                    fallback: Vec::new(),
+                };
             }
         }
         let mut fallback = src.to_vec();
         let ptr = fallback.as_mut_ptr();
-        Self { ptr, len, pinned: false, fallback }
+        Self { ptr, len, alloc_kind: HostAllocKind::Heap, fallback }
+    }
+
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        !matches!(self.alloc_kind, HostAllocKind::Heap)
     }
 
     #[inline]
     fn slice(&self, offset: usize, size: usize) -> &[u8] {
         assert!(offset + size <= self.len);
-        if self.pinned {
+        if self.is_pinned() {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
             unsafe { std::slice::from_raw_parts(self.ptr.add(offset), size) }
         } else {
@@ -74,10 +97,10 @@ impl HostExpertSlab {
 
 impl Drop for HostExpertSlab {
     fn drop(&mut self) {
-        if self.pinned && !self.ptr.is_null() {
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory alloc/free or bounds-checked slice access
+        if self.is_pinned() && !self.ptr.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host memory free / unregister + munmap
             unsafe {
-                let _ = cu::cuMemFreeHost(self.ptr as *mut c_void);
+                free_host_alloc(self.ptr, self.alloc_kind);
             }
         }
     }
@@ -290,7 +313,19 @@ fn count_resident_in_batch(slot_to_exp: &[Option<usize>], active_experts: &[usiz
     slot_to_exp.iter().flatten().filter(|e| active_experts.contains(e)).count()
 }
 
+/// Single-expert VRAM staging buffer for double-buffered `fetch_scratch` transfers,
+/// allowing H2D writes to complete off the live slot before an O(1) handle swap (`swap_from_scratch`).
+struct FetchScratchBank {
+    gate: Option<QuantWeight>,
+    up: QuantWeight,
+    down: QuantWeight,
+    h2d_event: Option<SlotEvent>,
+    h2d_inflight: bool,
+    staged_exp: Option<usize>,
+}
+
 struct TieredBankState {
+    ctx: Arc<CudaContext>,
     lru: LruSlotTable,
     prefetch_stream: Arc<CudaStream>,
     gate_host: Option<PackedExpertHost>,
@@ -307,6 +342,8 @@ struct TieredBankState {
     use_events: Vec<Option<SlotEvent>>,
     /// True while `use_events[slot]` may still be uncompleted on the compute stream.
     use_inflight: Vec<bool>,
+    /// Lazily allocated double-buffered off-slot H2D scratch banks.
+    fetch_scratch: [Option<FetchScratchBank>; 2],
 }
 
 impl TieredBankState {
@@ -352,6 +389,133 @@ impl TieredBankState {
             self.prefetch_stream.synchronize()?;
             self.h2d_inflight[slot] = false;
         }
+        Ok(())
+    }
+
+    fn alloc_scratch_bank(&self) -> Result<FetchScratchBank> {
+        let gate = if let Some(gh) = &self.gate_host {
+            Some(QuantWeight {
+                bytes: self.prefetch_stream.alloc_zeros::<u8>(gh.per_exp_bytes)?,
+                ty: gh.ty,
+                n_in: gh.n_in,
+                n_out: gh.n_out,
+                out_scale: 1.0,
+                w4: None,
+                w8: None,
+                cu8: None,
+                i8tc: None,
+            })
+        } else {
+            None
+        };
+        let up = QuantWeight {
+            bytes: self.prefetch_stream.alloc_zeros::<u8>(self.up_host.per_exp_bytes)?,
+            ty: self.up_host.ty,
+            n_in: self.up_host.n_in,
+            n_out: self.up_host.n_out,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+            i8tc: None,
+        };
+        let down = QuantWeight {
+            bytes: self.prefetch_stream.alloc_zeros::<u8>(self.down_host.per_exp_bytes)?,
+            ty: self.down_host.ty,
+            n_in: self.down_host.n_in,
+            n_out: self.down_host.n_out,
+            out_scale: 1.0,
+            w4: None,
+            w8: None,
+            cu8: None,
+            i8tc: None,
+        };
+        Ok(FetchScratchBank {
+            gate,
+            up,
+            down,
+            h2d_event: SlotEvent::new(&self.ctx),
+            h2d_inflight: false,
+            staged_exp: None,
+        })
+    }
+
+    fn stage_to_scratch(&mut self, exp: usize, bank_idx: usize) -> Result<()> {
+        let idx = bank_idx & 1;
+        if self.fetch_scratch[idx].is_none() {
+            let bank = self.alloc_scratch_bank()?;
+            self.fetch_scratch[idx] = Some(bank);
+        }
+        let bank = self.fetch_scratch[idx].as_mut().expect("scratch bank initialized");
+        if bank.h2d_inflight {
+            if let Some(ev) = &bank.h2d_event {
+                if !ev.query_ready()? {
+                    ev.sync()?;
+                }
+            } else {
+                self.prefetch_stream.synchronize()?;
+            }
+            bank.h2d_inflight = false;
+        }
+        if let (Some(gh), Some(gb)) = (self.gate_host.as_ref(), bank.gate.as_mut()) {
+            self.prefetch_stream.memcpy_htod(gh.expert_bytes(exp), &mut gb.bytes)?;
+        }
+        self.prefetch_stream.memcpy_htod(self.up_host.expert_bytes(exp), &mut bank.up.bytes)?;
+        self.prefetch_stream.memcpy_htod(self.down_host.expert_bytes(exp), &mut bank.down.bytes)?;
+        if let Some(ev) = &bank.h2d_event {
+            ev.record(&self.prefetch_stream)?;
+            bank.h2d_inflight = true;
+        } else {
+            self.prefetch_stream.synchronize()?;
+            bank.h2d_inflight = false;
+        }
+        bank.staged_exp = Some(exp);
+        Ok(())
+    }
+
+    fn swap_from_scratch(&mut self, slot: usize, exp: usize, bank_idx: usize) -> Result<()> {
+        let idx = bank_idx & 1;
+        if slot >= self.lru.slot_to_exp.len() {
+            bail!("expert_cache: swap_from_scratch slot {slot} out of bounds ({})", self.lru.slot_to_exp.len());
+        }
+        if exp >= self.lru.exp_to_slot.len() {
+            bail!("expert_cache: swap_from_scratch exp {exp} out of bounds ({})", self.lru.exp_to_slot.len());
+        }
+        let Some(bank) = self.fetch_scratch[idx].as_mut() else {
+            bail!("expert_cache: swap_from_scratch bank {idx} not staged");
+        };
+        if bank.staged_exp != Some(exp) {
+            bail!("expert_cache: swap_from_scratch bank {idx} holds {:?}, expected Some({exp})", bank.staged_exp);
+        }
+        if self.use_inflight[slot] {
+            if let Some(use_ev) = &self.use_events[slot] {
+                if !use_ev.query_ready()? {
+                    use_ev.sync()?;
+                }
+            }
+            self.use_inflight[slot] = false;
+        }
+        if let (Some(gs), Some(gb)) = (self.gate_slots.get_mut(slot), bank.gate.as_mut()) {
+            std::mem::swap(gs, gb);
+        }
+        std::mem::swap(&mut self.up_slots[slot], &mut bank.up);
+        std::mem::swap(&mut self.down_slots[slot], &mut bank.down);
+        std::mem::swap(&mut self.h2d_events[slot], &mut bank.h2d_event);
+        std::mem::swap(&mut self.h2d_inflight[slot], &mut bank.h2d_inflight);
+        bank.staged_exp = None;
+
+        if let Some(prev_slot) = self.lru.exp_to_slot[exp] {
+            if prev_slot != slot {
+                self.lru.slot_to_exp[prev_slot] = None;
+            }
+        }
+        if let Some(old_exp) = self.lru.slot_to_exp[slot] {
+            self.lru.exp_to_slot[old_exp] = None;
+        }
+        self.lru.clock += 1;
+        self.lru.slot_to_exp[slot] = Some(exp);
+        self.lru.exp_to_slot[exp] = Some(slot);
+        self.lru.slot_tick[slot] = self.lru.clock;
         Ok(())
     }
 
@@ -483,6 +647,7 @@ impl ExpertBank {
         let use_events = (0..slots).map(|_| SlotEvent::new(ctx)).collect();
 
         Ok(Self(ExpertBankInner::Tiered(Box::new(Mutex::new(TieredBankState {
+            ctx: Arc::clone(ctx),
             lru,
             prefetch_stream,
             gate_host,
@@ -495,6 +660,7 @@ impl ExpertBank {
             h2d_inflight: vec![false; slots],
             use_events,
             use_inflight: vec![false; slots],
+            fetch_scratch: [None, None],
         })))))
     }
 
@@ -613,6 +779,24 @@ impl ExpertBank {
             ExpertBankInner::Resident { up, .. } => up.first().map_or(0, |w| w.n_out),
             ExpertBankInner::Tiered(mtx) => mtx.lock().unwrap().up_host.n_out,
         }
+    }
+
+    /// Stage expert `exp` asynchronously into double-buffered off-slot scratch bank `bank_idx` (`0` or `1`).
+    /// No-op for resident banks; scratch VRAM is allocated lazily on first call.
+    pub fn stage_to_scratch(&self, exp: usize, bank_idx: usize) -> Result<()> {
+        let ExpertBankInner::Tiered(mtx) = &self.0 else {
+            return Ok(());
+        };
+        mtx.lock().unwrap().stage_to_scratch(exp, bank_idx)
+    }
+
+    /// Swap a previously staged double-buffered scratch bank (`bank_idx`) into live cache `slot`
+    /// in O(1) without a device-to-device copy, transferring its in-flight `CUevent` sync state.
+    pub fn swap_from_scratch(&self, slot: usize, exp: usize, bank_idx: usize) -> Result<()> {
+        let ExpertBankInner::Tiered(mtx) = &self.0 else {
+            return Ok(());
+        };
+        mtx.lock().unwrap().swap_from_scratch(slot, exp, bank_idx)
     }
 }
 

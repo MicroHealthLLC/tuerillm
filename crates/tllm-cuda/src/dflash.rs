@@ -49,6 +49,8 @@ pub struct DflashConfig {
     /// Per draft layer: apply RoPE to q/k (`<arch>.attention.rope_pattern`). The Ripple-65B DFlash2 drafter's last
     /// layer is global NoPE; Glimmer's drafter rotates every layer (the default when the key is absent).
     pub rope_layers: Vec<bool>,
+    /// True when the drafter uses causal attention (`<arch>.attention.causal`), e.g. Qwen4-35B DFlash2.
+    pub causal: bool,
 }
 
 impl DflashConfig {
@@ -69,6 +71,10 @@ impl DflashConfig {
             }
             _ => vec![true; n_blocks],
         };
+        let causal = g
+            .arch_key("attention.causal")
+            .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+            .unwrap_or(false);
         Ok(DflashConfig {
             hidden: u("embedding_length").context("embedding_length")? as usize,
             n_blocks,
@@ -87,6 +93,7 @@ impl DflashConfig {
             conv_kernel: u("conv_kernel_size").unwrap_or(0) as usize,
             conv_group: u("conv_group_size").unwrap_or(0) as usize,
             rope_layers,
+            causal,
         })
     }
 }
@@ -1008,6 +1015,18 @@ impl Dflash2Draft {
     /// Load a DFlash2 draft GGUF onto `stream` (which must belong to `ctx`). The draft's kernels run
     /// on that stream, so sharing the target's GPU-0 stream orders draft and target work for free.
     pub fn load(path: impl AsRef<std::path::Path>, ctx: &Arc<CudaContext>, stream: Arc<CudaStream>) -> Result<Self> {
+        Self::load_with_opts(path, ctx, stream, true)
+    }
+
+    /// Load a DFlash2 draft GGUF onto `stream` with explicit graph-capture opt-in.
+    /// Callers whose `ctx` uses `disable_event_tracking()` should pass `allow_graph = false`
+    /// so `Dflash2Draft` never creates a second stream or calls `stream.join(...)`.
+    pub fn load_with_opts(
+        path: impl AsRef<std::path::Path>,
+        ctx: &Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        allow_graph: bool,
+    ) -> Result<Self> {
         let mut k = Kernels::load(ctx)?;
         k.set_stream(stream.clone());
         let s = stream;
@@ -1104,7 +1123,7 @@ impl Dflash2Draft {
             }
             free.push((kk, vv));
         }
-        let cap_graph = if dflash_graph_enabled() {
+        let cap_graph = if allow_graph && dflash_graph_enabled() {
             let cs = ctx.new_stream()?;
             let mut ck = Kernels::load(ctx)?;
             ck.set_stream(cs.clone());
@@ -1537,7 +1556,8 @@ impl Dflash2Draft {
         let (h, hd, nq, nkv) = (c.hidden, c.head_dim, c.n_q_heads, c.n_kv_heads);
         let q_dim = nq * hd;
         let (m, hu) = (blk as u32, h as u32);
-        let use_dflash_attn = self.mmvq.as_ref().is_some_and(|mv| mv.has_dflash_attn())
+        let use_dflash_attn = !c.causal
+            && self.mmvq.as_ref().is_some_and(|mv| mv.has_dflash_attn())
             && nq == nkv * 4
             && hd == 128
             && blk <= 16
@@ -1594,7 +1614,14 @@ impl Dflash2Draft {
                 ws.cached_kv_ptrs = Some(CachedKvPtrs { seq, blk, ptrs });
             }
         } else {
-            let pos_h: Vec<u32> = starts.iter().map(|&st| (kv_n - 1 - st) as u32).collect();
+            let pos_h: Vec<u32> = starts
+                .iter()
+                .enumerate()
+                .map(|(i, &st)| {
+                    let end = if c.causal { ctx_len + i } else { kv_n - 1 };
+                    (end - st) as u32
+                })
+                .collect();
             ws.pinned.upload_async(&s, &pos_h, &mut ws.pos.slice_mut(0..blk))?;
             let ctx = self.ctxs.get(&seq).expect("checked");
             for il in 0..self.blocks.len() {

@@ -1691,7 +1691,7 @@ impl GemmaBackend {
         }
 
         let output_norm = f32t("output_norm.weight")?.0;
-        let token_embd_gpu = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
+        let mut token_embd_gpu = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
         let mut output_gpu = g.has_tensor("output.weight").then(|| qw("output.weight")).transpose()?;
         let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
         let pn_scaled: Vec<f32> = per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
@@ -1818,6 +1818,44 @@ impl GemmaBackend {
                     "Gemma 4: skipping canonical repack (insufficient VRAM headroom)"
                 );
             }
+
+            // Build an `I8sb` Tensor-Core LM head copy when the active `lm_head` (`output.weight` or
+            // tied `token_embd.weight`) is an un-repacked `Q4_K`/`Q5_K`/`Q6_K` matrix and VRAM has
+            // >= 6 GiB headroom (matching `quant.rs`). Raw `bytes` stay intact so `gather` is untouched.
+            let lm_w = output_gpu.as_mut().unwrap_or(&mut token_embd_gpu);
+            if !is_canon_repacked(lm_w)
+                && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                && crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
+                && crate::w4_marlin::W4MarlinKernels::supports_i8sb(lm_w.ty, lm_w.n_in)
+            {
+                let sb_bytes = crate::w4_marlin::W4MarlinKernels::i8sb_bytes(lm_w.ty, lm_w.n_in, lm_w.n_out) as u64;
+                let sb_forced = std::env::var("TLLM_I8TC_SB").is_ok_and(|v| v == "force");
+                let free_lm = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                if sb_forced || free_lm >= sb_bytes.saturating_add(6u64 << 30) {
+                    let rep = c.k.repack_i8sb_dense(&s, lm_w.ty, &lm_w.bytes, lm_w.n_in, lm_w.n_out)?;
+                    lm_w.i8tc = Some(Box::new(rep));
+                    tracing::info!(
+                        ty = ?lm_w.ty,
+                        n_in = lm_w.n_in,
+                        n_out = lm_w.n_out,
+                        sb_mib = format_args!("{:.1}", sb_bytes as f64 / (1u64 << 20) as f64),
+                        "Gemma 4: attached I8sb lm_head (raw bytes retained for gather)"
+                    );
+                } else {
+                    tracing::info!(
+                        free_mib = free_lm >> 20,
+                        need_mib = sb_bytes.saturating_add(6u64 << 30) >> 20,
+                        "Gemma 4: skipping I8sb lm_head repack (insufficient VRAM headroom)"
+                    );
+                }
+            }
+        }
+        let lm_w_ref = output_gpu.as_ref().unwrap_or(&token_embd_gpu);
+        if !is_canon_repacked(lm_w_ref) && matches!(lm_w_ref.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) {
+            // Route un-repacked K-quant LM head (e.g. tied Q4_K token_embd when I8sb headroom guard
+            // skipped repacking) through native dp4a mmvq instead of gemv_q4_k_dp4a_f32; Q8_0
+            // gemma_gemv_repacked_m1 stays untouched.
+            crate::ptx::prefer_native_mmvq();
         }
 
         let mut rope_freqs = None;

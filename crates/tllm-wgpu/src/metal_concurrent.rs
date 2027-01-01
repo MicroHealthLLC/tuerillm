@@ -205,7 +205,7 @@ impl ConcurrentEncoder {
     pub fn flush_barrier_now(&mut self) {
         if self.dirty {
             if let Some(encoder) = self.encoder.as_ref() {
-                pooled(|| encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers));
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
                 self.stats.barriers += 1;
             }
             self.dirty = false;
@@ -219,7 +219,9 @@ impl ConcurrentEncoder {
     /// group that has not yet seen a barrier (Magnitude `direct.rs:593-629`).
     pub fn encoder(&mut self, indirect: bool) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>> {
         if self.encoder.is_none() {
-            let enc = pooled(|| self.command_buffer.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent))
+            let enc = self
+                .command_buffer
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
                 .ok_or_else(|| anyhow!("metal: failed to reopen concurrent compute encoder"))?;
             self.dirty = false;
             self.barrier_pending = false;
@@ -230,7 +232,7 @@ impl ConcurrentEncoder {
             bail!("metal: concurrent compute encoder unexpectedly closed");
         };
         if self.barrier_pending || (indirect && !self.indirect_barrier_done) {
-            pooled(|| encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers));
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             self.barrier_pending = false;
             self.indirect_barrier_done = true;
             self.stats.barriers += 1;
@@ -263,10 +265,8 @@ impl ConcurrentEncoder {
     where
         F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>) -> Result<R>,
     {
-        let res = pooled(|| {
-            let enc = self.encoder(indirect)?;
-            f(enc)
-        });
+        let enc = self.encoder(indirect)?;
+        let res = f(enc);
         if res.is_ok() {
             self.stats.groups += 1;
             self.barrier();
@@ -291,14 +291,12 @@ impl ConcurrentEncoder {
         threadgroups: (usize, usize, usize),
         threads_per_group: (usize, usize, usize),
     ) -> Result<()> {
-        pooled(|| {
-            let enc = self.encoder(false)?;
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer/slot validity
-            unsafe { bind_pipeline_and_args(enc, pipeline, buffers, push_bytes) };
-            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(threadgroups), mtl_size(threads_per_group));
-            self.stats.dispatches += 1;
-            Ok(())
-        })
+        let enc = self.encoder(false)?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer/slot validity
+        unsafe { bind_pipeline_and_args(enc, pipeline, buffers, push_bytes) };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(threadgroups), mtl_size(threads_per_group));
+        self.stats.dispatches += 1;
+        Ok(())
     }
 
     /// Encode a single indirect threadgroup dispatch into the current concurrent group, ensuring
@@ -318,20 +316,18 @@ impl ConcurrentEncoder {
         indirect_offset: usize,
         threads_per_group: (usize, usize, usize),
     ) -> Result<()> {
-        pooled(|| {
-            let enc = self.encoder(true)?;
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer/slot validity
-            unsafe {
-                bind_pipeline_and_args(enc, pipeline, buffers, push_bytes);
-                enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
-                    indirect_buffer,
-                    indirect_offset,
-                    mtl_size(threads_per_group),
-                );
-            }
-            self.stats.dispatches += 1;
-            Ok(())
-        })
+        let enc = self.encoder(true)?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer/slot validity
+        unsafe {
+            bind_pipeline_and_args(enc, pipeline, buffers, push_bytes);
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                indirect_buffer,
+                indirect_offset,
+                mtl_size(threads_per_group),
+            );
+        }
+        self.stats.dispatches += 1;
+        Ok(())
     }
 
     /// Copy `size` bytes between buffers on the GPU using a blit encoder on this command buffer.

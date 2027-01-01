@@ -310,7 +310,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     "Nemotron-H: CUDA-graph decode replay enabled (TLLM_NH_GRAPH=0 disables)"
                 );
             }
-            let be = crate::nemotron_h::NemotronHBackend::load_gguf(
+            let mut be = crate::nemotron_h::NemotronHBackend::load_gguf(
                 req.path,
                 cfg,
                 crate::nemotron_h::NhLoadOpts {
@@ -326,6 +326,17 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     allreduce_strategy: req.allreduce_strategy.clone(),
                 },
             )?;
+            if allow_spec {
+                let df_cand = req.draft_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("dflash"));
+                if let Some(df_path) = df_cand {
+                    match be.attach_dflash(&df_path) {
+                        Ok(()) => tracing::info!("loaded DFlash speculative draft {}", df_path.display()),
+                        Err(e) => {
+                            tracing::warn!("failed to load companion DFlash draft {}: {e:#}", df_path.display())
+                        }
+                    }
+                }
+            }
             Ok(Box::new(be))
         }
         Arch::Dory2 => {
@@ -361,6 +372,11 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     req.gpus.len()
                 );
             }
+            let draft_path = if allow_spec {
+                req.draft_override.clone().filter(|p| p.is_file()).or_else(|| find_sidecar("dflash"))
+            } else {
+                None
+            };
             let be = crate::qwen4::Qwen4Backend::load(
                 req.path,
                 cfg,
@@ -372,6 +388,7 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
                     kv_block_size: req.kv_block_size,
                     max_context: req.plan.context as usize,
                     max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 2048 },
+                    draft_path,
                 },
             )?;
             Ok(Box::new(be))

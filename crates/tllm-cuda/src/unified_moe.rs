@@ -13,10 +13,13 @@
 //!   - **Wave execution**: when a step activates more unique experts than VRAM slots, splits cleanly
 //!     into slot-sized waves so GPU execution never drops out or stalls incorrectly.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{sys as cu, CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
@@ -33,6 +36,26 @@ pub const DEFAULT_MARGIN: f32 = 0.5;
 pub const DEFAULT_PREFETCH_LEAD_TICKS: u64 = 2;
 /// Default byte alignment used for `O_DIRECT` reads on NVMe/SSD block devices.
 pub const NVME_DIRECT_ALIGN: usize = 4096;
+/// Threshold above which Linux pinned host buffers use 2 MiB-aligned `mmap` + `cuMemHostRegister_v2`
+/// to avoid `kcompactd` page-compaction freezes (MIT-attributed: `tandem.cpp`
+/// `ggml/src/ggml-cuda/ggml-cuda.cu:2203-2258`).
+pub const MMAP_PIN_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
+/// Default deterministic seed for `xorshift64` stochastic admission rounding
+/// (MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:842-849`).
+pub const DEFAULT_ADMISSION_RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Fixed step size (`5%`) used by [`HybridShareController`] when adjusting VRAM admission share.
+pub const HYBRID_SHARE_STEP: f64 = 0.05;
+/// Minimum non-zero VRAM miss-admission share in [`HybridShareController`].
+pub const HYBRID_SHARE_MIN: f64 = 0.10;
+/// Size of the pinned-to-device DMA transfer used by [`probe_link`] (16 MiB).
+const LINK_PROBE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const PAGE_SIZE_BYTES: usize = 4096;
+/// Minimum host `MemAvailable` headroom above buffer size before issuing `madvise(MADV_HUGEPAGE)`.
+#[cfg(target_os = "linux")]
+const THP_HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
 /// Platform `O_DIRECT` open flag on Linux; `None` elsewhere.
 #[cfg(all(
@@ -106,11 +129,272 @@ pub struct SlotTracker {
     /// Generation stamp marking lookahead-protected experts (`protected_until[e] >= tick`).
     protected_until: Vec<u64>,
     tick: u64,
+    /// Deterministic `xorshift64` state for stochastic admission rounding.
+    admission_rng: u64,
     pub policy: TieredSlotPolicy,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
     pub prefetches: u64,
+}
+
+/// Advance a `xorshift64` PRNG state and return a uniform sample in `[0, 1)`.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:842-849`.
+#[inline]
+pub fn xorshift64_next_f64(state: &mut u64) -> f64 {
+    let mut x = if *state == 0 { DEFAULT_ADMISSION_RNG_SEED } else { *state };
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Stochastically round an expected admission count: `floor(x) + (u < frac(x))`.
+/// Prevents small `share * misses < 1` budgets (e.g. DeepSeek-V4.1: 6 experts/tok, `share = 0.15`)
+/// from deterministically truncating to 0 copies and starving the VRAM cache.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:842-849`.
+#[inline]
+pub fn stochastic_round_admissions(x: f64, rng_state: &mut u64) -> usize {
+    if !x.is_finite() || x <= 0.0 {
+        return 0;
+    }
+    let base = x.floor();
+    let frac = x - base;
+    let extra = if frac > 0.0 && xorshift64_next_f64(rng_state) < frac { 1.0 } else { 0.0 };
+    let total = base + extra;
+    if total >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        total as usize
+    }
+}
+
+/// Compute a stochastically rounded VRAM admission budget for `misses` at admission fraction `share`.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:842-849`.
+#[inline]
+pub fn admission_count(share: f64, misses: usize, rng_state: &mut u64) -> usize {
+    stochastic_round_admissions(share.clamp(0.0, 1.0) * misses as f64, rng_state).min(misses)
+}
+
+/// Dynamic eviction margin (`fr_mg`) and decay factor from measured CPU-vs-PCIe bandwidth ratio.
+/// When `cpu_bw_ema / link_gbs >= 1.6`, returns `(max(2.0, round(1.2 * ratio)), 0.85)`;
+/// otherwise returns `(0.0, 0.70)`.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:6321-6351`.
+#[inline]
+pub fn dynamic_eviction_params(cpu_bw_ema: f64, link_gbs: f64) -> (f32, f32) {
+    if link_gbs.is_finite() && link_gbs > 0.0 && cpu_bw_ema.is_finite() && cpu_bw_ema > 0.0 {
+        let ratio = cpu_bw_ema / link_gbs;
+        if ratio >= 1.6 {
+            let fr_mg = (1.2 * ratio).round().max(2.0) as f32;
+            return (fr_mg, 0.85);
+        }
+    }
+    (0.0, 0.70)
+}
+
+/// Measure effective pinned-host -> GPU H2D link bandwidth (GB/s) using 4 reps of an async copy
+/// and taking the best of reps `1..=3` (rep `0` is warmup). Returns `0.0` if CUDA is unavailable.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:6321-6351`.
+pub fn probe_link(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> f64 {
+    if !crate::driver_present() || ctx.bind_to_thread().is_err() {
+        return 0.0;
+    }
+    let src = PinnedPlane::zeros(LINK_PROBE_BYTES);
+    if !src.is_pinned() {
+        return 0.0;
+    }
+    let Ok(mut dst) = stream.alloc_zeros::<u8>(LINK_PROBE_BYTES) else {
+        return 0.0;
+    };
+    let (dst_ptr, _guard) = dst.device_ptr_mut(stream);
+    let mut best_secs = f64::INFINITY;
+    for rep in 0..4 {
+        let t0 = Instant::now();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounded pinned->device DMA bandwidth probe
+        let rc = unsafe {
+            cu::cuMemcpyHtoDAsync_v2(dst_ptr, src.ptr as *const c_void, LINK_PROBE_BYTES, stream.cu_stream())
+        };
+        if rc != cu::CUresult::CUDA_SUCCESS || stream.synchronize().is_err() {
+            return 0.0;
+        }
+        if rep >= 1 {
+            let secs = t0.elapsed().as_secs_f64();
+            if secs > 0.0 && secs < best_secs {
+                best_secs = secs;
+            }
+        }
+    }
+    drop(_guard);
+    if best_secs.is_finite() && best_secs > 0.0 {
+        (LINK_PROBE_BYTES as f64) / best_secs / 1e9
+    } else {
+        0.0
+    }
+}
+
+/// Process-wide lazily cached PCIe H2D link bandwidth probe (GB/s), measured once on first call.
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:6321-6351`.
+pub fn probe_link_once(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> f64 {
+    static LINK_GBS: OnceLock<f64> = OnceLock::new();
+    *LINK_GBS.get_or_init(|| probe_link(ctx, stream))
+}
+
+/// Metadata for ordering cache-miss experts between PCIe fetch and CPU execution.
+/// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:415-439`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissFetchCandidate {
+    pub eid: usize,
+    /// Number of tokens sharing this expert in the current step (descending priority).
+    pub token_count: usize,
+    /// Whether this expert has earned promotion into a permanent/hot VRAM slot.
+    pub promotes_permanent: bool,
+    /// Serialized expert blob size in bytes (ascending priority: PCIe scales linearly with bytes,
+    /// whereas CPU compute latency is nearly bitrate-independent).
+    pub blob_bytes: usize,
+}
+
+/// Order cache misses for fetch:
+/// 1. Most tokens sharing the expert descending (`token_count`),
+/// 2. Permanent-slot promotion earners first (`promotes_permanent`),
+/// 3. Smallest blob bytes ascending (`blob_bytes`),
+/// 4. Expert id ascending as deterministic tie-breaker.
+///
+/// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:415-439`.
+pub fn order_misses_for_fetch(misses: &mut [MissFetchCandidate]) {
+    misses.sort_by(|a, b| {
+        b.token_count
+            .cmp(&a.token_count)
+            .then_with(|| b.promotes_permanent.cmp(&a.promotes_permanent))
+            .then_with(|| a.blob_bytes.cmp(&b.blob_bytes))
+            .then_with(|| a.eid.cmp(&b.eid))
+    });
+}
+
+/// Hybrid CPU/GPU miss-admission share and dynamic eviction controller.
+///
+/// Computes `target = clamp(round(link_gbs / (link_gbs + 2.25 * R) * 20.0) / 20.0, 0.10, share_max)`
+/// where `R` is the slow EMA of CPU execution bandwidth (`cpu_bw_ema`), stepping `share` by `±0.05`
+/// toward `target`. Keeps `gpu_only: true` by default so callers that have not wired concurrent
+/// CPU expert execution remain completely safe.
+///
+/// MIT-attributed: `tandem.cpp` `src/llama-moe-cache.cpp:2286-2297, 6298-6317, 6321-6351`.
+#[derive(Debug, Clone)]
+pub struct HybridShareController {
+    /// Measured PCIe H2D link bandwidth in GB/s.
+    pub link_gbs: f64,
+    /// Slow EMA of effective CPU expert bandwidth in GB/s (`R`).
+    pub cpu_bw_ema: f64,
+    /// EMA smoothing factor applied to new CPU bandwidth samples.
+    pub ema_alpha: f64,
+    /// Current miss-admission share sent to VRAM slots (in `[0.10, share_max]`).
+    pub share: f64,
+    /// Maximum allowed miss-admission share (clamped to `[0.10, 1.0]`).
+    pub share_max: f64,
+    /// Dynamic additive eviction margin (`fr_mg`).
+    pub fr_mg: f32,
+    /// Dynamic frequency decay (`0.85` when CPU-fast, `0.70` otherwise).
+    pub decay: f32,
+    /// Safe opt-in guard: when `true`, all misses stay on GPU (`admissions_for_misses == misses`).
+    pub gpu_only: bool,
+    /// Deterministic `xorshift64` state for stochastic admission rounding.
+    pub rng_state: u64,
+}
+
+impl Default for HybridShareController {
+    fn default() -> Self {
+        Self::new(0.0, 1.0, true)
+    }
+}
+
+impl HybridShareController {
+    pub fn new(link_gbs: f64, share_max: f64, gpu_only: bool) -> Self {
+        let clamped_max = share_max.clamp(HYBRID_SHARE_MIN, 1.0);
+        let safe_link = if link_gbs.is_finite() && link_gbs > 0.0 { link_gbs } else { 0.0 };
+        let (fr_mg, decay) = dynamic_eviction_params(0.0, safe_link);
+        Self {
+            link_gbs: safe_link,
+            cpu_bw_ema: 0.0,
+            ema_alpha: 0.15,
+            share: clamped_max,
+            share_max: clamped_max,
+            fr_mg,
+            decay,
+            gpu_only,
+            rng_state: DEFAULT_ADMISSION_RNG_SEED,
+        }
+    }
+
+    /// Compute the quantized target VRAM share for `(link_gbs, cpu_bw_gbs, share_max)`.
+    #[inline]
+    pub fn target_share(link_gbs: f64, cpu_bw_gbs: f64, share_max: f64) -> f64 {
+        let max_s = share_max.clamp(HYBRID_SHARE_MIN, 1.0);
+        if !link_gbs.is_finite() || link_gbs <= 0.0 {
+            return max_s;
+        }
+        let r = if cpu_bw_gbs.is_finite() && cpu_bw_gbs > 0.0 { cpu_bw_gbs } else { 0.0 };
+        let raw = link_gbs / (link_gbs + 2.25 * r);
+        let quantized = (raw * 20.0).round() / 20.0;
+        quantized.clamp(HYBRID_SHARE_MIN, max_s)
+    }
+
+    /// Update the measured PCIe link bandwidth (GB/s) and refresh dynamic `(fr_mg, decay)`.
+    pub fn observe_link_gbs(&mut self, link_gbs: f64) {
+        if link_gbs.is_finite() && link_gbs > 0.0 {
+            self.link_gbs = link_gbs;
+            let (fr_mg, decay) = dynamic_eviction_params(self.cpu_bw_ema, self.link_gbs);
+            self.fr_mg = fr_mg;
+            self.decay = decay;
+        }
+    }
+
+    /// Record a CPU expert execution bandwidth sample (GB/s), update `cpu_bw_ema`, refresh
+    /// `(fr_mg, decay)`, and step `share` by `±0.05` toward [`Self::target_share`].
+    pub fn observe_cpu_bw(&mut self, sample_gbs: f64) {
+        if !sample_gbs.is_finite() || sample_gbs <= 0.0 {
+            return;
+        }
+        if self.cpu_bw_ema <= 0.0 {
+            self.cpu_bw_ema = sample_gbs;
+        } else {
+            let a = self.ema_alpha.clamp(0.0, 1.0);
+            self.cpu_bw_ema = (1.0 - a) * self.cpu_bw_ema + a * sample_gbs;
+        }
+        let (fr_mg, decay) = dynamic_eviction_params(self.cpu_bw_ema, self.link_gbs);
+        self.fr_mg = fr_mg;
+        self.decay = decay;
+
+        let target = Self::target_share(self.link_gbs, self.cpu_bw_ema, self.share_max);
+        let diff = target - self.share;
+        let next = if diff > HYBRID_SHARE_STEP {
+            self.share + HYBRID_SHARE_STEP
+        } else if diff < -HYBRID_SHARE_STEP {
+            self.share - HYBRID_SHARE_STEP
+        } else {
+            target
+        };
+        self.share = ((next * 20.0).round() / 20.0).clamp(HYBRID_SHARE_MIN, self.share_max);
+    }
+
+    /// Stochastically rounded number of cache misses to admit into VRAM for this step.
+    /// When `gpu_only` is `true`, always returns `misses`.
+    #[inline]
+    pub fn admissions_for_misses(&mut self, misses: usize) -> usize {
+        if self.gpu_only {
+            misses
+        } else {
+            admission_count(self.share, misses, &mut self.rng_state)
+        }
+    }
+
+    /// Apply current dynamic `(fr_mg, decay)` to a [`TieredSlotPolicy`] when hybrid mode is active.
+    #[inline]
+    pub fn apply_to_policy(&self, policy: &mut TieredSlotPolicy) {
+        if !self.gpu_only {
+            policy.decay = self.decay;
+            policy.margin = self.fr_mg;
+        }
+    }
 }
 
 /// Result of resolving one layer's routed experts against the slot tracker.
@@ -218,12 +502,19 @@ impl SlotTracker {
             last_touch: vec![0; n_experts],
             protected_until: vec![0; n_experts],
             tick: 0,
+            admission_rng: DEFAULT_ADMISSION_RNG_SEED,
             policy,
             hits: 0,
             misses: 0,
             evictions: 0,
             prefetches: 0,
         }
+    }
+
+    /// Stochastically round `share * misses` using this tracker's deterministic `xorshift64` state.
+    #[inline]
+    pub fn stochastic_admission_budget(&mut self, share: f64, misses: usize) -> usize {
+        admission_count(share, misses, &mut self.admission_rng)
     }
 
     #[inline]
@@ -302,6 +593,17 @@ impl SlotTracker {
 
     /// Resolve a set of unique routed experts for the current layer execution.
     pub fn plan_step(&mut self, unique_eids: &[usize]) -> SlotPlan {
+        self.plan_step_inner(unique_eids, None)
+    }
+
+    /// Resolve a set of unique routed experts while capping VRAM miss admissions using
+    /// stochastic rounding (`floor(share * misses) + Bernoulli(frac)`). When `policy.gpu_only`
+    /// is `true`, `share` is ignored so callers without CPU execution remain safe.
+    pub fn plan_step_with_share(&mut self, unique_eids: &[usize], share: f64) -> SlotPlan {
+        self.plan_step_inner(unique_eids, Some(share))
+    }
+
+    fn plan_step_inner(&mut self, unique_eids: &[usize], admission_share: Option<f64>) -> SlotPlan {
         self.tick += 1;
         let mut active = vec![false; self.n_experts];
         for &e in unique_eids {
@@ -340,8 +642,17 @@ impl SlotTracker {
             locked_slots[s] = true;
         }
 
+        let mut admit_remaining = match admission_share {
+            Some(share) if !self.policy.gpu_only => admission_count(share, missing.len(), &mut self.admission_rng),
+            _ => missing.len(),
+        };
+
         // Pass 2: assign slots for missing experts.
         for e in missing {
+            if !self.policy.gpu_only && admit_remaining == 0 {
+                plan.cpu_fallback.push(e);
+                continue;
+            }
             let slot = self.pick_victim_unlocked(&active, &locked_slots, true).or_else(|| {
                 if self.policy.gpu_only {
                     self.pick_victim_unlocked(&active, &locked_slots, false)
@@ -370,6 +681,7 @@ impl SlotTracker {
             self.slot_to_exp[slot] = Some(e);
             self.exp_to_slot[e] = Some(slot);
             locked_slots[slot] = true;
+            admit_remaining = admit_remaining.saturating_sub(1);
             plan.load.push((e, slot));
         }
 
@@ -525,11 +837,199 @@ impl SlotTracker {
     }
 }
 
+/// Allocation backing mode for pinned/fallback host expert slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostAllocKind {
+    Heap,
+    CudaHostAlloc,
+    MmapRegistered { mmap_base: *mut u8, mmap_len: usize },
+}
+
+/// Parse `MemAvailable` (in bytes) from Linux `/proc/meminfo` text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_mem_available_bytes(meminfo: &str) -> Option<usize> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Return `true` when host RAM has at least `len + 8 GiB` available so advising `MADV_HUGEPAGE`
+/// will not trigger aggressive `kcompactd` reclaim stalls.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn should_advise_hugepage(len: usize, mem_available: Option<usize>) -> bool {
+    const HEADROOM: usize = 8 * 1024 * 1024 * 1024;
+    mem_available.is_some_and(|avail| avail >= len.saturating_add(HEADROOM))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_mmap_pin {
+    use super::*;
+    use std::ffi::c_int;
+
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_PRIVATE: c_int = 0x02;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))]
+    const LINUX_MAP_ANONYMOUS: Option<c_int> = Some(0x20);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )))]
+    const LINUX_MAP_ANONYMOUS: Option<c_int> = None;
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))]
+    const LINUX_MADV_HUGEPAGE: Option<c_int> = Some(14);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )))]
+    const LINUX_MADV_HUGEPAGE: Option<c_int> = None;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+
+    /// Allocate a 2 MiB-aligned anonymous Linux mapping for buffers `>= 256 MiB`, conditionally
+    /// advise `MADV_HUGEPAGE` when `MemAvailable >= len + 8 GiB`, and register with CUDA via
+    /// `cuMemHostRegister_v2(..., PORTABLE | DEVICEMAP)`.
+    /// MIT-attributed: `tandem.cpp` `ggml/src/ggml-cuda/ggml-cuda.cu:2203-2258`.
+    pub(crate) fn try_alloc(len: usize) -> Option<(*mut u8, HostAllocKind)> {
+        if len < MMAP_PIN_THRESHOLD_BYTES {
+            return None;
+        }
+        let map_anon = LINUX_MAP_ANONYMOUS?;
+        let mmap_len = len.checked_add(HUGE_PAGE_BYTES)?;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Linux anonymous mmap to avoid kcompactd pinned-RAM stalls
+        let base =
+            unsafe { mmap(std::ptr::null_mut(), mmap_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | map_anon, -1, 0) };
+        if base == MAP_FAILED || base.is_null() {
+            return None;
+        }
+        let base_addr = base as usize;
+        let aligned_addr = (base_addr + HUGE_PAGE_BYTES - 1) & !(HUGE_PAGE_BYTES - 1);
+        let aligned_ptr = aligned_addr as *mut u8;
+        let reg_len = (len + PAGE_SIZE_BYTES - 1) & !(PAGE_SIZE_BYTES - 1);
+        debug_assert!(aligned_addr - base_addr + reg_len <= mmap_len);
+
+        if let Some(madv_hp) = LINUX_MADV_HUGEPAGE {
+            let mem_avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| parse_mem_available_bytes(&s));
+            if should_advise_hugepage(reg_len, mem_avail) {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — conditional MADV_HUGEPAGE on freshly mapped anon region
+                let _ = unsafe { madvise(aligned_ptr as *mut c_void, reg_len, madv_hp) };
+            }
+        }
+
+        let flags = cu::CU_MEMHOSTREGISTER_PORTABLE | cu::CU_MEMHOSTREGISTER_DEVICEMAP;
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — register 2 MiB-aligned anon mmap with CUDA driver
+        let rc = unsafe { cu::cuMemHostRegister_v2(aligned_ptr as *mut c_void, reg_len, flags) };
+        if rc != cu::CUresult::CUDA_SUCCESS {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — release anon mmap after registration failure
+            unsafe {
+                let _ = munmap(base, mmap_len);
+            }
+            return None;
+        }
+        let _ = THP_HEADROOM_BYTES;
+        Some((aligned_ptr, HostAllocKind::MmapRegistered { mmap_base: base as *mut u8, mmap_len }))
+    }
+
+    pub(crate) unsafe fn unmap(mmap_base: *mut u8, mmap_len: usize) {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — release registered anon mmap on Drop
+        let _ = munmap(mmap_base as *mut c_void, mmap_len);
+    }
+}
+
+/// Try the Linux 2 MiB-aligned `mmap` + `cuMemHostRegister_v2` fast path (`>= 256 MiB`).
+/// Returns `None` on non-Linux, buffers below [`MMAP_PIN_THRESHOLD_BYTES`], or driver error.
+pub(crate) fn try_alloc_mmap_pinned(len: usize) -> Option<(*mut u8, HostAllocKind)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_mmap_pin::try_alloc(len)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = len;
+        None
+    }
+}
+
+/// Release a host slab allocated by [`try_alloc_mmap_pinned`] or `cuMemHostAlloc`.
+///
+/// # Safety
+/// `ptr` and `kind` must come from a live allocation owned exclusively by the caller, and no
+/// in-flight GPU DMA may reference `[ptr, ptr + len)`.
+pub(crate) unsafe fn free_host_alloc(ptr: *mut u8, kind: HostAllocKind) {
+    if ptr.is_null() {
+        return;
+    }
+    match kind {
+        HostAllocKind::Heap => {}
+        HostAllocKind::CudaHostAlloc => {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host free
+            let _ = cu::cuMemFreeHost(ptr as *mut c_void);
+        }
+        HostAllocKind::MmapRegistered { mmap_base, mmap_len } => {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA unregister mmap pinned host buffer
+            let _ = cu::cuMemHostUnregister(ptr as *mut c_void);
+            #[cfg(target_os = "linux")]
+            linux_mmap_pin::unmap(mmap_base, mmap_len);
+            #[cfg(not(target_os = "linux"))]
+            let _ = (mmap_base, mmap_len);
+        }
+    }
+}
+
 /// Page-locked host buffer holding canonical `(p0, p1, p2)` bytes for zero-repack PCIe DMA.
 pub struct PinnedPlane {
     ptr: *mut u8,
     len: usize,
-    pinned: bool,
+    alloc_kind: HostAllocKind,
     fallback: Vec<u8>,
 }
 
@@ -541,41 +1041,60 @@ impl PinnedPlane {
     pub fn from_bytes(src: &[u8]) -> Self {
         let len = src.len();
         if len == 0 {
-            return Self { ptr: std::ptr::null_mut(), len: 0, pinned: false, fallback: Vec::new() };
+            return Self { ptr: std::ptr::null_mut(), len: 0, alloc_kind: HostAllocKind::Heap, fallback: Vec::new() };
         }
         if crate::driver_present() {
+            if let Some((ptr, alloc_kind)) = try_alloc_mmap_pinned(len) {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — copy into registered mmap pinned buffer
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len) };
+                return Self { ptr, len, alloc_kind, fallback: Vec::new() };
+            }
             let mut raw: *mut c_void = std::ptr::null_mut();
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host alloc/free
             let rc = unsafe { cu::cuMemHostAlloc(&mut raw, len, cu::CU_MEMHOSTALLOC_PORTABLE) };
             if rc == cu::CUresult::CUDA_SUCCESS && !raw.is_null() {
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host copy
                 unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), raw as *mut u8, len) };
-                return Self { ptr: raw as *mut u8, len, pinned: true, fallback: Vec::new() };
+                return Self {
+                    ptr: raw as *mut u8,
+                    len,
+                    alloc_kind: HostAllocKind::CudaHostAlloc,
+                    fallback: Vec::new(),
+                };
             }
         }
         let mut fallback = src.to_vec();
         let ptr = fallback.as_mut_ptr();
-        Self { ptr, len, pinned: false, fallback }
+        Self { ptr, len, alloc_kind: HostAllocKind::Heap, fallback }
     }
 
     /// Allocate a zero-initialized page-locked host buffer (falls back to `Vec<u8>` without CUDA).
     pub fn zeros(len: usize) -> Self {
         if len == 0 {
-            return Self { ptr: std::ptr::null_mut(), len: 0, pinned: false, fallback: Vec::new() };
+            return Self { ptr: std::ptr::null_mut(), len: 0, alloc_kind: HostAllocKind::Heap, fallback: Vec::new() };
         }
         if crate::driver_present() {
+            // Anonymous Linux mmap pages are already zero-filled by the kernel.
+            if let Some((ptr, alloc_kind)) = try_alloc_mmap_pinned(len) {
+                return Self { ptr, len, alloc_kind, fallback: Vec::new() };
+            }
             let mut raw: *mut c_void = std::ptr::null_mut();
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host alloc/free
             let rc = unsafe { cu::cuMemHostAlloc(&mut raw, len, cu::CU_MEMHOSTALLOC_PORTABLE) };
             if rc == cu::CUresult::CUDA_SUCCESS && !raw.is_null() {
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — zero-initialize CUDA pinned host buffer
                 unsafe { std::ptr::write_bytes(raw as *mut u8, 0, len) };
-                return Self { ptr: raw as *mut u8, len, pinned: true, fallback: Vec::new() };
+                return Self {
+                    ptr: raw as *mut u8,
+                    len,
+                    alloc_kind: HostAllocKind::CudaHostAlloc,
+                    fallback: Vec::new(),
+                };
             }
         }
         let mut fallback = vec![0u8; len];
         let ptr = fallback.as_mut_ptr();
-        Self { ptr, len, pinned: false, fallback }
+        Self { ptr, len, alloc_kind: HostAllocKind::Heap, fallback }
     }
 
     #[inline]
@@ -591,7 +1110,7 @@ impl PinnedPlane {
     #[inline]
     pub fn slice(&self, off: usize, size: usize) -> &[u8] {
         assert!(off + size <= self.len);
-        if self.pinned {
+        if self.is_pinned() {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked pinned host view
             unsafe { std::slice::from_raw_parts(self.ptr.add(off), size) }
         } else {
@@ -602,7 +1121,7 @@ impl PinnedPlane {
     #[inline]
     pub fn slice_mut(&mut self, off: usize, size: usize) -> &mut [u8] {
         assert!(off + size <= self.len);
-        if self.pinned {
+        if self.is_pinned() {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked mutable pinned host view
             unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off), size) }
         } else {
@@ -612,17 +1131,15 @@ impl PinnedPlane {
 
     #[inline]
     pub fn is_pinned(&self) -> bool {
-        self.pinned
+        !matches!(self.alloc_kind, HostAllocKind::Heap)
     }
 }
 
 impl Drop for PinnedPlane {
     fn drop(&mut self) {
-        if self.pinned && !self.ptr.is_null() {
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host free
-            unsafe {
-                let _ = cu::cuMemFreeHost(self.ptr as *mut c_void);
-            }
+        if self.is_pinned() && !self.ptr.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA pinned host free / unregister + munmap
+            unsafe { free_host_alloc(self.ptr, self.alloc_kind) };
         }
     }
 }
@@ -1359,6 +1876,12 @@ impl TieredI8Matrix {
         self.e_hi - self.e_lo
     }
 
+    /// Serialized `(p0 + p1 + p2)` size in bytes for a single expert.
+    #[inline]
+    pub fn expert_bytes(&self) -> usize {
+        self.b0 + self.b1 + self.b2
+    }
+
     /// Validate that global expert id `eid` lies in `[e_lo, e_hi)` and return its byte offset
     /// inside a sharded host plane with per-expert stride `plane_bytes`.
     #[inline]
@@ -1370,6 +1893,1256 @@ impl TieredI8Matrix {
             .checked_mul(plane_bytes)
             .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: shard offset overflow for eid={eid}"))
     }
+
+    /// Read-only view of one expert's canonical `(p0, p1, p2)` bytes in pinned host RAM.
+    ///
+    /// Returns `None` when any plane is NVMe-backed (`HostBacking::Nvme`) or when `eid` lies
+    /// outside this matrix's local shard range `[e_lo, e_hi)`, so callers cleanly route those
+    /// experts over GPU / `io_uring`.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn host_expert_planes(&self, eid: usize) -> Option<(&[u8], &[u8], Option<&[u8]>)> {
+        if eid < self.e_lo || eid >= self.e_hi {
+            return None;
+        }
+        let local = eid - self.e_lo;
+        let p0 = match &self.host_p0 {
+            HostBacking::Pinned(p) => p.slice(local.checked_mul(self.b0)?, self.b0),
+            HostBacking::Nvme(_) => return None,
+        };
+        let p1 = match &self.host_p1 {
+            HostBacking::Pinned(p) => p.slice(local.checked_mul(self.b1)?, self.b1),
+            HostBacking::Nvme(_) => return None,
+        };
+        let p2 = match (&self.host_p2, self.b2) {
+            (Some(HostBacking::Pinned(p)), b2) if b2 > 0 => Some(p.slice(local.checked_mul(b2)?, b2)),
+            (Some(HostBacking::Nvme(_)), b2) if b2 > 0 => return None,
+            _ => None,
+        };
+        Some((p0, p1, p2))
+    }
+
+    /// Compute `y[0..n_out] = W_eid * x[0..n_in]` directly over this matrix's pinned `(p0, p1, p2)`
+    /// host planes using parallel AVX2/FMA (with scalar fallback).
+    pub fn cpu_matvec_expert(&self, eid: usize, x: &[f32], y: &mut [f32]) -> Result<()> {
+        let (p0, p1, p2) = self
+            .host_expert_planes(eid)
+            .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix::cpu_matvec_expert: expert {eid} not pinned on host"))?;
+        cpu_matvec_planes(self.kind, self.n_in, self.n_out, p0, p1, p2, x, y)
+    }
+
+    /// Compute `ys[r][0..n_out] = W_eid * xs[r][0..n_in]` for multiple rows sharing `eid`,
+    /// reading `W_eid`'s `(p0, p1, p2)` host planes from DDR4 only once.
+    pub fn cpu_matvec_expert_batch(&self, eid: usize, xs: &[&[f32]], ys: &mut [&mut [f32]]) -> Result<()> {
+        let (p0, p1, p2) = self.host_expert_planes(eid).ok_or_else(|| {
+            anyhow::anyhow!("TieredI8Matrix::cpu_matvec_expert_batch: expert {eid} not pinned on host")
+        })?;
+        cpu_matvec_planes_batch(self.kind, self.n_in, self.n_out, p0, p1, p2, xs, ys)
+    }
+}
+
+// ============================================================================================
+// Wave 6E: Parallel AVX2/FMA CPU cold-expert matvec over canonical (p0, p1, p2) host planes
+// ============================================================================================
+
+/// True unless `TLLM_MOE_NO_CPU_FALLBACK` is set to a non-empty value other than `"0"`.
+/// Opt-in CPU cold-expert fallback for `UnifiedMoeLayer::Tiered` (`TLLM_MOE_CPU_FALLBACK=1`).
+/// Defaults to `false` (GPU-only) because live head-to-head A/B testing on `dsc-llmnode3`
+/// (`GLM-5.3-Flash`, 4× RTX A5000 + 2× Xeon E5-2697A v4) measured GPU-only faster at every batch
+/// (`B=1: 7.5 vs 5.5`, `B=5: 20.7 vs 13.2`, `B=32: 32.9 vs 16.6 tok/s`).
+pub fn cpu_fallback_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TLLM_MOE_NO_CPU_FALLBACK").is_ok_and(|v| v == "0")
+            || std::env::var("TLLM_MOE_CPU_FALLBACK").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Detect physical CPU core count on Linux via `/sys/devices/system/cpu/cpu*/topology`,
+/// falling back to `available_parallelism() / 2` (minimum `1`).
+pub fn detect_physical_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            let mut seen: Vec<(u32, u32)> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(rest) = s.strip_prefix("cpu") else { continue };
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let topo = entry.path().join("topology");
+                let pkg = std::fs::read_to_string(topo.join("physical_package_id"))
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok());
+                let core =
+                    std::fs::read_to_string(topo.join("core_id")).ok().and_then(|v| v.trim().parse::<u32>().ok());
+                if let (Some(p), Some(c)) = (pkg, core) {
+                    if !seen.contains(&(p, c)) {
+                        seen.push((p, c));
+                    }
+                }
+            }
+            if !seen.is_empty() {
+                return seen.len();
+            }
+        }
+    }
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+/// Thread count for CPU cold-expert matvec (`TLLM_MOE_CPU_THREADS` override, else physical cores).
+pub fn moe_cpu_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("TLLM_MOE_CPU_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(detect_physical_cores)
+            .max(1)
+    })
+}
+
+/// Number of `spin_loop()` iterations before a worker parks on its `Condvar` when idle
+/// (~50-150 us on x86_64, matching `llama.cpp`'s `ggml_threadpool` / `tandem.cpp`).
+const CPU_MOE_SPIN_ITERS: usize = 5000;
+
+#[derive(Clone, Copy)]
+struct CpuMoeJob {
+    data: *const c_void,
+    func: fn(*const c_void, usize, usize),
+    n_items: usize,
+    n_threads: usize,
+}
+
+// noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — immutable job descriptor shared strictly within one `job_gen` while caller blocks until `pending == 0`
+unsafe impl Send for CpuMoeJob {}
+// noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — immutable job descriptor shared strictly within one `job_gen` while caller blocks until `pending == 0`
+unsafe impl Sync for CpuMoeJob {}
+
+struct CpuMoePoolInner {
+    job_gen: AtomicU64,
+    job: UnsafeCell<CpuMoeJob>,
+    pending: AtomicUsize,
+    shutdown: AtomicBool,
+    park_mu: Mutex<u64>,
+    park_cv: Condvar,
+    parked: AtomicUsize,
+}
+
+// noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — `job` is written exclusively under `call_lock` before `job_gen` SeqCst store and read only after `job_gen` Acquire/SeqCst load before `pending` hits 0
+unsafe impl Send for CpuMoePoolInner {}
+// noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — `job` is written exclusively under `call_lock` before `job_gen` SeqCst store and read only after `job_gen` Acquire/SeqCst load before `pending` hits 0
+unsafe impl Sync for CpuMoePoolInner {}
+
+struct PendingGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct WaitPending<'a>(&'a AtomicUsize);
+
+impl Drop for WaitPending<'_> {
+    fn drop(&mut self) {
+        let mut spins = 0usize;
+        while self.0.load(Ordering::Acquire) != 0 {
+            if spins < CPU_MOE_SPIN_ITERS {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn cpu_moe_trampoline<F: Fn(usize, usize) + Sync>(data: *const c_void, start: usize, end: usize) {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — `data` borrows the caller's live stack closure until `WaitPending` observes `pending == 0`
+    let f = unsafe { &*(data as *const F) };
+    f(start, end);
+}
+
+fn cpu_moe_noop(_data: *const c_void, _start: usize, _end: usize) {}
+
+/// Zero-allocation persistent spinning thread pool for CPU cold-expert matvec,
+/// modeled on `llama.cpp`'s `ggml_threadpool` / `tandem.cpp`.
+///
+/// Spawns `n_threads - 1` persistent workers once (`tllm-moe-cpu-{i}`); the calling thread
+/// executes chunk `0` itself. Concurrent callers (e.g. multiple EP ranks) serialize via
+/// `call_lock` so all cores cooperatively execute each expert matrix without oversubscription.
+pub struct CpuMoePool {
+    n_threads: usize,
+    n_workers: usize,
+    call_lock: Mutex<()>,
+    inner: Arc<CpuMoePoolInner>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl CpuMoePool {
+    /// Create a new pool with up to `n_threads` total participating threads (caller + workers).
+    pub fn new(n_threads: usize) -> Self {
+        let target = n_threads.max(1);
+        let inner = Arc::new(CpuMoePoolInner {
+            job_gen: AtomicU64::new(0),
+            job: UnsafeCell::new(CpuMoeJob { data: std::ptr::null(), func: cpu_moe_noop, n_items: 0, n_threads: 1 }),
+            pending: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            park_mu: Mutex::new(0),
+            park_cv: Condvar::new(),
+            parked: AtomicUsize::new(0),
+        });
+        let mut workers = Vec::with_capacity(target.saturating_sub(1));
+        for _ in 1..target {
+            let tid = workers.len() + 1;
+            let worker_inner = Arc::clone(&inner);
+            let handle = std::thread::Builder::new().name(format!("tllm-moe-cpu-{tid}")).spawn(move || {
+                cpu_moe_worker_loop(tid, worker_inner);
+            });
+            if let Ok(h) = handle {
+                workers.push(h);
+            }
+        }
+        let n_workers = workers.len();
+        Self { n_threads: n_workers + 1, n_workers, call_lock: Mutex::new(()), inner, workers }
+    }
+
+    /// Process-wide lazily initialized pool sized to [`moe_cpu_threads`].
+    pub fn global() -> &'static Self {
+        static CPU_MOE_POOL: OnceLock<CpuMoePool> = OnceLock::new();
+        CPU_MOE_POOL.get_or_init(|| Self::new(moe_cpu_threads()))
+    }
+
+    /// Execute `f(start, end)` over disjoint contiguous subranges partitioning `0..n_items`.
+    pub fn parallel_for<F>(&self, n_items: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if n_items == 0 {
+            return;
+        }
+        let active_threads = self.n_threads.min(n_items).max(1);
+        if active_threads == 1 || self.n_workers == 0 {
+            f(0, n_items);
+            return;
+        }
+
+        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = CpuMoeJob {
+            data: (&f as *const F) as *const c_void,
+            func: cpu_moe_trampoline::<F>,
+            n_items,
+            n_threads: active_threads,
+        };
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — exclusive writer under `call_lock`, published via `job_gen` SeqCst store below
+        unsafe {
+            *self.inner.job.get() = job;
+        }
+        self.inner.pending.store(self.n_workers, Ordering::Relaxed);
+        let next_gen = self.inner.job_gen.load(Ordering::Relaxed).wrapping_add(1);
+        self.inner.job_gen.store(next_gen, Ordering::SeqCst);
+        if self.inner.parked.load(Ordering::SeqCst) > 0 {
+            let mut pg = self.inner.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            *pg = next_gen;
+            self.inner.park_cv.notify_all();
+        }
+
+        // Wait for all workers before returning (or unwinding) so `f` stays valid.
+        let _wait_guard = WaitPending(&self.inner.pending);
+        let chunk = n_items.div_ceil(active_threads);
+        f(0, chunk.min(n_items));
+    }
+}
+
+impl Drop for CpuMoePool {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _pg = self.inner.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.park_cv.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn cpu_moe_worker_loop(tid: usize, inner: Arc<CpuMoePoolInner>) {
+    let mut seen_gen = 0u64;
+    loop {
+        let mut g = inner.job_gen.load(Ordering::Acquire);
+        if g == seen_gen {
+            for _ in 0..CPU_MOE_SPIN_ITERS {
+                std::hint::spin_loop();
+                g = inner.job_gen.load(Ordering::Acquire);
+                if g != seen_gen || inner.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }
+        if g == seen_gen {
+            if inner.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let mut parked_gen = inner.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            inner.parked.fetch_add(1, Ordering::SeqCst);
+            while {
+                g = inner.job_gen.load(Ordering::SeqCst);
+                g == seen_gen && !inner.shutdown.load(Ordering::SeqCst)
+            } {
+                parked_gen = inner.park_cv.wait(parked_gen).unwrap_or_else(|e| e.into_inner());
+            }
+            inner.parked.fetch_sub(1, Ordering::SeqCst);
+            drop(parked_gen);
+            if g == seen_gen && inner.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        seen_gen = g;
+        let _pending_guard = PendingGuard(&inner.pending);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — synchronized by `job_gen` Acquire/SeqCst load above; caller waits for `pending == 0` before overwriting
+        let job = unsafe { *inner.job.get() };
+        if tid < job.n_threads {
+            let chunk = job.n_items.div_ceil(job.n_threads);
+            let start = tid * chunk;
+            if start < job.n_items {
+                let end = (start + chunk).min(job.n_items);
+                (job.func)(job.data, start, end);
+            }
+        }
+    }
+}
+
+/// CPU SwiGLU matching `ling_swiglu_f32` clamping semantics exactly:
+/// - `limit < -1e-6`: `g = g.min(-limit)`, `u = u.clamp(limit, -limit)`
+/// - `limit >  1e-6`: `g = g.clamp(-limit, limit)`, `u = u.clamp(-limit, limit)`
+/// - `gate[i] = silu(g) * u`
+#[inline]
+pub fn cpu_swiglu_inplace(gate: &mut [f32], up: &[f32], limit: f32) {
+    debug_assert_eq!(gate.len(), up.len());
+    if limit < -1e-6 {
+        let lim = -limit;
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            let gv = (*g).min(lim);
+            let uv = u.clamp(limit, lim);
+            *g = (gv / (1.0 + (-gv).exp())) * uv;
+        }
+    } else if limit > 1e-6 {
+        let lo = -limit;
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            let gv = (*g).clamp(lo, limit);
+            let uv = u.clamp(lo, limit);
+            *g = (gv / (1.0 + (-gv).exp())) * uv;
+        }
+    } else {
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            let gv = *g;
+            *g = (gv / (1.0 + (-gv).exp())) * u;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+}
+
+const IQ3XXS_LUT: [i8; 16] = [-62, -52, -44, -36, -28, -20, -12, -4, 4, 12, 20, 28, 36, 44, 52, 62];
+const IQ4NL_LUT: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+const NVFP4_LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+const IQ2_LUT: [i8; 8] = [-43, -25, -8, 8, 25, 43, 0, 0];
+const IQ1_MAG_LUT: [i8; 4] = [1, 7, 9, 0];
+const Q2_0_LUT: [i8; 4] = [-1, 0, 1, 2];
+
+#[inline]
+fn i8_ue4m3_half_cpu(x: u8) -> f32 {
+    if x == 0x7F {
+        return 0.0;
+    }
+    let u = ((x & 0x7F) as u32) << 20;
+    let is_sub = (x & 0x78) == 0;
+    let bias = if is_sub { 0x3C00_0000u32 } else { 0x3B80_0000u32 };
+    let r = f32::from_bits(u.wrapping_add(bias));
+    if is_sub {
+        r - (1.0 / 128.0)
+    } else {
+        r
+    }
+}
+
+#[inline]
+fn i8_e8m0_half_cpu(e: u8) -> f32 {
+    if e == 0 {
+        0.5 * 5.877_472e-39
+    } else {
+        f32::from_bits(((e as u32) - 1) << 23)
+    }
+}
+
+#[inline]
+fn ld_f16(bytes: &[u8], off: usize) -> f32 {
+    half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32()
+}
+
+#[inline]
+fn ld_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn ld_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+#[inline]
+fn i8tc_kind_has_min(kind: I8tcKind) -> bool {
+    matches!(kind, I8tcKind::Q4K | I8tcKind::Q5K | I8tcKind::Q2K | I8tcKind::Q5_1)
+}
+
+#[inline]
+fn i8tc_plane_min_bytes(kind: I8tcKind, n_in: usize, n_pad: usize) -> (usize, usize, usize) {
+    let kg = n_in / 32;
+    let sb = n_in / 256;
+    let nb = n_pad / 64;
+    match kind {
+        I8tcKind::Q8_0 => (kg * nb * 128 * 16, kg * nb * 8 * 16, 0),
+        I8tcKind::Q4K => (kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+        I8tcKind::Q5K => (kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, sb * nb * 16 * 16),
+        I8tcKind::Q6K => (kg * nb * (64 * 16 + 32 * 16), kg * nb * 8 * 16, sb * nb * 8 * 16),
+        I8tcKind::Q2K => (kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+        I8tcKind::Q3K => (kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
+        I8tcKind::Iq3S | I8tcKind::Iq3Xxs | I8tcKind::Iq4Xs => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+        I8tcKind::Iq2XxsQ4 | I8tcKind::Iq2Q4 => (kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+        I8tcKind::Iq1S | I8tcKind::Iq1M => (kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+        I8tcKind::Q2_0 => (kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
+        I8tcKind::Nvfp4 => (kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+        I8tcKind::Q5_0 => (kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, 0),
+        I8tcKind::Q5_1 => (kg * nb * (64 * 16 + 32 * 8), kg * nb * 16 * 16, 0),
+        I8tcKind::Q1_0 => (kg * nb * 32 * 8, (kg / 4) * nb * 8 * 16, 0),
+        I8tcKind::Q4_0 | I8tcKind::Iq4Nl => (kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+        I8tcKind::Mxfp4 => (kg * nb * 64 * 16, kg * nb * 8 * 8, 0),
+    }
+}
+
+/// Decode one `(nb, grp, kg)` tile (8 rows `j=0..8` × 32 weights split into `q_lo[16]` / `q_hi[16]`)
+/// directly from canonical `(p0, p1, p2)` bytes matching `tllm_int8_marlin.cu` bit-for-bit.
+///
+/// The effective contribution of row `j` for this K-group is:
+/// `d_lo[j] * dot(x[0..16], q_lo[j]) + d_hi[j] * dot(x[16..32], q_hi[j])`
+/// `+ m_lo[j] * sum(x[0..16]) + m_hi[j] * sum(x[16..32])`.
+#[allow(clippy::too_many_arguments)]
+fn decode_i8tc_tile_k32(
+    kind: I8tcKind,
+    p0: &[u8],
+    p1: &[u8],
+    p2: Option<&[u8]>,
+    k_grps: usize,
+    n_blks: usize,
+    nb: usize,
+    grp: usize,
+    kg: usize,
+    q_lo: &mut [[i8; 16]; 8],
+    q_hi: &mut [[i8; 16]; 8],
+    d_lo: &mut [f32; 8],
+    d_hi: &mut [f32; 8],
+    m_lo: &mut [f32; 8],
+    m_hi: &mut [f32; 8],
+) {
+    let gid = kg * n_blks + nb;
+    let sb = kg >> 3;
+    let lane_base = grp * 4;
+    let tot_g = k_grps * n_blks;
+
+    match kind {
+        I8tcKind::Q8_0 => {
+            let q_base = gid * 2048;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                for half_j in 0..4 {
+                    let off = q_base + (lane + half_j * 32) * 16;
+                    let j0 = half_j * 2;
+                    let j1 = j0 + 1;
+                    for e in 0..4 {
+                        q_lo[j0][k0 + e] = p0[off + e] as i8;
+                        q_hi[j0][k0 + e] = p0[off + 4 + e] as i8;
+                        q_lo[j1][k0 + e] = p0[off + 8 + e] as i8;
+                        q_hi[j1][k0 + e] = p0[off + 12 + e] as i8;
+                    }
+                }
+            }
+            let s_off = (gid * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p1, s_off + j * 2);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q4K => {
+            let q_base = gid * 1024;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        q_lo[j][k0 + e] = (b & 0xF) as i8;
+                        q_hi[j][k0 + e] = (b >> 4) as i8;
+                    }
+                }
+            }
+            let sm_off = (gid * 8 + grp) * 16;
+            let p2b = p2.expect("Q4K requires p2");
+            let dd_off = ((sb * n_blks + nb) * 16 + grp * 2) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p2b, dd_off + j * 2) * (p1[sm_off + j] as f32);
+                let mn = -ld_f16(p2b, dd_off + 16 + j * 2) * (p1[sm_off + 8 + j] as f32);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = mn;
+                m_hi[j] = mn;
+            }
+        }
+        I8tcKind::Q5K => {
+            let q_base = gid * 1024;
+            let h_base = tot_g * 1024 + gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                let h_off = h_base + lane * 8;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    let h8 = p0[h_off + j];
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        let hi_lo = ((h8 >> e) & 1) << 4;
+                        let hi_hi = ((h8 >> (e + 4)) & 1) << 4;
+                        q_lo[j][k0 + e] = ((b & 0xF) as u8 | hi_lo) as i8;
+                        q_hi[j][k0 + e] = ((b >> 4) as u8 | hi_hi) as i8;
+                    }
+                }
+            }
+            let sm_off = (gid * 8 + grp) * 16;
+            let p2b = p2.expect("Q5K requires p2");
+            let dd_off = ((sb * n_blks + nb) * 16 + grp * 2) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p2b, dd_off + j * 2) * (p1[sm_off + j] as f32);
+                let mn = -ld_f16(p2b, dd_off + 16 + j * 2) * (p1[sm_off + 8 + j] as f32);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = mn;
+                m_hi[j] = mn;
+            }
+        }
+        I8tcKind::Q6K => {
+            let q_base = gid * 1024;
+            let h_base = tot_g * 1024 + gid * 512;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                let h_off = h_base + lane * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    let h16 = ld_u16(p0, h_off + j * 2);
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        let ql = (b & 0xF) | ((((h16 >> (e * 2)) & 3) as u32) << 4);
+                        let qh = (b >> 4) | ((((h16 >> (8 + e * 2)) & 3) as u32) << 4);
+                        q_lo[j][k0 + e] = (ql as i32 - 32) as i8;
+                        q_hi[j][k0 + e] = (qh as i32 - 32) as i8;
+                    }
+                }
+            }
+            let sc_off = (gid * 8 + grp) * 16;
+            let p2b = p2.expect("Q6K requires p2");
+            let d_off = ((sb * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p2b, d_off + j * 2);
+                d_lo[j] = d * (p1[sc_off + j * 2] as i8 as f32);
+                d_hi[j] = d * (p1[sc_off + j * 2 + 1] as i8 as f32);
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q2K => {
+            let q_base = gid * 512;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let off = q_base + lane * 16;
+                for j in 0..8 {
+                    let qw = ld_u16(p0, off + j * 2);
+                    for e in 0..4 {
+                        q_lo[j][k0 + e] = ((qw >> (e * 2)) & 3) as i8;
+                        q_hi[j][k0 + e] = ((qw >> (8 + e * 2)) & 3) as i8;
+                    }
+                }
+            }
+            let sm_off = (gid * 8 + grp) * 16;
+            let p2b = p2.expect("Q2K requires p2");
+            let dd_off = ((sb * n_blks + nb) * 16 + grp * 2) * 16;
+            for j in 0..8 {
+                let dj = ld_f16(p2b, dd_off + j * 2);
+                let mj = ld_f16(p2b, dd_off + 16 + j * 2);
+                let sm0 = p1[sm_off + j * 2];
+                let sm1 = p1[sm_off + j * 2 + 1];
+                d_lo[j] = dj * ((sm0 & 0xF) as f32);
+                d_hi[j] = dj * ((sm1 & 0xF) as f32);
+                m_lo[j] = -mj * ((sm0 >> 4) as f32);
+                m_hi[j] = -mj * ((sm1 >> 4) as f32);
+            }
+        }
+        I8tcKind::Q3K => {
+            let q_base = gid * 512;
+            let h_base = gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let q_off = q_base + lane * 16;
+                let h_off = h_base + lane * 8;
+                for j in 0..8 {
+                    let qw = ld_u16(p0, q_off + j * 2);
+                    let hm = p1[h_off + j];
+                    for e in 0..4 {
+                        let lo = ((qw >> (e * 2)) & 3) as i8 - if ((hm >> e) & 1) == 0 { 4 } else { 0 };
+                        let hi = ((qw >> (8 + e * 2)) & 3) as i8 - if ((hm >> (e + 4)) & 1) == 0 { 4 } else { 0 };
+                        q_lo[j][k0 + e] = lo;
+                        q_hi[j][k0 + e] = hi;
+                    }
+                }
+            }
+            let p2b = p2.expect("Q3K requires p2");
+            let sc_off = (gid * 8 + grp) * 16;
+            let d_base = tot_g * 128;
+            let d_off = d_base + ((sb * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p2b, d_off + j * 2);
+                d_lo[j] = d * (p2b[sc_off + j * 2] as i8 as f32);
+                d_hi[j] = d * (p2b[sc_off + j * 2 + 1] as i8 as f32);
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Iq3S | I8tcKind::Iq3Xxs | I8tcKind::Iq4Xs => {
+            let q_base = gid * 1024;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        let n_lo = (b & 0xF) as usize;
+                        let n_hi = (b >> 4) as usize;
+                        let (vl, vh) = match kind {
+                            I8tcKind::Iq3S => {
+                                ((((n_lo << 1) + 0x71) ^ 0x80) as i8, (((n_hi << 1) + 0x71) ^ 0x80) as i8)
+                            }
+                            I8tcKind::Iq3Xxs => (IQ3XXS_LUT[n_lo], IQ3XXS_LUT[n_hi]),
+                            _ => (IQ4NL_LUT[n_lo], IQ4NL_LUT[n_hi]),
+                        };
+                        q_lo[j][k0 + e] = vl;
+                        q_hi[j][k0 + e] = vh;
+                    }
+                }
+            }
+            let sc_off = (gid * 8 + grp) * 8;
+            let p2b = p2.expect("IQ3/IQ4XS requires p2");
+            let d_off = ((sb * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p2b, d_off + j * 2) * (p1[sc_off + j] as i8 as f32);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Iq2XxsQ4 | I8tcKind::Iq2Q4 => {
+            let q_base = gid * 1024;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    for e in 0..4 {
+                        let n_lo = ((w >> (e * 4)) & 0x7) as usize;
+                        let n_hi = ((w >> (16 + e * 4)) & 0x7) as usize;
+                        q_lo[j][k0 + e] = IQ2_LUT[n_lo];
+                        q_hi[j][k0 + e] = IQ2_LUT[n_hi];
+                    }
+                }
+            }
+            let sc_off = (gid * 8 + grp) * 8;
+            let p2b = p2.expect("IQ2 Q4 requires p2");
+            let d_off = ((sb * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let dj = ld_f16(p2b, d_off + j * 2);
+                let scp = p1[sc_off + j];
+                if matches!(kind, I8tcKind::Iq2XxsQ4) {
+                    let d = dj * (scp as f32);
+                    d_lo[j] = d;
+                    d_hi[j] = d;
+                } else {
+                    d_lo[j] = dj * ((1 + 2 * (scp & 0xF)) as f32);
+                    d_hi[j] = dj * ((1 + 2 * (scp >> 4)) as f32);
+                }
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Iq1S | I8tcKind::Iq1M => {
+            let m_base = gid * 512;
+            let s_base = tot_g * 512 + gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let m_off = m_base + lane * 16;
+                let s_off = s_base + lane * 8;
+                for j in 0..8 {
+                    let mw = ld_u16(p0, m_off + j * 2);
+                    let sw = p0[s_off + j];
+                    for e in 0..4 {
+                        let m0 = IQ1_MAG_LUT[((mw >> (e * 4)) & 3) as usize];
+                        let m1 = IQ1_MAG_LUT[((mw >> (e * 4 + 2)) & 3) as usize];
+                        q_lo[j][k0 + e] = if ((sw >> e) & 1) != 0 { -m0 } else { m0 };
+                        q_hi[j][k0 + e] = if ((sw >> (e + 4)) & 1) != 0 { -m1 } else { m1 };
+                    }
+                }
+            }
+            let sc_off = (gid * 8 + grp) * 8;
+            let p2b = p2.expect("IQ1 requires p2");
+            let d_off = ((sb * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let dj = ld_f16(p2b, d_off + j * 2);
+                let scp = p1[sc_off + j];
+                if matches!(kind, I8tcKind::Iq1S) {
+                    let d = dj * ((1 + 2 * (scp & 0xF)) as f32);
+                    d_lo[j] = d;
+                    d_hi[j] = d;
+                } else {
+                    d_lo[j] = dj * ((1 + 2 * (scp & 0xF)) as f32);
+                    d_hi[j] = dj * ((1 + 2 * (scp >> 4)) as f32);
+                }
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q4_0 | I8tcKind::Iq4Nl | I8tcKind::Mxfp4 => {
+            let q_base = gid * 1024;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        let n_lo = (b & 0xF) as usize;
+                        let n_hi = (b >> 4) as usize;
+                        let (vl, vh) = match kind {
+                            I8tcKind::Q4_0 => ((n_lo as i8) - 8, (n_hi as i8) - 8),
+                            I8tcKind::Iq4Nl => (IQ4NL_LUT[n_lo], IQ4NL_LUT[n_hi]),
+                            _ => (NVFP4_LUT[n_lo], NVFP4_LUT[n_hi]),
+                        };
+                        q_lo[j][k0 + e] = vl;
+                        q_hi[j][k0 + e] = vh;
+                    }
+                }
+            }
+            if matches!(kind, I8tcKind::Mxfp4) {
+                let s_off = (gid * 8 + grp) * 8;
+                for j in 0..8 {
+                    let d = i8_e8m0_half_cpu(p1[s_off + j]);
+                    d_lo[j] = d;
+                    d_hi[j] = d;
+                    m_lo[j] = 0.0;
+                    m_hi[j] = 0.0;
+                }
+            } else {
+                let s_off = (gid * 8 + grp) * 16;
+                for j in 0..8 {
+                    let d = ld_f16(p1, s_off + j * 2);
+                    d_lo[j] = d;
+                    d_hi[j] = d;
+                    m_lo[j] = 0.0;
+                    m_hi[j] = 0.0;
+                }
+            }
+        }
+        I8tcKind::Nvfp4 => {
+            let q_base = gid * 1024;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    for e in 0..4 {
+                        let n_lo = ((w >> (e * 4)) & 0xF) as usize;
+                        let n_hi = ((w >> (16 + e * 4)) & 0xF) as usize;
+                        q_lo[j][k0 + e] = NVFP4_LUT[n_lo];
+                        q_hi[j][k0 + e] = NVFP4_LUT[n_hi];
+                    }
+                }
+            }
+            let s_off = (gid * 8 + grp) * 16;
+            for j in 0..8 {
+                d_lo[j] = i8_ue4m3_half_cpu(p1[s_off + j * 2]);
+                d_hi[j] = i8_ue4m3_half_cpu(p1[s_off + j * 2 + 1]);
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q2_0 => {
+            let q_base = gid * 512;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let off = q_base + lane * 16;
+                for j in 0..8 {
+                    let qw = ld_u16(p0, off + j * 2);
+                    for e in 0..4 {
+                        q_lo[j][k0 + e] = Q2_0_LUT[((qw >> (e * 4)) & 3) as usize];
+                        q_hi[j][k0 + e] = Q2_0_LUT[((qw >> (e * 4 + 2)) & 3) as usize];
+                    }
+                }
+            }
+            let d_off = (((kg >> 1) * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p1, d_off + j * 2);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q5_0 => {
+            let q_base = gid * 1024;
+            let h_base = tot_g * 1024 + gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                let h_off = h_base + lane * 8;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    let h8 = p0[h_off + j];
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        let ql = ((b & 0xF) as u8 | (((h8 >> e) & 1) << 4)) as i8 - 16;
+                        let qh = ((b >> 4) as u8 | (((h8 >> (e + 4)) & 1) << 4)) as i8 - 16;
+                        q_lo[j][k0 + e] = ql;
+                        q_hi[j][k0 + e] = qh;
+                    }
+                }
+            }
+            let d_off = (gid * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p1, d_off + j * 2);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+        I8tcKind::Q5_1 => {
+            let q_base = gid * 1024;
+            let h_base = tot_g * 1024 + gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let lo_off = q_base + lane * 16;
+                let hi_off = q_base + (lane + 32) * 16;
+                let h_off = h_base + lane * 8;
+                for j in 0..8 {
+                    let w = if j < 4 { ld_u32(p0, lo_off + j * 4) } else { ld_u32(p0, hi_off + (j - 4) * 4) };
+                    let h8 = p0[h_off + j];
+                    for e in 0..4 {
+                        let b = (w >> (e * 8)) & 0xFF;
+                        q_lo[j][k0 + e] = ((b & 0xF) as u8 | (((h8 >> e) & 1) << 4)) as i8;
+                        q_hi[j][k0 + e] = ((b >> 4) as u8 | (((h8 >> (e + 4)) & 1) << 4)) as i8;
+                    }
+                }
+            }
+            let dm_off = (gid * 16 + grp * 2) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p1, dm_off + j * 4);
+                let mn = ld_f16(p1, dm_off + j * 4 + 2);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = mn;
+                m_hi[j] = mn;
+            }
+        }
+        I8tcKind::Q1_0 => {
+            let q_base = gid * 256;
+            for t in 0..4 {
+                let lane = lane_base + t;
+                let k0 = t * 4;
+                let off = q_base + lane * 8;
+                for j in 0..8 {
+                    let qb = p0[off + j];
+                    for e in 0..4 {
+                        q_lo[j][k0 + e] = if ((qb >> e) & 1) != 0 { 1 } else { -1 };
+                        q_hi[j][k0 + e] = if ((qb >> (e + 4)) & 1) != 0 { 1 } else { -1 };
+                    }
+                }
+            }
+            let d_off = (((kg >> 2) * n_blks + nb) * 8 + grp) * 16;
+            for j in 0..8 {
+                let d = ld_f16(p1, d_off + j * 2);
+                d_lo[j] = d;
+                d_hi[j] = d;
+                m_lo[j] = 0.0;
+                m_hi[j] = 0.0;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dot_8rows_k32_scalar(
+    q_lo: &[[i8; 16]; 8],
+    q_hi: &[[i8; 16]; 8],
+    d_lo: &[f32; 8],
+    d_hi: &[f32; 8],
+    m_lo: &[f32; 8],
+    m_hi: &[f32; 8],
+    has_min: bool,
+    x_k: &[f32],
+    acc: &mut [f32; 8],
+) {
+    let (sum_lo, sum_hi) = if has_min {
+        let mut sl = 0.0f32;
+        let mut sh = 0.0f32;
+        for i in 0..16 {
+            sl += x_k[i];
+            sh += x_k[16 + i];
+        }
+        (sl, sh)
+    } else {
+        (0.0, 0.0)
+    };
+    for j in 0..8 {
+        let mut dl = 0.0f32;
+        let mut dh = 0.0f32;
+        for i in 0..16 {
+            dl += x_k[i] * (q_lo[j][i] as f32);
+            dh += x_k[16 + i] * (q_hi[j][i] as f32);
+        }
+        let mut v = dl * d_lo[j] + dh * d_hi[j];
+        if has_min {
+            v += m_lo[j] * sum_lo + m_hi[j] * sum_hi;
+        }
+        acc[j] += v;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_8rows_k32_avx2(
+    q_lo: &[[i8; 16]; 8],
+    q_hi: &[[i8; 16]; 8],
+    d_lo: &[f32; 8],
+    d_hi: &[f32; 8],
+    m_lo: &[f32; 8],
+    m_hi: &[f32; 8],
+    has_min: bool,
+    x_k: &[f32],
+    acc: &mut [f32; 8],
+) {
+    use std::arch::x86_64::*;
+    let xp = x_k.as_ptr();
+    let xl0 = _mm256_loadu_ps(xp);
+    let xl1 = _mm256_loadu_ps(xp.add(8));
+    let xh0 = _mm256_loadu_ps(xp.add(16));
+    let xh1 = _mm256_loadu_ps(xp.add(24));
+    let (sum_lo, sum_hi) =
+        if has_min { (hsum256_ps(_mm256_add_ps(xl0, xl1)), hsum256_ps(_mm256_add_ps(xh0, xh1))) } else { (0.0, 0.0) };
+    for j in 0..8 {
+        let qlp = q_lo[j].as_ptr();
+        let qhp = q_hi[j].as_ptr();
+        let vl0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qlp as *const __m128i)));
+        let vl1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qlp.add(8) as *const __m128i)));
+        let vh0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qhp as *const __m128i)));
+        let vh1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qhp.add(8) as *const __m128i)));
+        let dl_v = _mm256_fmadd_ps(vl1, xl1, _mm256_mul_ps(vl0, xl0));
+        let dh_v = _mm256_fmadd_ps(vh1, xh1, _mm256_mul_ps(vh0, xh0));
+        let dl = hsum256_ps(dl_v);
+        let dh = hsum256_ps(dh_v);
+        let mut v = dl * d_lo[j] + dh * d_hi[j];
+        if has_min {
+            v += m_lo[j] * sum_lo + m_hi[j] * sum_hi;
+        }
+        acc[j] += v;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_nb_grp_range(
+    kind: I8tcKind,
+    n_in: usize,
+    n_out: usize,
+    n_blks: usize,
+    p0: &[u8],
+    p1: &[u8],
+    p2: Option<&[u8]>,
+    xs: &[&[f32]],
+    nb_start: usize,
+    nb_end: usize,
+    use_avx2: bool,
+    out_ptrs: &[usize],
+) {
+    let k_grps = n_in / 32;
+    let has_min = i8tc_kind_has_min(kind);
+    let n_rows = xs.len();
+    let mut q_lo = [[0i8; 16]; 8];
+    let mut q_hi = [[0i8; 16]; 8];
+    let mut d_lo = [0.0f32; 8];
+    let mut d_hi = [0.0f32; 8];
+    let mut m_lo = [0.0f32; 8];
+    let mut m_hi = [0.0f32; 8];
+
+    if n_rows == 1 {
+        let x = xs[0];
+        let y_ptr = out_ptrs[0] as *mut f32;
+        for nb in nb_start..nb_end {
+            let n0 = nb * 64;
+            for grp in 0..8 {
+                let mut acc = [0.0f32; 8];
+                for kg in 0..k_grps {
+                    decode_i8tc_tile_k32(
+                        kind, p0, p1, p2, k_grps, n_blks, nb, grp, kg, &mut q_lo, &mut q_hi, &mut d_lo, &mut d_hi,
+                        &mut m_lo, &mut m_hi,
+                    );
+                    let x_k = &x[kg * 32..kg * 32 + 32];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: guarded by runtime AVX2+FMA feature detection; x_k.len() == 32.
+                        unsafe {
+                            dot_8rows_k32_avx2(&q_lo, &q_hi, &d_lo, &d_hi, &m_lo, &m_hi, has_min, x_k, &mut acc);
+                        }
+                        continue;
+                    }
+                    let _ = use_avx2;
+                    dot_8rows_k32_scalar(&q_lo, &q_hi, &d_lo, &d_hi, &m_lo, &m_hi, has_min, x_k, &mut acc);
+                }
+                for j in 0..8 {
+                    let row = n0 + j * 8 + grp;
+                    if row < n_out {
+                        // SAFETY: each worker owns a disjoint `[nb_start, nb_end)` range; `y.len() >= n_out`.
+                        unsafe {
+                            *y_ptr.add(row) = acc[j];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let mut accs_stack = [[0.0f32; 8]; 8];
+    let mut accs_vec = Vec::new();
+    let accs: &mut [[f32; 8]] = if n_rows <= accs_stack.len() {
+        &mut accs_stack[..n_rows]
+    } else {
+        accs_vec.resize(n_rows, [0.0f32; 8]);
+        &mut accs_vec
+    };
+
+    for nb in nb_start..nb_end {
+        let n0 = nb * 64;
+        for grp in 0..8 {
+            accs.fill([0.0f32; 8]);
+            for kg in 0..k_grps {
+                decode_i8tc_tile_k32(
+                    kind, p0, p1, p2, k_grps, n_blks, nb, grp, kg, &mut q_lo, &mut q_hi, &mut d_lo, &mut d_hi,
+                    &mut m_lo, &mut m_hi,
+                );
+                let k_off = kg * 32;
+                for (r, x) in xs.iter().enumerate() {
+                    let x_k = &x[k_off..k_off + 32];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: guarded by runtime AVX2+FMA feature detection; x_k.len() == 32.
+                        unsafe {
+                            dot_8rows_k32_avx2(&q_lo, &q_hi, &d_lo, &d_hi, &m_lo, &m_hi, has_min, x_k, &mut accs[r]);
+                        }
+                        continue;
+                    }
+                    let _ = use_avx2;
+                    dot_8rows_k32_scalar(&q_lo, &q_hi, &d_lo, &d_hi, &m_lo, &m_hi, has_min, x_k, &mut accs[r]);
+                }
+            }
+            for (r, &raw_ptr) in out_ptrs.iter().enumerate() {
+                let y_ptr = raw_ptr as *mut f32;
+                for j in 0..8 {
+                    let row = n0 + j * 8 + grp;
+                    if row < n_out {
+                        // SAFETY: each worker owns a disjoint `[nb_start, nb_end)` range, so `row`
+                        // indices written by distinct threads are strictly disjoint; `y.len() >= n_out`.
+                        unsafe {
+                            *y_ptr.add(row) = accs[r][j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-copy parallel AVX2/FMA CPU matvec over canonical `(p0, p1, p2)` host planes for a batch
+/// of input rows sharing the same weight matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_matvec_planes_batch(
+    kind: I8tcKind,
+    n_in: usize,
+    n_out: usize,
+    p0: &[u8],
+    p1: &[u8],
+    p2: Option<&[u8]>,
+    xs: &[&[f32]],
+    ys: &mut [&mut [f32]],
+) -> Result<()> {
+    if xs.len() != ys.len() {
+        bail!("cpu_matvec_planes_batch: xs/ys length mismatch ({} vs {})", xs.len(), ys.len());
+    }
+    if xs.is_empty() || n_out == 0 {
+        return Ok(());
+    }
+    if !n_in.is_multiple_of(32) {
+        bail!("cpu_matvec_planes_batch: n_in={n_in} must be a multiple of 32");
+    }
+    if matches!(
+        kind,
+        I8tcKind::Q4K
+            | I8tcKind::Q5K
+            | I8tcKind::Q6K
+            | I8tcKind::Q2K
+            | I8tcKind::Q3K
+            | I8tcKind::Iq3S
+            | I8tcKind::Iq3Xxs
+            | I8tcKind::Iq4Xs
+            | I8tcKind::Iq2XxsQ4
+            | I8tcKind::Iq2Q4
+            | I8tcKind::Iq1S
+            | I8tcKind::Iq1M
+    ) && !n_in.is_multiple_of(256)
+    {
+        bail!("cpu_matvec_planes_batch: {kind:?} requires n_in={n_in} multiple of 256");
+    }
+    if matches!(kind, I8tcKind::Q2_0) && !n_in.is_multiple_of(64) {
+        bail!("cpu_matvec_planes_batch: Q2_0 requires n_in={n_in} multiple of 64");
+    }
+    if matches!(kind, I8tcKind::Q1_0) && !n_in.is_multiple_of(128) {
+        bail!("cpu_matvec_planes_batch: Q1_0 requires n_in={n_in} multiple of 128");
+    }
+    for (r, x) in xs.iter().enumerate() {
+        if x.len() < n_in {
+            bail!("cpu_matvec_planes_batch: x[{r}].len()={} < n_in={n_in}", x.len());
+        }
+    }
+    for (r, y) in ys.iter().enumerate() {
+        if y.len() < n_out {
+            bail!("cpu_matvec_planes_batch: y[{r}].len()={} < n_out={n_out}", y.len());
+        }
+    }
+    let n_pad = n_out.div_ceil(64) * 64;
+    let n_blks = n_pad / 64;
+    let (need0, need1, need2) = i8tc_plane_min_bytes(kind, n_in, n_pad);
+    if p0.len() < need0 {
+        bail!("cpu_matvec_planes_batch: {kind:?} p0 len {} < required {need0}", p0.len());
+    }
+    if p1.len() < need1 {
+        bail!("cpu_matvec_planes_batch: {kind:?} p1 len {} < required {need1}", p1.len());
+    }
+    if need2 > 0 {
+        let p2_len = p2.map_or(0, <[u8]>::len);
+        if p2_len < need2 {
+            bail!("cpu_matvec_planes_batch: {kind:?} p2 len {p2_len} < required {need2}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let mut out_ptrs_stack = [0usize; 8];
+    let mut out_ptrs_vec = Vec::new();
+    let out_ptrs: &[usize] = if ys.len() <= out_ptrs_stack.len() {
+        for (dst, y) in out_ptrs_stack.iter_mut().zip(ys.iter_mut()) {
+            *dst = y.as_mut_ptr() as usize;
+        }
+        &out_ptrs_stack[..ys.len()]
+    } else {
+        out_ptrs_vec.extend(ys.iter_mut().map(|y| y.as_mut_ptr() as usize));
+        &out_ptrs_vec
+    };
+    if moe_cpu_threads() <= 1 || n_blks <= 1 {
+        compute_nb_grp_range(kind, n_in, n_out, n_blks, p0, p1, p2, xs, 0, n_blks, use_avx2, out_ptrs);
+        return Ok(());
+    }
+
+    CpuMoePool::global().parallel_for(n_blks, |nb_start, nb_end| {
+        compute_nb_grp_range(kind, n_in, n_out, n_blks, p0, p1, p2, xs, nb_start, nb_end, use_avx2, out_ptrs);
+    });
+    Ok(())
+}
+
+/// Zero-copy parallel AVX2/FMA CPU matvec `y[0..n_out] = W * x[0..n_in]` over canonical `(p0, p1, p2)`
+/// host planes matching `tllm_int8_marlin.cu` bit-for-bit for all 21 [`I8tcKind`] variants.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_matvec_planes(
+    kind: I8tcKind,
+    n_in: usize,
+    n_out: usize,
+    p0: &[u8],
+    p1: &[u8],
+    p2: Option<&[u8]>,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<()> {
+    let xs = [x];
+    let mut ys = [y];
+    cpu_matvec_planes_batch(kind, n_in, n_out, p0, p1, p2, &xs, &mut ys)
 }
 
 /// Unified MoE matrix: either 100% resident in VRAM or tiered with zero-repack PCIe streaming.
@@ -2691,5 +4464,763 @@ mod tests {
             let off = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0).unwrap();
             assert_eq!(hb.read_slice(off, b0).unwrap(), vec![eid as u8; b0]);
         }
+    }
+
+    #[test]
+    fn stochastic_rounding_prevents_small_share_starvation() {
+        // DeepSeek-V4.1 case: 6 misses * 0.15 share = 0.90 (< 1.0 would floor-truncate to 0 forever!).
+        let mut rng = DEFAULT_ADMISSION_RNG_SEED;
+        let trials = 2000;
+        let mut total_admitted = 0usize;
+        for _ in 0..trials {
+            let n = admission_count(0.15, 6, &mut rng);
+            assert!(n == 0 || n == 1);
+            total_admitted += n;
+        }
+        let mean = total_admitted as f64 / trials as f64;
+        assert!(mean > 0.80 && mean < 0.98, "expected mean ~0.90, got {mean:.4}");
+
+        // Deterministic replay with the same seed.
+        let mut r1 = 42u64;
+        let mut r2 = 42u64;
+        let s1: Vec<usize> = (0..32).map(|_| stochastic_round_admissions(0.37, &mut r1)).collect();
+        let s2: Vec<usize> = (0..32).map(|_| stochastic_round_admissions(0.37, &mut r2)).collect();
+        assert_eq!(s1, s2);
+
+        // Edge cases: zero, negative, NaN, and exact integers.
+        assert_eq!(stochastic_round_admissions(0.0, &mut r1), 0);
+        assert_eq!(stochastic_round_admissions(-1.5, &mut r1), 0);
+        assert_eq!(stochastic_round_admissions(f64::NAN, &mut r1), 0);
+        assert_eq!(stochastic_round_admissions(3.0, &mut r1), 3);
+
+        // SlotTracker::plan_step_with_share respects gpu_only safety override.
+        let mut tr_gpu = SlotTracker::new(8, 2, TieredSlotPolicy { gpu_only: true, ..Default::default() });
+        let p_gpu = tr_gpu.plan_step_with_share(&[0, 1], 0.0);
+        assert_eq!(p_gpu.load.len(), 2);
+        assert!(p_gpu.cpu_fallback.is_empty());
+
+        // With gpu_only: false and share: 0.0, misses go straight to cpu_fallback.
+        let mut tr_hyb = SlotTracker::new(8, 2, TieredSlotPolicy { gpu_only: false, ..Default::default() });
+        let p_hyb = tr_hyb.plan_step_with_share(&[0, 1, 2], 0.0);
+        assert!(p_hyb.load.is_empty());
+        assert_eq!(p_hyb.cpu_fallback, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn dynamic_eviction_params_scales_with_cpu_to_link_ratio() {
+        // Unprobed or slow CPU (< 1.6x link) keeps base margin 0.0 and decay 0.70.
+        assert_eq!(dynamic_eviction_params(0.0, 20.0), (0.0, 0.70));
+        assert_eq!(dynamic_eviction_params(20.0, 0.0), (0.0, 0.70));
+        assert_eq!(dynamic_eviction_params(30.0, 20.0), (0.0, 0.70)); // ratio = 1.50
+
+        // Threshold ratio = 1.6: round(1.2 * 1.6) = round(1.92) = 2.0, decay = 0.85.
+        assert_eq!(dynamic_eviction_params(16.0, 10.0), (2.0, 0.85));
+        // High ratio = 4.0: round(1.2 * 4.0) = round(4.8) = 5.0, decay = 0.85.
+        assert_eq!(dynamic_eviction_params(40.0, 10.0), (5.0, 0.85));
+        // Exact tie-floor check: max(2.0, ...) guarantees >= 2.0 above threshold.
+        assert_eq!(dynamic_eviction_params(1.61, 1.0), (2.0, 0.85));
+    }
+
+    #[test]
+    fn hybrid_share_controller_steps_quantized_and_preserves_gpu_only() {
+        // target = clamp(round(link / (link + 2.25 * R) * 20) / 20, 0.10, share_max)
+        assert!((HybridShareController::target_share(12.0, 0.0, 0.80) - 0.80).abs() < 1e-12);
+        assert!((HybridShareController::target_share(12.0, 12.0, 1.0) - 0.30).abs() < 1e-12);
+        assert!((HybridShareController::target_share(10.0, 1000.0, 1.0) - 0.10).abs() < 1e-12);
+        assert!((HybridShareController::target_share(0.0, 50.0, 0.65) - 0.65).abs() < 1e-12);
+
+        // Step down by exactly -0.05 per update while gpu_only defaults to true.
+        let mut ctrl = HybridShareController::new(10.0, 0.50, true);
+        assert!(ctrl.gpu_only);
+        assert_eq!(ctrl.admissions_for_misses(10), 10);
+        ctrl.observe_cpu_bw(40.0); // ratio = 4.0 -> fr_mg = 5.0, decay = 0.85, target = 0.10
+        assert_eq!(ctrl.fr_mg, 5.0);
+        assert_eq!(ctrl.decay, 0.85);
+        assert!((ctrl.share - 0.45).abs() < 1e-12);
+        ctrl.observe_cpu_bw(40.0);
+        assert!((ctrl.share - 0.40).abs() < 1e-12);
+        // gpu_only still keeps admissions at 100% until opted out.
+        assert_eq!(ctrl.admissions_for_misses(10), 10);
+
+        // Opting out applies dynamic (fr_mg, decay) to policy and enables stochastic admission.
+        let mut pol = TieredSlotPolicy::default();
+        ctrl.apply_to_policy(&mut pol);
+        assert_eq!(pol.decay, DEFAULT_DECAY); // untouched while gpu_only == true
+        ctrl.gpu_only = false;
+        ctrl.apply_to_policy(&mut pol);
+        assert_eq!(pol.decay, 0.85);
+        assert_eq!(pol.margin, 5.0);
+    }
+
+    #[test]
+    fn order_misses_for_fetch_prioritizes_sharing_promotion_and_small_blobs() {
+        let mut misses = vec![
+            MissFetchCandidate { eid: 10, token_count: 1, promotes_permanent: false, blob_bytes: 512 },
+            MissFetchCandidate { eid: 11, token_count: 1, promotes_permanent: false, blob_bytes: 128 },
+            MissFetchCandidate { eid: 12, token_count: 1, promotes_permanent: true, blob_bytes: 1024 },
+            MissFetchCandidate { eid: 13, token_count: 3, promotes_permanent: false, blob_bytes: 2048 },
+            MissFetchCandidate { eid: 14, token_count: 3, promotes_permanent: true, blob_bytes: 4096 },
+            MissFetchCandidate { eid: 15, token_count: 1, promotes_permanent: true, blob_bytes: 256 },
+        ];
+        order_misses_for_fetch(&mut misses);
+        let ordered: Vec<usize> = misses.iter().map(|m| m.eid).collect();
+        // (token_count=3, perm=true), (token_count=3, perm=false),
+        // (token_count=1, perm=true, bytes=256), (token_count=1, perm=true, bytes=1024),
+        // (token_count=1, perm=false, bytes=128), (token_count=1, perm=false, bytes=512).
+        assert_eq!(ordered, vec![14, 13, 15, 12, 11, 10]);
+    }
+
+    #[test]
+    fn meminfo_parser_and_hugepage_headroom_check() {
+        let sample = "MemTotal:       65536000 kB\nMemFree:        12345678 kB\nMemAvailable:   32768000 kB\n";
+        assert_eq!(parse_mem_available_bytes(sample), Some(32_768_000 * 1024));
+        assert_eq!(parse_mem_available_bytes("MemTotal: 1024 kB\n"), None);
+
+        let len = 4 * 1024 * 1024 * 1024usize; // 4 GiB
+        let gib = 1024 * 1024 * 1024usize;
+        assert!(!should_advise_hugepage(len, None));
+        assert!(!should_advise_hugepage(len, Some(11 * gib)));
+        assert!(should_advise_hugepage(len, Some(12 * gib)));
+    }
+
+    fn ref_put_f16(buf: &mut [u8], off: usize, v: f32) {
+        let b = half::f16::from_f32(v).to_le_bytes();
+        buf[off] = b[0];
+        buf[off + 1] = b[1];
+    }
+
+    fn ref_put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn ref_put_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn build_synthetic_i8tc(
+        kind: I8tcKind,
+        n_in: usize,
+        n_out: usize,
+    ) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<f32>) {
+        let n_pad = n_out.div_ceil(64) * 64;
+        let n_blks = n_pad / 64;
+        let k_grps = n_in / 32;
+        let tot_g = k_grps * n_blks;
+        let (b0, b1, b2) = i8tc_plane_min_bytes(kind, n_in, n_pad);
+        let mut p0 = vec![0u8; b0];
+        let mut p1 = vec![0u8; b1];
+        let mut p2 = (b2 > 0).then(|| vec![0u8; b2]);
+        let mut w_ref = vec![0.0f32; n_out * n_in];
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (kind as u64).wrapping_mul(0x9E37_79B9);
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for nb in 0..n_blks {
+            let n0 = nb * 64;
+            for grp in 0..8 {
+                for sb in 0..(n_in / 256) {
+                    let mut d_sb = [0.0f32; 8];
+                    let mut m_sb = [0.0f32; 8];
+                    for j in 0..8 {
+                        let row = n0 + j * 8 + grp;
+                        if row < n_out {
+                            d_sb[j] = ((next_u64() % 17) as f32 - 8.0) * 0.03125;
+                            if d_sb[j] == 0.0 {
+                                d_sb[j] = 0.0625;
+                            }
+                            m_sb[j] = ((next_u64() % 11) as f32 - 5.0) * 0.015625;
+                        }
+                    }
+                    // Write per-superblock plane if applicable.
+                    if let Some(ref mut p2b) = p2 {
+                        match kind {
+                            I8tcKind::Q4K | I8tcKind::Q5K | I8tcKind::Q2K => {
+                                let off = ((sb * n_blks + nb) * 16 + grp * 2) * 16;
+                                for j in 0..8 {
+                                    ref_put_f16(p2b, off + j * 2, d_sb[j]);
+                                    ref_put_f16(p2b, off + 16 + j * 2, m_sb[j]);
+                                }
+                            }
+                            I8tcKind::Q3K => {
+                                let off = tot_g * 128 + ((sb * n_blks + nb) * 8 + grp) * 16;
+                                for j in 0..8 {
+                                    ref_put_f16(p2b, off + j * 2, d_sb[j]);
+                                }
+                            }
+                            I8tcKind::Q6K
+                            | I8tcKind::Iq3S
+                            | I8tcKind::Iq3Xxs
+                            | I8tcKind::Iq4Xs
+                            | I8tcKind::Iq2XxsQ4
+                            | I8tcKind::Iq2Q4
+                            | I8tcKind::Iq1S
+                            | I8tcKind::Iq1M => {
+                                let off = ((sb * n_blks + nb) * 8 + grp) * 16;
+                                for j in 0..8 {
+                                    ref_put_f16(p2b, off + j * 2, d_sb[j]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    for ib in 0..8 {
+                        let kg = sb * 8 + ib;
+                        let gid = kg * n_blks + nb;
+                        let k_base = kg * 32;
+                        for j in 0..8 {
+                            let row = n0 + j * 8 + grp;
+                            let d_use = half::f16::from_f32(d_sb[j]).to_f32();
+                            let m_use = half::f16::from_f32(m_sb[j]).to_f32();
+                            match kind {
+                                I8tcKind::Q8_0 => {
+                                    let d = half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.015625).to_f32();
+                                    ref_put_f16(&mut p1, (gid * 8 + grp) * 16 + j * 2, d);
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let off = gid * 2048 + (lane + (j / 2) * 32) * 16 + (j % 2) * 8;
+                                        for e in 0..4 {
+                                            let ql = ((next_u64() % 255) as i32 - 127) as i8;
+                                            let qh = ((next_u64() % 255) as i32 - 127) as i8;
+                                            p0[off + e] = ql as u8;
+                                            p0[off + 4 + e] = qh as u8;
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = d * (ql as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] = d * (qh as f32);
+                                            }
+                                        }
+                                    }
+                                }
+                                I8tcKind::Q4K | I8tcKind::Q5K => {
+                                    let su = (next_u64() % 64) as u8;
+                                    let mu = (next_u64() % 64) as u8;
+                                    let sm_off = (gid * 8 + grp) * 16;
+                                    p1[sm_off + j] = su;
+                                    p1[sm_off + 8 + j] = mu;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let h_off = tot_g * 1024 + gid * 256 + lane * 8 + j;
+                                        let mut w = 0u32;
+                                        let mut h8 = 0u8;
+                                        for e in 0..4 {
+                                            let lo4 = (next_u64() & 0xF) as u8;
+                                            let hi4 = (next_u64() & 0xF) as u8;
+                                            w |= ((lo4 | (hi4 << 4)) as u32) << (e * 8);
+                                            let (ql, qh) = if matches!(kind, I8tcKind::Q5K) {
+                                                let bl = (next_u64() & 1) as u8;
+                                                let bh = (next_u64() & 1) as u8;
+                                                h8 |= (bl << e) | (bh << (e + 4));
+                                                ((lo4 | (bl << 4)) as f32, (hi4 | (bh << 4)) as f32)
+                                            } else {
+                                                (lo4 as f32, hi4 as f32)
+                                            };
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * (su as f32) * ql - m_use * (mu as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * (su as f32) * qh - m_use * (mu as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, w);
+                                        if matches!(kind, I8tcKind::Q5K) {
+                                            p0[h_off] = h8;
+                                        }
+                                    }
+                                }
+                                I8tcKind::Q6K => {
+                                    let sc0 = ((next_u64() % 63) as i32 - 31) as i8;
+                                    let sc1 = ((next_u64() % 63) as i32 - 31) as i8;
+                                    let sc_off = (gid * 8 + grp) * 16;
+                                    p1[sc_off + j * 2] = sc0 as u8;
+                                    p1[sc_off + j * 2 + 1] = sc1 as u8;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let h_off = tot_g * 1024 + gid * 512 + lane * 16 + j * 2;
+                                        let mut w = 0u32;
+                                        let mut h16 = 0u16;
+                                        for e in 0..4 {
+                                            let lo4 = (next_u64() & 0xF) as u8;
+                                            let hi4 = (next_u64() & 0xF) as u8;
+                                            let hl = (next_u64() & 3) as u16;
+                                            let hh = (next_u64() & 3) as u16;
+                                            w |= ((lo4 | (hi4 << 4)) as u32) << (e * 8);
+                                            h16 |= (hl << (e * 2)) | (hh << (8 + e * 2));
+                                            if row < n_out {
+                                                let ql = (lo4 as i32 | ((hl as i32) << 4)) - 32;
+                                                let qh = (hi4 as i32 | ((hh as i32) << 4)) - 32;
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * (sc0 as f32) * (ql as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * (sc1 as f32) * (qh as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, w);
+                                        ref_put_u16(&mut p0, h_off, h16);
+                                    }
+                                }
+                                I8tcKind::Q2K => {
+                                    let sm0 = (next_u64() & 0xFF) as u8;
+                                    let sm1 = (next_u64() & 0xFF) as u8;
+                                    let sm_off = (gid * 8 + grp) * 16;
+                                    p1[sm_off + j * 2] = sm0;
+                                    p1[sm_off + j * 2 + 1] = sm1;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let mut qw = 0u16;
+                                        for e in 0..4 {
+                                            let ql = (next_u64() & 3) as u16;
+                                            let qh = (next_u64() & 3) as u16;
+                                            qw |= (ql << (e * 2)) | (qh << (8 + e * 2));
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * ((sm0 & 0xF) as f32) * (ql as f32)
+                                                        - m_use * ((sm0 >> 4) as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * ((sm1 & 0xF) as f32) * (qh as f32)
+                                                        - m_use * ((sm1 >> 4) as f32);
+                                            }
+                                        }
+                                        ref_put_u16(&mut p0, gid * 512 + lane * 16 + j * 2, qw);
+                                    }
+                                }
+                                I8tcKind::Q3K => {
+                                    let sc0 = ((next_u64() % 63) as i32 - 31) as i8;
+                                    let sc1 = ((next_u64() % 63) as i32 - 31) as i8;
+                                    let p2b = p2.as_mut().unwrap();
+                                    let sc_off = (gid * 8 + grp) * 16;
+                                    p2b[sc_off + j * 2] = sc0 as u8;
+                                    p2b[sc_off + j * 2 + 1] = sc1 as u8;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let mut qw = 0u16;
+                                        let mut hm = 0u8;
+                                        for e in 0..4 {
+                                            let ql = (next_u64() & 3) as u16;
+                                            let qh = (next_u64() & 3) as u16;
+                                            let bl = (next_u64() & 1) as u8;
+                                            let bh = (next_u64() & 1) as u8;
+                                            qw |= (ql << (e * 2)) | (qh << (8 + e * 2));
+                                            hm |= (bl << e) | (bh << (e + 4));
+                                            if row < n_out {
+                                                let vl = ql as i32 - if bl == 0 { 4 } else { 0 };
+                                                let vh = qh as i32 - if bh == 0 { 4 } else { 0 };
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * (sc0 as f32) * (vl as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * (sc1 as f32) * (vh as f32);
+                                            }
+                                        }
+                                        ref_put_u16(&mut p0, gid * 512 + lane * 16 + j * 2, qw);
+                                        p1[gid * 256 + lane * 8 + j] = hm;
+                                    }
+                                }
+                                I8tcKind::Iq3S | I8tcKind::Iq3Xxs | I8tcKind::Iq4Xs => {
+                                    let sc = ((next_u64() % 31) as i32 - 15) as i8;
+                                    p1[(gid * 8 + grp) * 8 + j] = sc as u8;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let mut w = 0u32;
+                                        for e in 0..4 {
+                                            let nl = (next_u64() & 0xF) as usize;
+                                            let nh = (next_u64() & 0xF) as usize;
+                                            w |= ((nl | (nh << 4)) as u32) << (e * 8);
+                                            let (vl, vh) = match kind {
+                                                I8tcKind::Iq3S => (
+                                                    (((nl << 1) + 0x71) ^ 0x80) as i8,
+                                                    (((nh << 1) + 0x71) ^ 0x80) as i8,
+                                                ),
+                                                I8tcKind::Iq3Xxs => (IQ3XXS_LUT[nl], IQ3XXS_LUT[nh]),
+                                                _ => (IQ4NL_LUT[nl], IQ4NL_LUT[nh]),
+                                            };
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * (sc as f32) * (vl as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * (sc as f32) * (vh as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, w);
+                                    }
+                                }
+                                I8tcKind::Iq2XxsQ4 | I8tcKind::Iq2Q4 => {
+                                    let scp = if matches!(kind, I8tcKind::Iq2XxsQ4) {
+                                        (1 + 2 * (next_u64() % 16)) as u8
+                                    } else {
+                                        (((next_u64() % 16) << 4) | (next_u64() % 16)) as u8
+                                    };
+                                    p1[(gid * 8 + grp) * 8 + j] = scp;
+                                    let (sl, sh) = if matches!(kind, I8tcKind::Iq2XxsQ4) {
+                                        (scp as f32, scp as f32)
+                                    } else {
+                                        ((1 + 2 * (scp & 0xF)) as f32, (1 + 2 * (scp >> 4)) as f32)
+                                    };
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let mut lo = 0u32;
+                                        let mut hi = 0u32;
+                                        for e in 0..4 {
+                                            let nl = (next_u64() % 6) as usize;
+                                            let nh = (next_u64() % 6) as usize;
+                                            lo |= (nl as u32) << (e * 4);
+                                            hi |= (nh as u32) << (e * 4);
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] =
+                                                    d_use * sl * (IQ2_LUT[nl] as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    d_use * sh * (IQ2_LUT[nh] as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, lo | (hi << 16));
+                                    }
+                                }
+                                I8tcKind::Iq1S | I8tcKind::Iq1M => {
+                                    let s0 = (next_u64() % 8) as u8;
+                                    let s1 = if matches!(kind, I8tcKind::Iq1S) { s0 } else { (next_u64() % 8) as u8 };
+                                    p1[(gid * 8 + grp) * 8 + j] = s0 | (s1 << 4);
+                                    let sl = (1 + 2 * s0) as f32;
+                                    let sh = (1 + 2 * s1) as f32;
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let mut mw = 0u16;
+                                        let mut sw = 0u8;
+                                        for e in 0..4 {
+                                            let ml = (next_u64() % 3) as usize;
+                                            let mh = (next_u64() % 3) as usize;
+                                            let sgl = (next_u64() & 1) as u8;
+                                            let sgh = (next_u64() & 1) as u8;
+                                            mw |= ((ml as u16) << (e * 4)) | ((mh as u16) << (e * 4 + 2));
+                                            sw |= (sgl << e) | (sgh << (e + 4));
+                                            let vl = if sgl != 0 { -IQ1_MAG_LUT[ml] } else { IQ1_MAG_LUT[ml] };
+                                            let vh = if sgh != 0 { -IQ1_MAG_LUT[mh] } else { IQ1_MAG_LUT[mh] };
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = d_use * sl * (vl as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] = d_use * sh * (vh as f32);
+                                            }
+                                        }
+                                        ref_put_u16(&mut p0, gid * 512 + lane * 16 + j * 2, mw);
+                                        p0[tot_g * 512 + gid * 256 + lane * 8 + j] = sw;
+                                    }
+                                }
+                                I8tcKind::Q4_0 | I8tcKind::Iq4Nl | I8tcKind::Mxfp4 => {
+                                    let d = if matches!(kind, I8tcKind::Mxfp4) {
+                                        let e = (next_u64() % 10 + 122) as u8;
+                                        p1[(gid * 8 + grp) * 8 + j] = e;
+                                        i8_e8m0_half_cpu(e)
+                                    } else {
+                                        let dv =
+                                            half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.03125).to_f32();
+                                        ref_put_f16(&mut p1, (gid * 8 + grp) * 16 + j * 2, dv);
+                                        dv
+                                    };
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let mut w = 0u32;
+                                        for e in 0..4 {
+                                            let nl = (next_u64() & 0xF) as usize;
+                                            let nh = (next_u64() & 0xF) as usize;
+                                            w |= ((nl | (nh << 4)) as u32) << (e * 8);
+                                            let (vl, vh) = match kind {
+                                                I8tcKind::Q4_0 => ((nl as i8) - 8, (nh as i8) - 8),
+                                                I8tcKind::Iq4Nl => (IQ4NL_LUT[nl], IQ4NL_LUT[nh]),
+                                                _ => (NVFP4_LUT[nl], NVFP4_LUT[nh]),
+                                            };
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = d * (vl as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] = d * (vh as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, w);
+                                    }
+                                }
+                                I8tcKind::Nvfp4 => {
+                                    let slb = (next_u64() % 120 + 1) as u8;
+                                    let shb = (next_u64() % 120 + 1) as u8;
+                                    let s_off = (gid * 8 + grp) * 16;
+                                    p1[s_off + j * 2] = slb;
+                                    p1[s_off + j * 2 + 1] = shb;
+                                    let sl = i8_ue4m3_half_cpu(slb);
+                                    let sh = i8_ue4m3_half_cpu(shb);
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let mut lo = 0u32;
+                                        let mut hi = 0u32;
+                                        for e in 0..4 {
+                                            let nl = (next_u64() & 0xF) as usize;
+                                            let nh = (next_u64() & 0xF) as usize;
+                                            lo |= (nl as u32) << (e * 4);
+                                            hi |= (nh as u32) << (e * 4);
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = sl * (NVFP4_LUT[nl] as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    sh * (NVFP4_LUT[nh] as f32);
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, lo | (hi << 16));
+                                    }
+                                }
+                                I8tcKind::Q2_0 => {
+                                    let d_off = (((kg >> 1) * n_blks + nb) * 8 + grp) * 16 + j * 2;
+                                    let d = if (kg & 1) == 0 {
+                                        let dv = half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.0625).to_f32();
+                                        ref_put_f16(&mut p1, d_off, dv);
+                                        dv
+                                    } else {
+                                        ld_f16(&p1, d_off)
+                                    };
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let mut qw = 0u16;
+                                        for e in 0..4 {
+                                            let nl = (next_u64() & 3) as usize;
+                                            let nh = (next_u64() & 3) as usize;
+                                            qw |= ((nl as u16) << (e * 4)) | ((nh as u16) << (e * 4 + 2));
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = d * (Q2_0_LUT[nl] as f32);
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] = d * (Q2_0_LUT[nh] as f32);
+                                            }
+                                        }
+                                        ref_put_u16(&mut p0, gid * 512 + lane * 16 + j * 2, qw);
+                                    }
+                                }
+                                I8tcKind::Q5_0 | I8tcKind::Q5_1 => {
+                                    let (d, mn) = if matches!(kind, I8tcKind::Q5_0) {
+                                        let dv =
+                                            half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.03125).to_f32();
+                                        ref_put_f16(&mut p1, (gid * 8 + grp) * 16 + j * 2, dv);
+                                        (dv, 0.0f32)
+                                    } else {
+                                        let dv =
+                                            half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.03125).to_f32();
+                                        let mv = half::f16::from_f32(((next_u64() % 9) as f32 - 4.0) * 0.0625).to_f32();
+                                        let dm_off = (gid * 16 + grp * 2) * 16 + j * 4;
+                                        ref_put_f16(&mut p1, dm_off, dv);
+                                        ref_put_f16(&mut p1, dm_off + 2, mv);
+                                        (dv, mv)
+                                    };
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let q_off = gid * 1024 + (lane + (j / 4) * 32) * 16 + (j % 4) * 4;
+                                        let h_off = tot_g * 1024 + gid * 256 + lane * 8 + j;
+                                        let mut w = 0u32;
+                                        let mut h8 = 0u8;
+                                        for e in 0..4 {
+                                            let lo4 = (next_u64() & 0xF) as u8;
+                                            let hi4 = (next_u64() & 0xF) as u8;
+                                            let bl = (next_u64() & 1) as u8;
+                                            let bh = (next_u64() & 1) as u8;
+                                            w |= ((lo4 | (hi4 << 4)) as u32) << (e * 8);
+                                            h8 |= (bl << e) | (bh << (e + 4));
+                                            let (ql, qh) = if matches!(kind, I8tcKind::Q5_0) {
+                                                (
+                                                    ((lo4 | (bl << 4)) as i32 - 16) as f32,
+                                                    ((hi4 | (bh << 4)) as i32 - 16) as f32,
+                                                )
+                                            } else {
+                                                ((lo4 | (bl << 4)) as f32, (hi4 | (bh << 4)) as f32)
+                                            };
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = d * ql + mn;
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] = d * qh + mn;
+                                            }
+                                        }
+                                        ref_put_u32(&mut p0, q_off, w);
+                                        p0[h_off] = h8;
+                                    }
+                                }
+                                I8tcKind::Q1_0 => {
+                                    let d_off = (((kg >> 2) * n_blks + nb) * 8 + grp) * 16 + j * 2;
+                                    let d = if (kg & 3) == 0 {
+                                        let dv = half::f16::from_f32(((next_u64() % 9) as f32 + 1.0) * 0.0625).to_f32();
+                                        ref_put_f16(&mut p1, d_off, dv);
+                                        dv
+                                    } else {
+                                        ld_f16(&p1, d_off)
+                                    };
+                                    for t in 0..4 {
+                                        let lane = grp * 4 + t;
+                                        let mut qb = 0u8;
+                                        for e in 0..4 {
+                                            let bl = (next_u64() & 1) as u8;
+                                            let bh = (next_u64() & 1) as u8;
+                                            qb |= (bl << e) | (bh << (e + 4));
+                                            if row < n_out {
+                                                w_ref[row * n_in + k_base + t * 4 + e] = if bl != 0 { d } else { -d };
+                                                w_ref[row * n_in + k_base + 16 + t * 4 + e] =
+                                                    if bh != 0 { d } else { -d };
+                                            }
+                                        }
+                                        p0[gid * 256 + lane * 8 + j] = qb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (p0, p1, p2, w_ref)
+    }
+
+    #[test]
+    fn cpu_matvec_matches_reference_all_21_i8tc_kinds() {
+        let all_kinds = [
+            I8tcKind::Q8_0,
+            I8tcKind::Q4K,
+            I8tcKind::Iq3S,
+            I8tcKind::Iq3Xxs,
+            I8tcKind::Iq4Xs,
+            I8tcKind::Iq2XxsQ4,
+            I8tcKind::Iq2Q4,
+            I8tcKind::Q2K,
+            I8tcKind::Q3K,
+            I8tcKind::Iq1S,
+            I8tcKind::Iq1M,
+            I8tcKind::Q2_0,
+            I8tcKind::Nvfp4,
+            I8tcKind::Q5_0,
+            I8tcKind::Q1_0,
+            I8tcKind::Q5K,
+            I8tcKind::Q6K,
+            I8tcKind::Q4_0,
+            I8tcKind::Iq4Nl,
+            I8tcKind::Mxfp4,
+            I8tcKind::Q5_1,
+        ];
+        // Non-64-aligned `n_out = 70` tests partial trailing block masking; `n_in = 512` covers 2 superblocks.
+        let (n_in, n_out) = (512usize, 70usize);
+        let x0: Vec<f32> = (0..n_in).map(|i| ((i as f32 * 0.137).sin()) * 1.25).collect();
+        let x1: Vec<f32> = (0..n_in).map(|i| ((i as f32 * 0.271).cos()) * 0.85).collect();
+
+        for kind in all_kinds {
+            let (p0, p1, p2, w_ref) = build_synthetic_i8tc(kind, n_in, n_out);
+
+            // Single-row CPU matvec (AVX2/FMA on x86_64) vs f64 reference dequant dot-product.
+            let mut y_got = vec![0.0f32; n_out];
+            cpu_matvec_planes(kind, n_in, n_out, &p0, &p1, p2.as_deref(), &x0, &mut y_got).unwrap();
+
+            // Multi-row batch CPU matvec vs f64 reference.
+            let mut yb0 = vec![0.0f32; n_out];
+            let mut yb1 = vec![0.0f32; n_out];
+            let xs: [&[f32]; 2] = [&x0, &x1];
+            {
+                let mut ys: [&mut [f32]; 2] = [&mut yb0, &mut yb1];
+                cpu_matvec_planes_batch(kind, n_in, n_out, &p0, &p1, p2.as_deref(), &xs, &mut ys).unwrap();
+            }
+
+            // Forced scalar fallback vs f64 reference.
+            let mut y_scalar = vec![0.0f32; n_out];
+            let n_blks = n_out.div_ceil(64);
+            let out_ptr = [y_scalar.as_mut_ptr() as usize];
+            compute_nb_grp_range(
+                kind,
+                n_in,
+                n_out,
+                n_blks,
+                &p0,
+                &p1,
+                p2.as_deref(),
+                &[x0.as_slice()],
+                0,
+                n_blks,
+                false,
+                &out_ptr,
+            );
+
+            for row in 0..n_out {
+                let mut ref0 = 0.0f64;
+                let mut ref1 = 0.0f64;
+                let mut norm0 = 0.0f64;
+                let mut norm1 = 0.0f64;
+                for k in 0..n_in {
+                    let w = w_ref[row * n_in + k] as f64;
+                    let t0 = w * (x0[k] as f64);
+                    let t1 = w * (x1[k] as f64);
+                    ref0 += t0;
+                    ref1 += t1;
+                    norm0 += t0.abs();
+                    norm1 += t1.abs();
+                }
+                let ref0 = ref0 as f32;
+                let ref1 = ref1 as f32;
+                // Scale near-zero dot products by a tiny fraction of the L1 norm so f32 cancellation
+                // (~1e-7 * L1) doesn't masquerade as a layout error while any real bug fails loudly.
+                let denom0 = ref0.abs().max((norm0 as f32) * 1e-3).max(1e-3);
+                let denom1 = ref1.abs().max((norm1 as f32) * 1e-3).max(1e-3);
+                let err0 = (y_got[row] - ref0).abs() / denom0;
+                let err_sc = (y_scalar[row] - ref0).abs() / denom0;
+                let err_b0 = (yb0[row] - ref0).abs() / denom0;
+                let err_b1 = (yb1[row] - ref1).abs() / denom1;
+                assert!(
+                    err0 < 1e-4,
+                    "{kind:?} row={row}: cpu={got} ref={ref0} norm={norm0} rel_err={err0}",
+                    got = y_got[row]
+                );
+                assert!(err_sc < 1e-4, "{kind:?} row={row}: scalar rel_err={err_sc}");
+                assert!(err_b0 < 1e-4, "{kind:?} row={row}: batch[0] rel_err={err_b0}");
+                assert!(err_b1 < 1e-4, "{kind:?} row={row}: batch[1] rel_err={err_b1}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_swiglu_and_physical_core_detection() {
+        assert!(detect_physical_cores() >= 1);
+        assert!(moe_cpu_threads() >= 1);
+
+        let mut g_neg = vec![-10.0f32, 0.0, 10.0];
+        let u = vec![-10.0f32, 2.0, 10.0];
+        cpu_swiglu_inplace(&mut g_neg, &u, -4.0);
+        // limit=-4.0 clamps g <= 4.0 and u in [-4.0, 4.0].
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        assert!((g_neg[0] - silu(-10.0) * -4.0).abs() < 1e-5);
+        assert!((g_neg[1] - silu(0.0) * 2.0).abs() < 1e-5);
+        assert!((g_neg[2] - silu(4.0) * 4.0).abs() < 1e-5);
+
+        let mut g_unclamped = vec![10.0f32];
+        cpu_swiglu_inplace(&mut g_unclamped, &[3.0], 0.0);
+        assert!((g_unclamped[0] - silu(10.0) * 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cpu_moe_pool_parallel_for_concurrent_ranks() {
+        let pool = Arc::new(CpuMoePool::new(8));
+        // Exercise 4 concurrent caller threads (simulating 4 EP ranks) across varied sizes,
+        // including sizes smaller than `n_threads`, exact multiples, and larger than `n_threads`.
+        let sizes = [1usize, 3, 7, 8, 9, 31, 64, 137];
+        std::thread::scope(|scope| {
+            for rank in 0..4usize {
+                let pool = Arc::clone(&pool);
+                scope.spawn(move || {
+                    for iter in 0..16usize {
+                        let n_items = sizes[(rank + iter) % sizes.len()];
+                        let hits: Vec<AtomicUsize> = (0..n_items).map(|_| AtomicUsize::new(0)).collect();
+                        pool.parallel_for(n_items, |start, end| {
+                            assert!(start < end && end <= n_items, "invalid range {start}..{end} for {n_items}");
+                            for slot in &hits[start..end] {
+                                slot.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                        for (i, slot) in hits.iter().enumerate() {
+                            assert_eq!(
+                                slot.load(Ordering::Relaxed),
+                                1,
+                                "rank={rank} iter={iter} n_items={n_items} idx={i}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
     }
 }

@@ -97,6 +97,10 @@ def w_str(s):
     return struct.pack("<Q", len(b)) + b
 
 
+def kv_bool(k, v):
+    return w_str(k) + struct.pack("<IB", 7, int(bool(v)))
+
+
 def kv_u32(k, v):
     return w_str(k) + struct.pack("<II", 4, v)
 
@@ -234,6 +238,8 @@ def convert(src_dir, out_path, quant):
         kv_u32(f"{a}.conv_group_size", df["conv_group_size"]),
         kv_u32("tokenizer.ggml.mask_token_id", mask_id),
     ]
+    if cfg.get("is_causal"):
+        kvs.append(kv_bool(f"{a}.attention.causal", True))
     write_gguf(out_path, kvs, tensors)
     print(f"wrote {out_path}: {len(tensors)} tensors, quant={quant}, target_layers="
           f"{[i + 1 for i in df['target_layer_ids']]}, rope_pattern={rope}")

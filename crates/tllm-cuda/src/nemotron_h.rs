@@ -1879,6 +1879,322 @@ fn canon_repack_bytes(w: &QuantWeight) -> usize {
     0
 }
 
+struct NhDflashStats {
+    every: u64,
+    drafts: u64,
+    proposed: u64,
+    scored: u64,
+    accepted: u64,
+    draft_ms: f64,
+    verifies: u64,
+    verify_rows: u64,
+    verify_ms: f64,
+    last: HashMap<SeqId, (usize, Vec<u32>)>,
+}
+
+impl Default for NhDflashStats {
+    fn default() -> Self {
+        Self {
+            every: 0,
+            drafts: 0,
+            proposed: 0,
+            scored: 0,
+            accepted: 0,
+            draft_ms: 0.0,
+            verifies: 0,
+            verify_rows: 0,
+            verify_ms: 0.0,
+            last: HashMap::new(),
+        }
+    }
+}
+
+impl NhDflashStats {
+    fn score(&mut self, seq: SeqId, tokens: &[u32]) {
+        if let Some((at, d)) = self.last.remove(&seq) {
+            if tokens.len() > at {
+                let acc = d.iter().zip(&tokens[at..]).take_while(|(a, b)| a == b).count();
+                self.scored += d.len() as u64;
+                self.accepted += acc as u64;
+            }
+        }
+    }
+
+    fn maybe_log(&self) {
+        if self.every == 0 || self.drafts == 0 || !self.drafts.is_multiple_of(self.every) {
+            return;
+        }
+        let d = self.drafts as f64;
+        let v = self.verifies.max(1) as f64;
+        tracing::info!(
+            "nh-dflash: drafts {} proposed/draft {:.2} accepted/draft {:.2} (accept rate {:.1}%) draft {:.2} ms, verify {:.2} ms (avg {:.1} rows)",
+            self.drafts,
+            self.proposed as f64 / d,
+            self.accepted as f64 / self.scored.max(1) as f64 * (self.proposed as f64 / d),
+            100.0 * self.accepted as f64 / self.scored.max(1) as f64,
+            self.draft_ms / d,
+            self.verify_ms / v,
+            self.verify_rows as f64 / v
+        );
+    }
+}
+
+struct NhDflashHead {
+    split: usize,
+    chunk: usize,
+    lens: CudaSlice<u32>,
+    idx: CudaSlice<u32>,
+    flat: CudaSlice<u32>,
+    vals: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    spec_k: Option<crate::dflash::SpecK>,
+    pk_ids: CudaSlice<u32>,
+    pk_vals: CudaSlice<f32>,
+    idx_host: crate::dflash::PinnedHostD2h,
+    vals_host: crate::dflash::PinnedHostD2h,
+}
+
+struct NhDflash {
+    draft: crate::dflash::Dflash2Draft,
+    taps: Vec<Vec<usize>>,
+    feat_width: usize,
+    feats: CudaSlice<f32>,
+    feats_cap: usize,
+    head: NhDflashHead,
+    stats: NhDflashStats,
+}
+
+fn nh_dflash_head_mm(
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    out: &mut CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    m: usize,
+) -> Result<()> {
+    if let Some(c) = canon {
+        if c.try_matmul(k, lm_head, out, x, None, m as u32)? {
+            return Ok(());
+        }
+    }
+    lm_head.matmul(k, out, x, None, m as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nh_dflash_head_host(
+    s: &Arc<CudaStream>,
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    hb: &mut NhDflashHead,
+    vocab: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+) -> Result<Vec<Vec<(u32, f32)>>> {
+    if rows <= 1 {
+        return Ok(vec![Vec::new(); rows]);
+    }
+    let n_eff = rows - 1;
+    let n_floats = n_eff * h;
+    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+    nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let (split, chunk) = (hb.split, hb.chunk);
+    let n = n_eff * split * top_k;
+    k.dsa_topk_select_rows(
+        &mut hb.idx,
+        &hb.logits,
+        (n_eff * split) as u32,
+        chunk as u32,
+        0,
+        top_k as u32,
+        top_k as u32,
+        0,
+        Some(&hb.lens),
+    )?;
+    let idx: Vec<u32> = if hb.idx_host.is_available() {
+        hb.idx_host.copy_from_slice_async(s, &hb.idx, 0, n, 0)?;
+        s.synchronize()?;
+        // SAFETY: `s` was synchronized above before reading the pinned staging buffer.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — pinned D2H readback after synchronize
+        unsafe { hb.idx_host.slice::<u32>(0, n) }.to_vec()
+    } else {
+        s.clone_dtoh(&hb.idx.slice(0..n))?
+    };
+    let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * chunk) as u32 + t).collect();
+    s.memcpy_htod(&flat, &mut hb.flat.slice_mut(0..n))?;
+    k.embed_gather(&mut hb.vals, &hb.logits, &hb.flat, 1, n as u32)?;
+    let vals: Vec<f32> = if hb.vals_host.is_available() {
+        hb.vals_host.copy_from_slice_async(s, &hb.vals, 0, n, 0)?;
+        s.synchronize()?;
+        // SAFETY: `s` was synchronized above before reading the pinned staging buffer.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — pinned D2H readback after synchronize
+        unsafe { hb.vals_host.slice::<f32>(0, n) }.to_vec()
+    } else {
+        s.clone_dtoh(&hb.vals.slice(0..n))?
+    };
+    let mut cand: Vec<Vec<(u32, f32)>> = Vec::with_capacity(rows);
+    cand.push(Vec::new());
+    for _ in 0..n_eff {
+        cand.push(Vec::with_capacity(top_k * split));
+    }
+    for i in 0..n {
+        let cr = i / top_k;
+        let tok = (cr % split) * chunk + idx[i] as usize;
+        if tok < vocab {
+            cand[1 + cr / split].push((tok as u32, vals[i]));
+        }
+    }
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    for row in cand.iter_mut().skip(1) {
+        if row.len() > top_k {
+            row.select_nth_unstable_by(top_k - 1, cmp);
+            row.truncate(top_k);
+        }
+        row.sort_by(cmp);
+    }
+    Ok(cand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nh_dflash_head_dev(
+    s: &Arc<CudaStream>,
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    hb: &mut NhDflashHead,
+    vocab: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+    cand_ids: &mut CudaSlice<u32>,
+    cand_vals: &mut CudaSlice<f32>,
+) -> Result<Option<usize>> {
+    if rows <= 1 {
+        return Ok(None);
+    }
+    let Some(sk) = hb.spec_k.as_ref() else {
+        return Ok(None);
+    };
+    let n_eff = rows - 1;
+    let list = n_eff * top_k;
+    if cand_ids.len() < list || cand_vals.len() < list {
+        return Ok(None);
+    }
+    let n_floats = n_eff * h;
+    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+    nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let (split, chunk) = (hb.split, hb.chunk);
+    k.dsa_topk_select_rows(
+        &mut hb.idx,
+        &hb.logits,
+        (n_eff * split) as u32,
+        chunk as u32,
+        0,
+        top_k as u32,
+        top_k as u32,
+        0,
+        Some(&hb.lens),
+    )?;
+    sk.pack_topk(
+        s,
+        &mut hb.pk_ids,
+        &mut hb.pk_vals,
+        &hb.idx,
+        &hb.logits,
+        n_eff as u32,
+        split as u32,
+        chunk as u32,
+        vocab as u32,
+        top_k as u32,
+        0,
+    )?;
+    s.memcpy_dtod(&hb.pk_ids.slice(0..list), &mut cand_ids.slice_mut(0..list))?;
+    s.memcpy_dtod(&hb.pk_vals.slice(0..list), &mut cand_vals.slice_mut(0..list))?;
+    Ok(Some(1))
+}
+
+impl NhDflash {
+    fn load(
+        path: &Path,
+        ctx: &Arc<cudarc::driver::CudaContext>,
+        s: &Arc<CudaStream>,
+        cfg: &NhConfig,
+        max_rows: usize,
+    ) -> Result<Self> {
+        // `allow_graph = false`: `TpGroup::new` calls `disable_event_tracking()`.
+        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), false)?;
+        let dc = draft.config().clone();
+        ensure!(dc.hidden == cfg.hidden, "dflash hidden {} != target hidden {}", dc.hidden, cfg.hidden);
+        let nl = cfg.n_layers();
+        let mut tl = dc.target_layers.clone();
+        if let Ok(v) = std::env::var("TLLM_DFLASH_TARGET_LAYERS") {
+            let o: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if o.len() == tl.len() {
+                tl = o;
+            } else {
+                bail!("TLLM_DFLASH_TARGET_LAYERS needs {} entries, got {v:?}", tl.len());
+            }
+        }
+        if tl.iter().any(|&t| t > nl) {
+            tracing::warn!(
+                "nh-dflash target_layers {tl:?} exceed the target's {nl} layers; clamping (drafts will be poor)"
+            );
+            tl.iter_mut().for_each(|t| *t = (*t).min(nl));
+        }
+        draft.set_target_layers(tl.clone());
+        let mut taps = vec![Vec::new(); nl + 1];
+        for (slot, &t) in tl.iter().enumerate() {
+            taps[t].push(slot);
+        }
+        let feat_width = draft.feat_width();
+        let feats_cap = max_rows.clamp(1, 2048);
+        let blk = dc.block_size.max(2);
+        let top_k = dc.selector_top_k;
+        let feats = s.alloc_zeros::<f32>(feats_cap * feat_width)?;
+        let max_split = std::env::var("TLLM_DFLASH_HEAD_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 64);
+        let split =
+            (1..=max_split).rev().find(|&d| cfg.vocab.is_multiple_of(d) && cfg.vocab / d >= 4 * top_k).unwrap_or(1);
+        let chunk = cfg.vocab / split;
+        let max_n = blk * split * top_k;
+        let spec_k = if draft.has_dev_walk() && split * top_k <= 1024 { crate::dflash::SpecK::load(ctx) } else { None };
+        let head = NhDflashHead {
+            split,
+            chunk,
+            lens: s.clone_htod(&vec![chunk as u32; blk * split])?,
+            idx: s.alloc_zeros::<u32>(max_n)?,
+            flat: s.alloc_zeros::<u32>(max_n)?,
+            vals: s.alloc_zeros::<f32>(max_n)?,
+            normed: s.alloc_zeros::<f32>(blk * cfg.hidden)?,
+            logits: s.alloc_zeros::<f32>(blk * cfg.vocab)?,
+            spec_k,
+            pk_ids: s.alloc_zeros::<u32>(blk * top_k)?,
+            pk_vals: s.alloc_zeros::<f32>(blk * top_k)?,
+            idx_host: crate::dflash::PinnedHostD2h::new(ctx, max_n * 4),
+            vals_host: crate::dflash::PinnedHostD2h::new(ctx, max_n * 4),
+        };
+        let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let stats = NhDflashStats { every, ..Default::default() };
+        tracing::info!(
+            target_layers = ?tl,
+            block_size = blk,
+            causal = dc.causal,
+            dev_walk = head.spec_k.is_some(),
+            head_split = split,
+            feats_cap,
+            "Nemotron-H: DFlash2 drafter attached on rank 0"
+        );
+        Ok(Self { draft, taps, feat_width, feats, feats_cap, head, stats })
+    }
+}
+
 struct NhRank {
     rank: usize,
     world: usize,
@@ -1900,6 +2216,7 @@ struct NhRank {
     slabs: HashMap<SeqId, CudaSlice<f32>>,
     free_slabs: Vec<CudaSlice<f32>>,
     snaps: HashMap<SeqId, CudaSlice<f32>>,
+    free_snaps: Vec<CudaSlice<f32>>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
     rows_cap: Cell<usize>,
     dec_graphs: RefCell<HashMap<(usize, usize), DecGraph>>,
@@ -1922,6 +2239,8 @@ struct NhRank {
     /// Reusable output-head buffers (avoids per-token alloc + memset on `lm_rows`).
     lm_logits: RefCell<CudaSlice<f32>>,
     lm_ids: RefCell<CudaSlice<u32>>,
+    /// Optional single-rank DFlash2 drafter (rank 0 only).
+    dflash: Option<RefCell<NhDflash>>,
 }
 
 // SAFETY: `NhRank` is owned by `NemotronHBackend` and accessed either exclusively by its rank
@@ -1969,6 +2288,16 @@ impl NemotronHBackend {
     /// Sharding geometry for rank `gi`.
     pub fn shard(&self, gi: usize) -> &NhShard {
         &self.ranks[gi].shard
+    }
+
+    /// Attach a companion DFlash2 drafter on rank 0 (single-rank `SpecK` head; no TP broadcast).
+    pub fn attach_dflash(&mut self, path: &Path) -> Result<()> {
+        self.tp.ctxs[0].bind_to_thread()?;
+        let df = NhDflash::load(path, &self.tp.ctxs[0], &self.ranks[0].s, &self.cfg, self.max_rows)?;
+        self.dec_graph_states.clear();
+        self.ranks[0].dec_graphs.borrow_mut().clear();
+        self.ranks[0].dflash = Some(RefCell::new(df));
+        Ok(())
     }
 
     fn load_src(src: Src, mut cfg: NhConfig, opts: NhLoadOpts) -> Result<Self> {
@@ -2752,9 +3081,11 @@ impl NemotronHBackend {
                 slabs: HashMap::new(),
                 free_slabs: Vec::new(),
                 snaps: HashMap::new(),
+                free_snaps: Vec::new(),
                 pool: RefCell::new(HashMap::new()),
                 rows_cap: Cell::new(0),
                 dec_graphs: RefCell::new(HashMap::new()),
+                dflash: None,
             });
         }
 
@@ -2926,9 +3257,21 @@ impl NemotronHBackend {
         for (gi, r) in self.ranks.iter_mut().enumerate() {
             self.tp.ctxs[gi].bind_to_thread()?;
             let slab = &r.slabs[&seq];
-            let mut snap = r.s.alloc_zeros::<f32>(slab.len())?;
-            r.s.memcpy_dtod(slab, &mut snap)?;
-            r.snaps.insert(seq, snap);
+            let slab_len = slab.len();
+            let reuse_existing = r.snaps.get(&seq).is_some_and(|s| s.len() == slab_len);
+            if reuse_existing {
+                let snap = r.snaps.get_mut(&seq).unwrap();
+                r.s.memcpy_dtod(slab, snap)?;
+            } else {
+                let mut snap = match r.free_snaps.pop() {
+                    Some(s) if s.len() == slab_len => s,
+                    _ => r.s.alloc_zeros::<f32>(slab_len)?,
+                };
+                r.s.memcpy_dtod(slab, &mut snap)?;
+                if let Some(old) = r.snaps.insert(seq, snap) {
+                    r.free_snaps.push(old);
+                }
+            }
         }
         Ok(())
     }
@@ -2936,11 +3279,16 @@ impl NemotronHBackend {
     fn remove_seq_state(&mut self, seq: SeqId) {
         self.seq_len.remove(&seq);
         self.pending_meta.remove(&seq);
+        if let Some(df_cell) = self.ranks[0].dflash.as_ref() {
+            df_cell.borrow_mut().draft.release(seq);
+        }
         for r in &mut self.ranks {
             if let Some(slab) = r.slabs.remove(&seq) {
                 r.free_slabs.push(slab);
             }
-            r.snaps.remove(&seq);
+            if let Some(snap) = r.snaps.remove(&seq) {
+                r.free_snaps.push(snap);
+            }
         }
     }
 }
@@ -3788,6 +4136,7 @@ impl NhRank {
     }
 
     /// Embedding gather + all layers (with per-layer TP all-reduce); returns the final residual `[m, hidden]`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_layers(
         &self,
         b: &Batch,
@@ -3795,10 +4144,27 @@ impl NhRank {
         events: &TpEventBarrier,
         barrier: &std::sync::Barrier,
         in_graph: bool,
+        mut dflash_cap: Option<(&[Vec<usize>], &mut CudaSlice<f32>, usize)>,
     ) -> Result<CudaSlice<f32>> {
         let (m, h) = (b.m, self.cfg.hidden);
         let mut x = self.buf(h)?;
         self.embd.gather(&self.k, &mut x, &b.ids, m as u32)?;
+        if let Some((taps, feats, fw)) = dflash_cap.as_mut() {
+            if let Some(slots) = taps.first() {
+                for &slot in slots {
+                    self.k.strided_copy_rows(
+                        feats,
+                        &x,
+                        m as u32,
+                        h as u32,
+                        h as u32,
+                        0,
+                        *fw as u32,
+                        (slot * h) as u32,
+                    )?;
+                }
+            }
+        }
         let prof = nh_profile();
         let mut t0 = std::time::Instant::now();
         let mut acc = [0f64; 4];
@@ -3908,10 +4274,42 @@ impl NhRank {
                     m as u32,
                     h as u32,
                 )?;
+                if let Some((taps, feats, fw)) = dflash_cap.as_mut() {
+                    if let Some(slots) = taps.get(i + 1) {
+                        for &slot in slots {
+                            self.k.strided_copy_rows(
+                                feats,
+                                &x,
+                                m as u32,
+                                h as u32,
+                                h as u32,
+                                0,
+                                *fw as u32,
+                                (slot * h) as u32,
+                            )?;
+                        }
+                    }
+                }
                 normed = nn;
                 have_act = true;
             } else {
                 self.k.add_assign(&mut x, out, len_u)?;
+                if let Some((taps, feats, fw)) = dflash_cap.as_mut() {
+                    if let Some(slots) = taps.get(i + 1) {
+                        for &slot in slots {
+                            self.k.strided_copy_rows(
+                                feats,
+                                &x,
+                                m as u32,
+                                h as u32,
+                                h as u32,
+                                0,
+                                *fw as u32,
+                                (slot * h) as u32,
+                            )?;
+                        }
+                    }
+                }
                 normed = if i + 1 < n_layers { self.norm(b, &x, norm_of(&self.layers[i + 1]))? } else { self.buf(h)? };
                 have_act = false;
             }
@@ -4093,6 +4491,7 @@ impl NemotronHBackend {
         items: &[ForwardItem],
         all_rows: bool,
         record_pending: bool,
+        capture_dflash: bool,
         greedy: &[bool],
     ) -> Result<Vec<Vec<StepLogits>>> {
         if items.is_empty() {
@@ -4109,11 +4508,24 @@ impl NemotronHBackend {
         }
         self.ensure_rows(m)?;
         self.ensure_routing_scratch(m)?;
+        if capture_dflash {
+            let need_grow = self.ranks[0].dflash.as_ref().is_some_and(|c| m > c.borrow().feats_cap);
+            if need_grow {
+                self.tp.ctxs[0].bind_to_thread()?;
+                self.dec_graph_states.clear();
+                self.ranks[0].dec_graphs.borrow_mut().clear();
+                let mut df = self.ranks[0].dflash.as_ref().unwrap().borrow_mut();
+                df.feats = self.ranks[0].s.alloc_zeros::<f32>(m * df.feat_width)?;
+                df.feats_cap = m;
+            }
+        }
         for it in items {
             if !record_pending {
                 self.pending_meta.remove(&it.seq);
                 for r in &mut self.ranks {
-                    r.snaps.remove(&it.seq);
+                    if let Some(snap) = r.snaps.remove(&it.seq) {
+                        r.free_snaps.push(snap);
+                    }
                 }
             }
             self.ensure_state(it.seq, it.start_pos)?;
@@ -4129,7 +4541,8 @@ impl NemotronHBackend {
                 );
             }
         }
-        let res = self.run_group(items, all_rows, greedy);
+        let verify_t0 = record_pending.then(std::time::Instant::now);
+        let res = self.run_group(items, all_rows, capture_dflash, greedy);
         if res.is_err() {
             for it in items {
                 self.remove_seq_state(it.seq);
@@ -4138,11 +4551,23 @@ impl NemotronHBackend {
             for it in items {
                 self.seq_len.insert(it.seq, it.start_pos + it.tokens.len());
             }
+            if let (Some(t0), Some(df_cell)) = (verify_t0, self.ranks[0].dflash.as_ref()) {
+                let mut df = df_cell.borrow_mut();
+                df.stats.verifies += 1;
+                df.stats.verify_rows += m as u64;
+                df.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
         }
         res
     }
 
-    fn run_group(&mut self, items: &[ForwardItem], all_rows: bool, greedy: &[bool]) -> Result<Vec<Vec<StepLogits>>> {
+    fn run_group(
+        &mut self,
+        items: &[ForwardItem],
+        all_rows: bool,
+        capture_dflash: bool,
+        greedy: &[bool],
+    ) -> Result<Vec<Vec<StepLogits>>> {
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
         let n_items = items.len();
         let mut max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
@@ -4179,11 +4604,30 @@ impl NemotronHBackend {
         }
 
         let world = self.tp.world();
+        let has_dflash = self.ranks[0].dflash.is_some();
+        let df_segs: Vec<crate::dflash::IngestSeg> = if capture_dflash && has_dflash {
+            items
+                .iter()
+                .scan(0usize, |r0, it| {
+                    let row0 = *r0;
+                    let n = it.tokens.len();
+                    *r0 += n;
+                    Some(crate::dflash::IngestSeg { seq: it.seq, pos0: it.start_pos, row0, n })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ar_bytes_ok =
             world == 1 || (self.tp.events.spin_enabled() && m * self.cfg.hidden < TpEventBarrier::seg_min());
-        let gkey =
-            (all_decode && nh_graph_enabled() && !nh_profile() && !chunked_ssm && ar_bytes_ok && !self.has_tiered_moe)
-                .then_some((n_items, max_blocks));
+        let gkey = (all_decode
+            && nh_graph_enabled()
+            && !nh_profile()
+            && !chunked_ssm
+            && ar_bytes_ok
+            && !self.has_tiered_moe
+            && (capture_dflash || !has_dflash))
+            .then_some((n_items, max_blocks));
         let gaction = gkey.and_then(|key| match self.dec_graph_states.get(&key).copied() {
             None => Some((key, GraphAction::Warm)),
             Some(TpGraphState::Warmed) => Some((key, GraphAction::Capture)),
@@ -4213,6 +4657,7 @@ impl NemotronHBackend {
         let starts_ref = &starts;
         let lens_ref = &lens;
         let tables_ref = &tables;
+        let df_segs_ref = &df_segs;
 
         let rank_outs_res = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
@@ -4257,10 +4702,22 @@ impl NemotronHBackend {
 
             let mut dg: Option<DecGraph> = None;
             let mut x_eager: Option<CudaSlice<f32>> = None;
+            let mut df_guard = (gi == 0 && capture_dflash).then(|| r.dflash.as_ref().map(|c| c.borrow_mut())).flatten();
+            let run_with_df = |b: &Batch,
+                               in_graph: bool,
+                               df_g: &mut Option<std::cell::RefMut<'_, NhDflash>>|
+             -> Result<CudaSlice<f32>> {
+                if let Some(df) = df_g.as_deref_mut() {
+                    let NhDflash { taps, feats, feat_width, .. } = df;
+                    r.run_layers(b, ar_cells, events, &barrier, in_graph, Some((taps.as_slice(), feats, *feat_width)))
+                } else {
+                    r.run_layers(b, ar_cells, events, &barrier, in_graph, None)
+                }
+            };
             match gaction {
                 None | Some((_, GraphAction::Warm)) => {
                     let b = mk(&host)?;
-                    x_eager = Some(r.run_layers(&b, ar_cells, events, &barrier, false)?);
+                    x_eager = Some(run_with_df(&b, false, &mut df_guard)?);
                 }
                 Some((key, GraphAction::Replay)) => {
                     s.context().bind_to_thread()?;
@@ -4304,7 +4761,7 @@ impl NemotronHBackend {
                     s.synchronize()?;
                     let cap_res = (|| -> Result<(CudaSlice<f32>, CudaGraph)> {
                         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-                        let rec = r.run_layers(&b, ar_cells, events, &barrier, true);
+                        let rec = run_with_df(&b, true, &mut df_guard);
                         let cap = s.end_capture(sys::CUgraphInstantiate_flags(0));
                         match (rec, cap) {
                             (Ok(xg), Ok(Some(gr))) => Ok((xg, gr)),
@@ -4339,10 +4796,19 @@ impl NemotronHBackend {
                         if let Ok((xg, _)) = cap_res {
                             r.give(xg);
                         }
-                        x_eager = Some(r.run_layers(&b, ar_cells, events, &barrier, false)?);
+                        x_eager = Some(run_with_df(&b, false, &mut df_guard)?);
                     }
                 }
             }
+            // Ingest captured target features on rank 0 outside the CUDA graph capture.
+            // `Dflash2Draft::ingest` uses its zero-alloc workspace for `m <= 2048` and handles larger `m` directly.
+            if let Some(df) = df_guard.as_deref_mut() {
+                if !df_segs_ref.is_empty() {
+                    let NhDflash { draft, feats, .. } = df;
+                    draft.ingest(feats, m, df_segs_ref)?;
+                }
+            }
+            drop(df_guard);
 
             let mut out = Vec::new();
             if gi == 0 {
@@ -4459,6 +4925,48 @@ impl Backend for NemotronHBackend {
         true
     }
 
+    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let Some(df_cell) = self.ranks[0].dflash.as_ref() else {
+            return Ok(vec![]);
+        };
+        let Some(&anchor) = tokens.last() else {
+            return Ok(vec![]);
+        };
+        if max_draft == 0 {
+            return Ok(vec![]);
+        }
+        self.tp.ctxs[0].bind_to_thread()?;
+        let mut df = df_cell.borrow_mut();
+        df.stats.score(seq, tokens);
+        let t0 = std::time::Instant::now();
+        let (h, vocab) = (self.cfg.hidden, self.cfg.vocab);
+        let r0 = &self.ranks[0];
+        let (s, k, canon, embd) = (&r0.s, &r0.k, r0.canon.as_ref(), &r0.embd);
+        let lm_head = r0.lm_head.as_ref().unwrap_or(&r0.embd);
+        let NhDflash { draft, head: hbuf, stats, .. } = &mut *df;
+        let shared = RefCell::new(hbuf);
+        // `ws.normed` from `Dflash2Draft` is already normalized by the drafter's `output_norm`.
+        let mut head = |normed: &CudaSlice<f32>, rows: usize, top_k: usize| {
+            let mut hb = shared.borrow_mut();
+            nh_dflash_head_host(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k)
+        };
+        let mut head_dev =
+            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
+                let mut hb = shared.borrow_mut();
+                nh_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k, ci, cv)
+            };
+        let (out, _steady) =
+            draft.draft_dev_tracked(seq, anchor, tokens.len() - 1, max_draft, embd, &mut head, Some(&mut head_dev))?;
+        if !out.is_empty() {
+            stats.drafts += 1;
+            stats.proposed += out.len() as u64;
+            stats.draft_ms += t0.elapsed().as_secs_f64() * 1e3;
+            stats.last.insert(seq, (tokens.len(), out.clone()));
+            stats.maybe_log();
+        }
+        Ok(out)
+    }
+
     fn verify_draft(
         &mut self,
         seq: SeqId,
@@ -4474,7 +4982,7 @@ impl Backend for NemotronHBackend {
             need_logits: true,
             embed_overrides: vec![],
         };
-        let rows = self.forward_group(&[it], true, true, &[])?.pop().unwrap_or_default();
+        let rows = self.forward_group(&[it], true, true, true, &[])?.pop().unwrap_or_default();
         Ok(rows.into_iter().map(full).collect())
     }
 
@@ -4487,7 +4995,7 @@ impl Backend for NemotronHBackend {
                 it
             })
             .collect();
-        self.forward_group(&items, true, true, &[])
+        self.forward_group(&items, true, true, true, &[])
     }
 
     fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
@@ -4533,7 +5041,7 @@ impl NemotronHBackend {
         for g in &groups {
             let greedy: Vec<bool> =
                 (0..g.len()).map(|j| fast_greedy.get(owner[piece + j]).copied().unwrap_or(false)).collect();
-            let res = self.forward_group(g, false, false, &greedy)?;
+            let res = self.forward_group(g, false, false, true, &greedy)?;
             for r in res {
                 if let Some(row) = r.into_iter().next() {
                     per_item[owner[piece]] = Some(row);
@@ -4553,16 +5061,23 @@ impl NemotronHBackend {
     /// pre-verify snapshot and replay the accepted prefix. (K/V rows past `new_computed_len` are
     /// overwritten later.)
     fn truncate(&mut self, seq: SeqId, new_computed_len: usize) {
+        if let Some(df_cell) = self.ranks[0].dflash.as_ref() {
+            df_cell.borrow_mut().draft.truncate(seq, new_computed_len);
+        }
         let Some(p) = self.pending_meta.remove(&seq) else {
             for r in &mut self.ranks {
-                r.snaps.remove(&seq);
+                if let Some(snap) = r.snaps.remove(&seq) {
+                    r.free_snaps.push(snap);
+                }
             }
             return;
         };
         let full_end = p.start_pos + p.tokens.len();
         if new_computed_len >= full_end {
             for r in &mut self.ranks {
-                r.snaps.remove(&seq);
+                if let Some(snap) = r.snaps.remove(&seq) {
+                    r.free_snaps.push(snap);
+                }
             }
             return;
         }
@@ -4574,6 +5089,7 @@ impl NemotronHBackend {
                 continue;
             };
             if self.tp.ctxs[gi].bind_to_thread().is_err() {
+                r.free_snaps.push(snap);
                 restored = false;
                 continue;
             }
@@ -4586,6 +5102,7 @@ impl NemotronHBackend {
                 }
                 None => restored = false,
             }
+            r.free_snaps.push(snap);
         }
         if !restored {
             self.remove_seq_state(seq);
@@ -4601,7 +5118,7 @@ impl NemotronHBackend {
                 need_logits: false,
                 embed_overrides: vec![],
             };
-            if let Err(e) = self.forward_group(&[it], false, false, &[]) {
+            if let Err(e) = self.forward_group(&[it], false, false, false, &[]) {
                 tracing::warn!(seq, "Nemotron-H rollback replay failed: {e:#}");
             }
         }

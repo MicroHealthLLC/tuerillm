@@ -828,9 +828,11 @@ impl W4MarlinKernels {
         }
     }
 
-    /// Wave-balanced default split-K for `TLLM-INT8` (`sk=8` for `m<=16`, `sk=4` for `m<=32`).
-    pub fn default_split_k_i8tc(m: usize, n_in: usize, _n_out: usize) -> usize {
-        if m > 32 || n_in < 1024 {
+    /// Wave-balanced default split-K for `TLLM-INT8` (`sk=1` when `n_out >= 32768` already
+    /// saturates the GPU with >=512 CTAs, avoiding `memset_zeros` + `atomicAdd` over huge logits;
+    /// else `sk=8` for `m<=16`, `sk=4` for `m<=32`).
+    pub fn default_split_k_i8tc(m: usize, n_in: usize, n_out: usize) -> usize {
+        if m > 32 || n_in < 1024 || n_out >= 32768 {
             1
         } else if m <= 16 {
             8

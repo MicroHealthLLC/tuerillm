@@ -984,6 +984,468 @@ pub struct Q4LoadOpts {
     pub kv_block_size: usize,
     pub max_context: usize,
     pub max_rows: usize,
+    pub draft_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Q4DflashTap {
+    Mixed,
+    Mean,
+    Head,
+}
+
+impl Q4DflashTap {
+    fn from_env() -> Self {
+        match std::env::var("TLLM_Q4_DFLASH_TAP").ok().as_deref().map(str::trim) {
+            Some("mean") | Some("MEAN") => Self::Mean,
+            Some("head") | Some("HEAD") => Self::Head,
+            Some("mixed") | Some("MIXED") | None | Some("") => Self::Mixed,
+            Some(other) => {
+                tracing::warn!(mode = other, "unknown TLLM_Q4_DFLASH_TAP; defaulting to 'mixed'");
+                Self::Mixed
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Q4DflashStats {
+    every: u64,
+    drafts: u64,
+    proposed: u64,
+    scored: u64,
+    accepted: u64,
+    draft_ms: f64,
+    verifies: u64,
+    verify_rows: u64,
+    verify_ms: f64,
+    last: HashMap<SeqId, (usize, Vec<u32>)>,
+}
+
+impl Q4DflashStats {
+    fn score(&mut self, seq: SeqId, tokens: &[u32]) {
+        if let Some((at, d)) = self.last.remove(&seq) {
+            if tokens.len() > at {
+                let acc = d.iter().zip(&tokens[at..]).take_while(|(a, b)| a == b).count();
+                self.scored += d.len() as u64;
+                self.accepted += acc as u64;
+            }
+        }
+    }
+
+    fn maybe_log(&self) {
+        if self.every == 0 || self.drafts == 0 || !self.drafts.is_multiple_of(self.every) {
+            return;
+        }
+        let d = self.drafts as f64;
+        let v = self.verifies.max(1) as f64;
+        tracing::info!(
+            "q4-dflash: drafts {} proposed/draft {:.2} accepted/draft {:.2} (accept rate {:.1}%) draft {:.2} ms, verify {:.2} ms (avg {:.1} rows)",
+            self.drafts,
+            self.proposed as f64 / d,
+            self.accepted as f64 / self.scored.max(1) as f64 * (self.proposed as f64 / d),
+            100.0 * self.accepted as f64 / self.scored.max(1) as f64,
+            self.draft_ms / d,
+            self.verify_ms / v,
+            self.verify_rows as f64 / v
+        );
+    }
+}
+
+struct Q4DflashHead {
+    split: usize,
+    chunk: usize,
+    lens: CudaSlice<u32>,
+    idx: CudaSlice<u32>,
+    flat: CudaSlice<u32>,
+    vals: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    arg_out: CudaSlice<u32>,
+    spec_k: Option<crate::dflash::SpecK>,
+    pk_ids: CudaSlice<u32>,
+    pk_vals: CudaSlice<f32>,
+    idx_host: crate::dflash::PinnedHostD2h,
+    vals_host: crate::dflash::PinnedHostD2h,
+}
+
+struct Q4DflashRollback {
+    block_size: usize,
+    gdn_s: Vec<CudaSlice<f32>>,
+    gdn_conv: Vec<CudaSlice<f32>>,
+    ple_hist: Option<CudaSlice<f32>>,
+    ple_prev: Vec<u32>,
+    conv_out: Vec<CudaSlice<f32>>,
+    big_conv: Vec<CudaSlice<f32>>,
+    ba: Vec<CudaSlice<f32>>,
+    ple_normed: Option<CudaSlice<f32>>,
+    verify_toks: Vec<u32>,
+    pending: Option<(SeqId, usize, usize)>,
+}
+
+struct Q4Dflash {
+    draft: crate::dflash::Dflash2Draft,
+    token_embd_gpu: QuantWeight,
+    taps: Vec<Vec<usize>>,
+    tap_mode: Q4DflashTap,
+    tap_acc: Option<CudaSlice<f32>>,
+    tap_part: Option<CudaSlice<f32>>,
+    feat_width: usize,
+    feats: CudaSlice<f32>,
+    feats_cap: usize,
+    head: Q4DflashHead,
+    rb: Q4DflashRollback,
+    stats: Q4DflashStats,
+}
+
+fn supports_embed_gather(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::FP8E4M3
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q8_0
+            | GgmlType::Q8_1
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q8K
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ1S
+            | GgmlType::IQ4NL
+            | GgmlType::IQ3S
+            | GgmlType::IQ2S
+            | GgmlType::IQ4XS
+            | GgmlType::IQ1M
+            | GgmlType::TQ1_0
+            | GgmlType::TQ2_0
+            | GgmlType::MXFP4
+            | GgmlType::Q1_0
+            | GgmlType::Q2_0
+            | GgmlType::NVFP4
+    )
+}
+
+fn q4_dflash_head_mm(
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    out: &mut CudaSlice<f32>,
+    x: &CudaSlice<f32>,
+    m: usize,
+) -> Result<()> {
+    if let Some(c) = canon {
+        if c.try_matmul(k, lm_head, out, x, None, m as u32)? {
+            return Ok(());
+        }
+    }
+    lm_head.matmul(k, out, x, None, m as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q4_dflash_head_host(
+    s: &Arc<CudaStream>,
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    hb: &mut Q4DflashHead,
+    vocab: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+) -> Result<Vec<Vec<(u32, f32)>>> {
+    if rows <= 1 {
+        return Ok(vec![Vec::new(); rows]);
+    }
+    let n_eff = rows - 1;
+    let n_floats = n_eff * h;
+    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let (split, chunk) = (hb.split, hb.chunk);
+    let n = n_eff * split * top_k;
+    k.dsa_topk_select_rows(
+        &mut hb.idx,
+        &hb.logits,
+        (n_eff * split) as u32,
+        chunk as u32,
+        0,
+        top_k as u32,
+        top_k as u32,
+        0,
+        Some(&hb.lens),
+    )?;
+    let idx: Vec<u32> = if hb.idx_host.is_available() {
+        hb.idx_host.copy_from_slice_async(s, &hb.idx, 0, n, 0)?;
+        s.synchronize()?;
+        // SAFETY: `s` was synchronized above before reading the pinned staging buffer.
+        unsafe { hb.idx_host.slice::<u32>(0, n) }.to_vec()
+    } else {
+        s.clone_dtoh(&hb.idx.slice(0..n))?
+    };
+    let flat: Vec<u32> = idx.iter().enumerate().map(|(i, &t)| ((i / top_k) * chunk) as u32 + t).collect();
+    s.memcpy_htod(&flat, &mut hb.flat.slice_mut(0..n))?;
+    k.embed_gather(&mut hb.vals, &hb.logits, &hb.flat, 1, n as u32)?;
+    let vals: Vec<f32> = if hb.vals_host.is_available() {
+        hb.vals_host.copy_from_slice_async(s, &hb.vals, 0, n, 0)?;
+        s.synchronize()?;
+        // SAFETY: `s` was synchronized above before reading the pinned staging buffer.
+        unsafe { hb.vals_host.slice::<f32>(0, n) }.to_vec()
+    } else {
+        s.clone_dtoh(&hb.vals.slice(0..n))?
+    };
+    let mut cand: Vec<Vec<(u32, f32)>> = Vec::with_capacity(rows);
+    cand.push(Vec::new());
+    for _ in 0..n_eff {
+        cand.push(Vec::with_capacity(top_k * split));
+    }
+    for i in 0..n {
+        let cr = i / top_k;
+        let tok = (cr % split) * chunk + idx[i] as usize;
+        if tok < vocab {
+            cand[1 + cr / split].push((tok as u32, vals[i]));
+        }
+    }
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    for row in cand.iter_mut().skip(1) {
+        if row.len() > top_k {
+            row.select_nth_unstable_by(top_k - 1, cmp);
+            row.truncate(top_k);
+        }
+        row.sort_by(cmp);
+    }
+    Ok(cand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q4_dflash_head_dev(
+    s: &Arc<CudaStream>,
+    k: &Kernels,
+    canon: Option<&crate::w4_marlin::CanonicalLinear>,
+    lm_head: &QuantWeight,
+    hb: &mut Q4DflashHead,
+    vocab: usize,
+    h: usize,
+    normed: &CudaSlice<f32>,
+    rows: usize,
+    top_k: usize,
+    cand_ids: &mut CudaSlice<u32>,
+    cand_vals: &mut CudaSlice<f32>,
+) -> Result<Option<usize>> {
+    if rows <= 1 {
+        return Ok(None);
+    }
+    let Some(sk) = hb.spec_k.as_ref() else {
+        return Ok(None);
+    };
+    let n_eff = rows - 1;
+    let list = n_eff * top_k;
+    if cand_ids.len() < list || cand_vals.len() < list {
+        return Ok(None);
+    }
+    let n_floats = n_eff * h;
+    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let (split, chunk) = (hb.split, hb.chunk);
+    k.dsa_topk_select_rows(
+        &mut hb.idx,
+        &hb.logits,
+        (n_eff * split) as u32,
+        chunk as u32,
+        0,
+        top_k as u32,
+        top_k as u32,
+        0,
+        Some(&hb.lens),
+    )?;
+    sk.pack_topk(
+        s,
+        &mut hb.pk_ids,
+        &mut hb.pk_vals,
+        &hb.idx,
+        &hb.logits,
+        n_eff as u32,
+        split as u32,
+        chunk as u32,
+        vocab as u32,
+        top_k as u32,
+        0,
+    )?;
+    s.memcpy_dtod(&hb.pk_ids.slice(0..list), &mut cand_ids.slice_mut(0..list))?;
+    s.memcpy_dtod(&hb.pk_vals.slice(0..list), &mut cand_vals.slice_mut(0..list))?;
+    Ok(Some(1))
+}
+
+impl Q4Dflash {
+    fn load(
+        path: &std::path::Path,
+        ctx: &Arc<CudaContext>,
+        s: &Arc<CudaStream>,
+        g: &Gguf,
+        cfg: &Q4Config,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let embd_t = g.tensor("token_embd.weight").context("missing token_embd.weight")?;
+        ensure!(
+            supports_embed_gather(embd_t.ty),
+            "token_embd.weight type {:?} is not supported by embed_gather_gguf",
+            embd_t.ty
+        );
+        let embd_bytes = embd_t.ty.bytes_for(embd_t.n_elements()) as u64;
+        // Pass `allow_graph = false`: Qwen4's CUDA context uses `disable_event_tracking()`.
+        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), false)?;
+        let dc = draft.config().clone();
+        ensure!(dc.hidden == cfg.hidden, "dflash hidden {} != target hidden {}", dc.hidden, cfg.hidden);
+        let nl = cfg.n_layers;
+        let mut tl = dc.target_layers.clone();
+        if let Ok(v) = std::env::var("TLLM_DFLASH_TARGET_LAYERS") {
+            let o: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if o.len() == tl.len() {
+                tl = o;
+            } else {
+                bail!("TLLM_DFLASH_TARGET_LAYERS needs {} entries, got {v:?}", tl.len());
+            }
+        } else {
+            // Verified empirically on Qwen4-35B-A3B (`dflash-Qwen4-35B-A3B-Q8_0.gguf`, header
+            // `[20, 24, 28, 32, 36]`): tapping `hc_attn` input at `tl - 2` (`[18, 22, 26, 30, 34]`)
+            // peaks sharply at 48.8% accept / 199.2 tok/s code vs 22% at `[20..]` and 10.8% at `[17..]`.
+            for t in &mut tl {
+                *t = t.saturating_sub(2);
+            }
+        }
+        if tl.iter().any(|&t| t > nl) {
+            tracing::warn!(
+                "q4-dflash target_layers {tl:?} exceed the target's {nl} layers; clamping (drafts will be poor)"
+            );
+            tl.iter_mut().for_each(|t| *t = (*t).min(nl));
+        }
+        draft.set_target_layers(tl.clone());
+        let mut taps = vec![Vec::new(); nl + 1];
+        for (slot, &t) in tl.iter().enumerate() {
+            taps[t].push(slot);
+        }
+        let tap_mode = Q4DflashTap::from_env();
+        let feat_width = draft.feat_width();
+        let feats_cap = max_rows.clamp(1, 2048);
+        let blk = dc.block_size.max(2);
+        let top_k = dc.selector_top_k;
+        let n_gdn = cfg.recurrent.iter().filter(|&&r| r).count();
+        let hcd = cfg.hc_dim();
+        let cd = cfg.conv_dim();
+        let extra_est = embd_bytes
+            .saturating_add((feats_cap * feat_width * 4) as u64)
+            .saturating_add((blk * cfg.vocab * 4) as u64)
+            .saturating_add((n_gdn * cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim * 4) as u64)
+            .saturating_add((n_gdn * (2 * blk * cd + cd * (cfg.conv_k - 1) + blk * 2 * cfg.gdn_v_heads) * 4) as u64);
+        let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+        ensure!(
+            free > extra_est.saturating_add(512u64 << 20),
+            "insufficient VRAM for Qwen4 DFlash ({:.1} MiB needed + 512 MiB headroom, {:.1} MiB free)",
+            extra_est as f64 / (1u64 << 20) as f64,
+            free as f64 / (1u64 << 20) as f64
+        );
+        let token_embd_gpu = load_w(g, s, "token_embd.weight")?;
+        let feats = s.alloc_zeros::<f32>(feats_cap * feat_width)?;
+        let (tap_acc, tap_part) = if tap_mode == Q4DflashTap::Mean {
+            (Some(s.alloc_zeros::<f32>(feats_cap * cfg.hidden)?), Some(s.alloc_zeros::<f32>(feats_cap * cfg.hidden)?))
+        } else {
+            (None, None)
+        };
+        let max_split = std::env::var("TLLM_DFLASH_HEAD_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 64);
+        let split =
+            (1..=max_split).rev().find(|&d| cfg.vocab.is_multiple_of(d) && cfg.vocab / d >= 4 * top_k).unwrap_or(1);
+        let chunk = cfg.vocab / split;
+        let max_n = blk * split * top_k;
+        let spec_k = if draft.has_dev_walk() && split * top_k <= 1024 { crate::dflash::SpecK::load(ctx) } else { None };
+        let head = Q4DflashHead {
+            split,
+            chunk,
+            lens: s.clone_htod(&vec![chunk as u32; blk * split])?,
+            idx: s.alloc_zeros::<u32>(max_n)?,
+            flat: s.alloc_zeros::<u32>(max_n)?,
+            vals: s.alloc_zeros::<f32>(max_n)?,
+            normed: s.alloc_zeros::<f32>(blk * cfg.hidden)?,
+            logits: s.alloc_zeros::<f32>(blk * cfg.vocab)?,
+            arg_out: s.alloc_zeros::<u32>(blk)?,
+            spec_k,
+            pk_ids: s.alloc_zeros::<u32>(blk * top_k)?,
+            pk_vals: s.alloc_zeros::<f32>(blk * top_k)?,
+            idx_host: crate::dflash::PinnedHostD2h::new(ctx, max_n * 4),
+            vals_host: crate::dflash::PinnedHostD2h::new(ctx, max_n * 4),
+        };
+        let mut gdn_s = Vec::with_capacity(n_gdn);
+        let mut gdn_conv = Vec::with_capacity(n_gdn);
+        let mut conv_out = Vec::with_capacity(n_gdn);
+        let mut big_conv = Vec::with_capacity(n_gdn);
+        let mut ba = Vec::with_capacity(n_gdn);
+        for _ in 0..n_gdn {
+            gdn_s.push(s.alloc_zeros::<f32>(cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim)?);
+            gdn_conv.push(s.alloc_zeros::<f32>(cd * (cfg.conv_k - 1))?);
+            conv_out.push(s.alloc_zeros::<f32>(blk * cd)?);
+            big_conv.push(s.alloc_zeros::<f32>(blk * cd)?);
+            ba.push(s.alloc_zeros::<f32>(blk * 2 * cfg.gdn_v_heads)?);
+        }
+        let (ple_hist, ple_normed) = match cfg.ple_layer {
+            Some(_) => (
+                Some(s.alloc_zeros::<f32>((cfg.ple_conv_k - 1) * cfg.ple_ngram * hcd)?),
+                Some(s.alloc_zeros::<f32>(blk * hcd)?),
+            ),
+            None => (None, None),
+        };
+        let rb = Q4DflashRollback {
+            block_size: blk,
+            gdn_s,
+            gdn_conv,
+            ple_hist,
+            ple_prev: vec![cfg.ple_eos; cfg.ple_ngram - 1],
+            conv_out,
+            big_conv,
+            ba,
+            ple_normed,
+            verify_toks: Vec::with_capacity(blk),
+            pending: None,
+        };
+        let every = std::env::var("TLLM_DFLASH_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let stats = Q4DflashStats { every, ..Default::default() };
+        tracing::info!(
+            target_layers = ?tl,
+            block_size = blk,
+            causal = dc.causal,
+            tap_mode = ?tap_mode,
+            dev_walk = head.spec_k.is_some(),
+            embd_ty = ?embd_t.ty,
+            head_split = split,
+            feats_cap,
+            "Qwen4: DFlash2 drafter attached"
+        );
+        Ok(Self {
+            draft,
+            token_embd_gpu,
+            taps,
+            tap_mode,
+            tap_acc,
+            tap_part,
+            feat_width,
+            feats,
+            feats_cap,
+            head,
+            rb,
+            stats,
+        })
+    }
 }
 
 pub struct Qwen4Backend {
@@ -1023,6 +1485,7 @@ pub struct Qwen4Backend {
     has_tiered: bool,
     graphs_broken: std::cell::Cell<bool>,
     skip: Vec<String>,
+    dflash: Option<std::cell::RefCell<Q4Dflash>>,
 }
 
 struct SendGraph(CudaGraph);
@@ -1270,6 +1733,20 @@ impl Qwen4Backend {
         let total_vram = ctx.mem_get_info().map(|(_, t)| t as u64).unwrap_or(u64::MAX);
         let max_rows =
             if total_vram <= (28u64 << 30) { opts.max_rows.clamp(1, 128) } else { opts.max_rows.clamp(1, 2048) };
+        // Load companion DFlash2 drafter before sizing routed-expert / tiered VRAM headroom.
+        let dflash = match opts.draft_path.as_deref() {
+            Some(dp) => match Q4Dflash::load(dp, &ctx, &s, &g, &cfg, max_rows) {
+                Ok(df) => Some(std::cell::RefCell::new(df)),
+                Err(e) => {
+                    tracing::warn!(
+                        "Qwen4: failed to load companion DFlash draft {}: {e:#}; continuing without DFlash",
+                        dp.display()
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         // ---- routed experts: UnifiedMoeLayer::Resident (single copy) when they fit, else Tiered ----
         let (d, nff, n_exp) = (cfg.hidden, cfg.n_ff_exp, cfg.n_experts);
         let ng_cap = opts.max_context.max(cfg.idx_budget) / cfg.idx_ratio + 2;
@@ -1515,6 +1992,7 @@ impl Qwen4Backend {
             has_tiered: n_tiered > 0,
             graphs_broken: std::cell::Cell::new(false),
             skip: std::env::var("TLLM_Q4_SKIP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
+            dflash,
         })
     }
 
@@ -1733,7 +2211,7 @@ impl Qwen4Backend {
         Ok(())
     }
 
-    /// `y = W x`; at `m == 1` the pre-quantized `act` of `x` feeds the dp4a GEMV paths.
+    /// `y = W x`; for `m <= 16` the pre-quantized `act` (`ActQ8`) of `x` feeds the dp4a / `mmvq` / `TLLM-INT8` paths.
     fn mm(
         &self,
         w: &QuantWeight,
@@ -1742,7 +2220,11 @@ impl Qwen4Backend {
         act: &CudaSlice<u8>,
         m: usize,
     ) -> Result<()> {
-        let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        let a = if (1..=16).contains(&m) && w.n_in.is_multiple_of(32) && act.len() >= m * (w.n_in / 32) * 40 {
+            Some(act)
+        } else {
+            None
+        };
         if let Some(c) = &self.canon {
             if c.try_matmul(&self.k, w, y, x, a, m as u32)? {
                 return Ok(());
@@ -1788,7 +2270,7 @@ impl Qwen4Backend {
             g.borrow_mut().segs.clear();
             self.capturing.set(true);
             self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-            let r = self.device_step(sc, st, start_pos, 1, true);
+            let r = self.device_step(sc, st, start_pos, 1, true, false);
             let last = self.s.end_capture(sys::CUgraphInstantiate_flags(0));
             self.capturing.set(false);
             r?;
@@ -1923,7 +2405,7 @@ impl Qwen4Backend {
         Ok(())
     }
 
-    fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, m: usize) -> Result<()> {
+    fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, m: usize, verify_mode: bool) -> Result<()> {
         let c = &self.cfg;
         let ple_in = w.key.n_in;
         let ple_act = if w.key.n_in == w.value.n_in
@@ -1960,6 +2442,15 @@ impl Qwen4Backend {
             // SAFETY: buffers sized for `rows >= m`.
             unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
         }
+        if verify_mode {
+            if let Some(df_cell) = self.dflash.as_ref() {
+                let mut df = df_cell.borrow_mut();
+                if let Some(dst) = df.rb.ple_normed.as_mut() {
+                    let n = m * c.hc_dim();
+                    self.s.memcpy_dtod(&sc.ple_normed.slice(0..n), &mut dst.slice_mut(0..n))?;
+                }
+            }
+        }
         let hist = st.ple_hist.as_mut().context("PLE history missing")?;
         let (cd, k, dil) = (c.hc_dim() as u32, c.ple_conv_k as u32, c.ple_ngram as u32);
         {
@@ -1986,7 +2477,15 @@ impl Qwen4Backend {
         Ok(())
     }
 
-    fn run_gdn(&self, sc: &mut Scratch, w: &GdnW, gs: &mut GdnState, m: usize) -> Result<()> {
+    fn run_gdn(
+        &self,
+        sc: &mut Scratch,
+        w: &GdnW,
+        gs: &mut GdnState,
+        gi: usize,
+        m: usize,
+        verify_mode: bool,
+    ) -> Result<()> {
         let c = &self.cfg;
         let (cd, vd) = (c.conv_dim() as u32, c.value_dim());
         let stride = (c.conv_dim() + vd) as u32;
@@ -2030,6 +2529,25 @@ impl Qwen4Backend {
             unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
         }
         self.mark("k_gdn_scan");
+        if verify_mode {
+            if let Some(df_cell) = self.dflash.as_ref() {
+                let mut df = df_cell.borrow_mut();
+                let cd_u = c.conv_dim();
+                let ba_u = 2 * c.gdn_v_heads;
+                self.s.memcpy_dtod(&sc.conv_out.slice(0..m * cd_u), &mut df.rb.conv_out[gi].slice_mut(0..m * cd_u))?;
+                self.k.strided_copy_rows(
+                    &mut df.rb.big_conv[gi],
+                    &sc.big,
+                    m as u32,
+                    cd_u as u32,
+                    stride,
+                    0,
+                    cd_u as u32,
+                    0,
+                )?;
+                self.s.memcpy_dtod(&sc.ba.slice(0..m * ba_u), &mut df.rb.ba[gi].slice_mut(0..m * ba_u))?;
+            }
+        }
         self.dbg("conv_silu", &sc.conv_out, m * cd as usize);
         self.dbg("gdn_norm", &sc.yn, m * vd);
         self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, m)?;
@@ -2153,8 +2671,8 @@ impl Qwen4Backend {
         }
         self.mark("attn_core");
         self.dbg("attn_gated", &sc.aout, m * c.n_heads * c.head_dim);
-        if m == 1 {
-            self.quant(&mut sc.a_v, &sc.aout, c.n_heads * c.head_dim)?;
+        if m <= 16 && w.o.n_in.is_multiple_of(32) {
+            self.quant(&mut sc.a_v, &sc.aout, m * c.n_heads * c.head_dim)?;
         }
         self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
         self.dbg("attn_output", &sc.blk, m * c.hidden);
@@ -2625,8 +3143,8 @@ impl Qwen4Backend {
                 // SAFETY: as above.
                 unsafe { lb.launch(cfg1((nsh.div_ceil(256), m as u32), 256)) }?;
             }
-            if m == 1 {
-                self.quant(&mut sc.a_shm, &sc.shm, c.n_ff_shared)?;
+            if m <= 16 && w.sh_down.n_in.is_multiple_of(32) {
+                self.quant(&mut sc.a_shm, &sc.shm, m * c.n_ff_shared)?;
             }
             self.mm(&w.sh_down, &mut sc.shout, &sc.shm, &sc.a_shm, m)?;
         }
@@ -2662,6 +3180,107 @@ impl Qwen4Backend {
         Ok(())
     }
 
+    fn dflash_tap_pre_attn(&self, sc: &mut Scratch, il: usize, m: usize) -> Result<()> {
+        let Some(df_cell) = self.dflash.as_ref() else { return Ok(()) };
+        let (tap_mode, need) = {
+            let df = df_cell.borrow();
+            (df.tap_mode, m <= df.feats_cap && il < df.taps.len() && !df.taps[il].is_empty())
+        };
+        if !need || tap_mode == Q4DflashTap::Mixed {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let d = c.hidden;
+        if tap_mode == Q4DflashTap::Head {
+            self.hc_mix(sc, &self.head, m)?;
+            let mut df = df_cell.borrow_mut();
+            let fw = df.feat_width as u32;
+            let slots = df.taps[il].clone();
+            for slot in slots {
+                self.k.strided_copy_rows(
+                    &mut df.feats,
+                    &sc.mixed,
+                    m as u32,
+                    d as u32,
+                    d as u32,
+                    0,
+                    fw,
+                    (slot * d) as u32,
+                )?;
+            }
+            return Ok(());
+        }
+        // `Q4DflashTap::Mean`: average across `hc` hyper-connection streams of `sc.res`.
+        let mut df = df_cell.borrow_mut();
+        let fw = df.feat_width as u32;
+        let slots = df.taps[il].clone();
+        let hcd = c.hc_dim();
+        let n = m * d;
+        let Q4Dflash { feats, tap_acc, tap_part, .. } = &mut *df;
+        let acc = tap_acc.as_mut().context("missing dflash mean tap acc scratch")?;
+        let part = tap_part.as_mut().context("missing dflash mean tap part scratch")?;
+        self.k.strided_copy_rows(acc, &sc.res, m as u32, d as u32, hcd as u32, 0, d as u32, 0)?;
+        for s_idx in 1..c.hc {
+            self.k.strided_copy_rows(part, &sc.res, m as u32, d as u32, hcd as u32, (s_idx * d) as u32, d as u32, 0)?;
+            self.k.add_assign(acc, part, n as u32)?;
+        }
+        self.k.scale(acc, 1.0 / c.hc as f32, n as u32)?;
+        for slot in slots {
+            self.k.strided_copy_rows(feats, acc, m as u32, d as u32, d as u32, 0, fw, (slot * d) as u32)?;
+        }
+        Ok(())
+    }
+
+    fn dflash_tap_mixed(&self, sc: &Scratch, il: usize, m: usize) -> Result<()> {
+        let Some(df_cell) = self.dflash.as_ref() else { return Ok(()) };
+        let mut df = df_cell.borrow_mut();
+        if df.tap_mode != Q4DflashTap::Mixed || m > df.feats_cap || il >= df.taps.len() || df.taps[il].is_empty() {
+            return Ok(());
+        }
+        let d = self.cfg.hidden as u32;
+        let fw = df.feat_width as u32;
+        let slots = df.taps[il].clone();
+        for slot in slots {
+            self.k.strided_copy_rows(&mut df.feats, &sc.mixed, m as u32, d, d, 0, fw, slot as u32 * d)?;
+        }
+        Ok(())
+    }
+
+    fn dflash_tap_final(&self, sc: &mut Scratch, m: usize) -> Result<()> {
+        let Some(df_cell) = self.dflash.as_ref() else { return Ok(()) };
+        let nl = self.cfg.n_layers;
+        let need = {
+            let df = df_cell.borrow();
+            m <= df.feats_cap && nl < df.taps.len() && !df.taps[nl].is_empty()
+        };
+        if !need {
+            return Ok(());
+        }
+        self.hc_mix(sc, &self.head, m)?;
+        let mut df = df_cell.borrow_mut();
+        let d = self.cfg.hidden as u32;
+        let fw = df.feat_width as u32;
+        let slots = df.taps[nl].clone();
+        for slot in slots {
+            self.k.strided_copy_rows(&mut df.feats, &sc.mixed, m as u32, d, d, 0, fw, slot as u32 * d)?;
+        }
+        Ok(())
+    }
+
+    fn dflash_ingest(&self, seq: SeqId, start_pos: usize, m: usize) -> Result<()> {
+        let Some(df_cell) = self.dflash.as_ref() else { return Ok(()) };
+        if m == 0 {
+            return Ok(());
+        }
+        let mut df = df_cell.borrow_mut();
+        if m > df.feats_cap {
+            return Ok(());
+        }
+        let seg = crate::dflash::IngestSeg { seq, pos0: start_pos, row0: 0, n: m };
+        let Q4Dflash { draft, feats, .. } = &mut *df;
+        draft.ingest(feats, m, &[seg])
+    }
+
     /// Every launch of one chunk (no host reads or allocations: capturable into a CUDA graph for `m == 1`).
     fn device_step(
         &self,
@@ -2670,9 +3289,11 @@ impl Qwen4Backend {
         start_pos: usize,
         m: usize,
         need_logits: bool,
+        verify_mode: bool,
     ) -> Result<()> {
         let c = &self.cfg;
         let (d, hc) = (c.hidden as u32, c.hc as u32);
+        let has_df = self.dflash.is_some();
         self.mark("start");
         {
             let mut lb = self.s.launch_builder(&self.qk.embed_rep);
@@ -2694,17 +3315,23 @@ impl Qwen4Backend {
                 eprintln!("TRACE layer {il} (m={m}, pos0={start_pos})");
             }
             if let Some(pw) = layer.ple.as_ref().filter(|_| !self.skip("ple")) {
-                self.run_ple(sc, pw, st, m)?;
+                self.run_ple(sc, pw, st, m, verify_mode)?;
             }
             self.mark("ple");
+            if has_df {
+                self.dflash_tap_pre_attn(sc, il, m)?;
+            }
             if !self.skip("hc") {
                 self.hc_mix(sc, &layer.hc_attn, m)?;
             }
             self.mark("hc_mix");
+            if has_df {
+                self.dflash_tap_mixed(sc, il, m)?;
+            }
             match &layer.mixer {
                 Mixer::Gdn(w) => {
                     if !self.skip("gdn") {
-                        self.run_gdn(sc, w, &mut st.gdn[gi], m)?;
+                        self.run_gdn(sc, w, &mut st.gdn[gi], gi, m, verify_mode)?;
                     }
                     gi += 1;
                 }
@@ -2741,7 +3368,20 @@ impl Qwen4Backend {
                 eprintln!("TRACE layer {il} l_last sum={sum:.4} first={:?}", &h[..3]);
             }
         }
+        if has_df {
+            self.dflash_tap_final(sc, m)?;
+        }
         if !need_logits {
+            return Ok(());
+        }
+        if verify_mode {
+            // Speculative verify: run head HC mix + LM head over ALL `m` rows into `df.head.logits`.
+            self.hc_mix(sc, &self.head, m)?;
+            self.mark("head_mix");
+            let df_cell = self.dflash.as_ref().context("verify_mode requires dflash")?;
+            let mut df = df_cell.borrow_mut();
+            self.mm(&self.lm_head, &mut df.head.logits, &sc.mixed, &sc.a_mixed, m)?;
+            self.mark("lm_head");
             return Ok(());
         }
         // final hyper-connection mixer on the last row, then the LM head
@@ -2771,7 +3411,7 @@ impl Qwen4Backend {
             let begin = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
             let (rec, cap) = match begin {
                 Ok(()) => {
-                    let rec = self.device_step(sc, st, start_pos, 1, true);
+                    let rec = self.device_step(sc, st, start_pos, 1, true, false);
                     (rec, self.s.end_capture(sys::CUgraphInstantiate_flags(0)))
                 }
                 Err(e) => (Err(e.into()), Ok(None)),
@@ -3060,6 +3700,9 @@ impl Qwen4Backend {
         }
         self.mark("attn_core");
         self.dbg("attn_gated", &sc.aout, m * n_qout);
+        if m <= 16 && w.o.n_in.is_multiple_of(32) {
+            self.quant(&mut sc.a_v, &sc.aout, m * n_qout)?;
+        }
         self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
         self.dbg("attn_output", &sc.blk, m * c.hidden);
         Ok(())
@@ -3342,8 +3985,10 @@ impl Qwen4Backend {
             && std::env::var_os("TLLM_Q4_TRACE").is_none();
         let replayed = graphed && self.decode_graph(sc, seq, st, start_pos)?;
         if !replayed {
-            self.device_step(sc, st, start_pos, m, need_logits)?;
+            self.device_step(sc, st, start_pos, m, need_logits, false)?;
         }
+        // Ingest captured layer taps into DFlash2 draft context (outside the CUDA graph).
+        self.dflash_ingest(seq, start_pos, m)?;
         if !need_logits {
             self.s.synchronize()?;
             return Ok(Out::None);
@@ -3479,6 +4124,89 @@ impl Qwen4Backend {
         }
         Ok(out)
     }
+
+    fn verify_draft_inner(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        greedy: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+        let m = tokens.len();
+        if m == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let block_size = {
+            let df_cell = self.dflash.as_ref().context("verify_draft_inner requires dflash")?;
+            df_cell.borrow().rb.block_size
+        };
+        ensure!(m <= block_size, "Qwen4 verify_draft of {m} tokens exceeds draft block_size {block_size}");
+        let t0 = std::time::Instant::now();
+        let mut st = self.ensure_state(seq, start_pos)?;
+        let c = &self.cfg;
+        self.ensure_cap(&mut st, start_pos + m)?;
+        // Snapshot pre-verify recurrent state so `truncate_seq` can roll back rejected drafts.
+        {
+            let df_cell = self.dflash.as_ref().expect("checked");
+            let mut df = df_cell.borrow_mut();
+            for (gi, gs) in st.gdn.iter().enumerate() {
+                self.s.memcpy_dtod(&gs.s, &mut df.rb.gdn_s[gi])?;
+                self.s.memcpy_dtod(&gs.conv, &mut df.rb.gdn_conv[gi])?;
+            }
+            if let (Some(src), Some(dst)) = (st.ple_hist.as_ref(), df.rb.ple_hist.as_mut()) {
+                self.s.memcpy_dtod(src, dst)?;
+            }
+            df.rb.ple_prev.clone_from(&st.ple_prev);
+            df.rb.verify_toks.clear();
+            df.rb.verify_toks.extend_from_slice(tokens);
+            df.rb.pending = None;
+        }
+        let mut sc = self.sc_take();
+        let step_res = (|| -> Result<()> {
+            ensure!(
+                start_pos + m + 2 * c.idx_ratio <= (sc.score_cap / sc.sel_rows) * c.idx_ratio,
+                "sequence of {} tokens exceeds the context the indexer buffers were sized for",
+                start_pos + m
+            );
+            self.upload_inputs(&mut sc, &mut st, tokens, start_pos)?;
+            self.device_step(&mut sc, &mut st, start_pos, m, true, true)?;
+            Ok(())
+        })();
+        self.sc_put(sc);
+        if let Err(e) = step_res {
+            st.len = usize::MAX;
+            self.seqs.insert(seq, st);
+            return Err(e);
+        }
+        st.len = start_pos + m;
+        self.seqs.insert(seq, st);
+        {
+            let df_cell = self.dflash.as_ref().expect("checked");
+            df_cell.borrow_mut().rb.pending = Some((seq, start_pos, m));
+        }
+        self.dflash_ingest(seq, start_pos, m)?;
+        let v = c.vocab;
+        let df_cell = self.dflash.as_ref().expect("checked");
+        let mut df = df_cell.borrow_mut();
+        let out = if greedy {
+            let head = &mut df.head;
+            self.k.argmax_rows(&mut head.arg_out, &head.logits, m as u32, v as u32)?;
+            let mut ids = vec![0u32; m];
+            self.s.memcpy_dtoh(&head.arg_out.slice(0..m), &mut ids)?;
+            self.s.synchronize()?;
+            (vec![], ids)
+        } else {
+            let mut flat = vec![0.0f32; m * v];
+            self.s.memcpy_dtoh(&df.head.logits.slice(0..m * v), &mut flat)?;
+            self.s.synchronize()?;
+            let rows = flat.chunks_exact(v).map(|r| r.to_vec()).collect();
+            (rows, vec![])
+        };
+        df.stats.verifies += 1;
+        df.stats.verify_rows += m as u64;
+        df.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
 }
 
 impl Backend for Qwen4Backend {
@@ -3547,6 +4275,210 @@ impl Backend for Qwen4Backend {
             .collect())
     }
 
+    fn propose_draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Result<Vec<u32>> {
+        let Some(df_cell) = self.dflash.as_ref() else {
+            return Ok(vec![]);
+        };
+        let Some(&anchor) = tokens.last() else {
+            return Ok(vec![]);
+        };
+        if max_draft == 0 {
+            return Ok(vec![]);
+        }
+        let mut df = df_cell.borrow_mut();
+        df.stats.score(seq, tokens);
+        let t0 = std::time::Instant::now();
+        let (h, vocab) = (self.cfg.hidden, self.cfg.vocab);
+        let (s, k, canon, lm_head) = (&self.s, &self.k, self.canon.as_ref(), &self.lm_head);
+        let Q4Dflash { draft, token_embd_gpu, head: hbuf, stats, .. } = &mut *df;
+        let shared = std::cell::RefCell::new(hbuf);
+        let mut head = |normed: &CudaSlice<f32>, rows: usize, top_k: usize| {
+            let mut hb = shared.borrow_mut();
+            q4_dflash_head_host(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k)
+        };
+        let mut head_dev =
+            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
+                let mut hb = shared.borrow_mut();
+                q4_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k, ci, cv)
+            };
+        let (out, _steady) = draft.draft_dev_tracked(
+            seq,
+            anchor,
+            tokens.len() - 1,
+            max_draft,
+            token_embd_gpu,
+            &mut head,
+            Some(&mut head_dev),
+        )?;
+        if !out.is_empty() {
+            stats.drafts += 1;
+            stats.proposed += out.len() as u64;
+            stats.draft_ms += t0.elapsed().as_secs_f64() * 1e3;
+            stats.last.insert(seq, (tokens.len(), out.clone()));
+            stats.maybe_log();
+        }
+        Ok(out)
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        if self.dflash.is_some() {
+            return Ok(self.verify_draft_inner(seq, start_pos, tokens, false)?.0);
+        }
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            let rows = self.forward(&[ForwardItem {
+                seq,
+                tokens: vec![tok],
+                start_pos: start_pos + i,
+                block_table: block_table.to_vec(),
+                need_logits: true,
+                embed_overrides: vec![],
+            }])?;
+            if let Some(r) = rows.into_iter().next() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    fn verify_draft_greedy(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<u32>> {
+        if self.dflash.is_some() {
+            return Ok(self.verify_draft_inner(seq, start_pos, tokens, true)?.1);
+        }
+        let rows = self.verify_draft(seq, start_pos, tokens, block_table)?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                r.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i as u32).unwrap_or(0)
+            })
+            .collect())
+    }
+
+    fn truncate_seq(&mut self, seq: SeqId, keep_len: usize) {
+        let Some(df_cell) = self.dflash.as_ref() else { return };
+        let mut df = df_cell.borrow_mut();
+        df.draft.truncate(seq, keep_len);
+        let pending = df.rb.pending.take();
+        let Some(mut st) = self.seqs.remove(&seq) else { return };
+        if keep_len >= st.len {
+            self.seqs.insert(seq, st);
+            return;
+        }
+        let Some((p_seq, start_pos, m)) = pending else {
+            tracing::warn!(seq, keep_len, st_len = st.len, "Qwen4 truncate_seq without pending verify snapshot");
+            self.seqs.insert(seq, st);
+            return;
+        };
+        if p_seq != seq || keep_len < start_pos || keep_len > start_pos + m || st.len != start_pos + m {
+            tracing::warn!(
+                seq,
+                keep_len,
+                st_len = st.len,
+                p_seq,
+                start_pos,
+                m,
+                "Qwen4 truncate_seq mismatch against pending verify snapshot"
+            );
+            self.seqs.insert(seq, st);
+            return;
+        }
+        let c = &self.cfg;
+        let t_keep = keep_len - start_pos;
+        let mut sc = self.sc_take();
+        let res = (|| -> Result<()> {
+            let cd = c.conv_dim() as u32;
+            let kk = c.conv_k as u32;
+            let (nk, nv, bs, eps) = (c.gdn_k_heads as u32, c.gdn_v_heads as u32, (2 * c.gdn_v_heads) as u32, c.eps);
+            let mut gi = 0usize;
+            for layer in &self.layers {
+                if let Mixer::Gdn(w) = &layer.mixer {
+                    let gs = &mut st.gdn[gi];
+                    self.s.memcpy_dtod(&df.rb.gdn_s[gi], &mut gs.s)?;
+                    self.s.memcpy_dtod(&df.rb.gdn_conv[gi], &mut gs.conv)?;
+                    if t_keep > 0 {
+                        let rows = t_keep as u32;
+                        {
+                            let mut lb = self.s.launch_builder(&self.qk.gdn_conv_state);
+                            lb.arg(&mut gs.conv).arg(&df.rb.big_conv[gi]).arg(&rows).arg(&cd).arg(&kk).arg(&cd);
+                            // SAFETY: `big_conv[gi]` holds `m >= t_keep` rows of width `cd`.
+                            unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
+                        }
+                        let zo = 0u32;
+                        {
+                            let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
+                            lb.arg(&mut sc.yn)
+                                .arg(&mut sc.a_v)
+                                .arg(&df.rb.conv_out[gi])
+                                .arg(&df.rb.ba[gi])
+                                .arg(&w.a_neg)
+                                .arg(&w.dt)
+                                .arg(&mut gs.s)
+                                .arg(&df.rb.conv_out[gi])
+                                .arg(&w.norm)
+                                .arg(&rows)
+                                .arg(&nk)
+                                .arg(&nv)
+                                .arg(&cd)
+                                .arg(&bs)
+                                .arg(&cd)
+                                .arg(&zo)
+                                .arg(&eps);
+                            // SAFETY: `conv_out[gi]` has `cd >= vd` floats/row for `m >= t_keep` rows;
+                            // `sc.yn`/`sc.a_v` are sized for `max_rows >= m`; `z` output is discarded.
+                            unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
+                        }
+                    }
+                    gi += 1;
+                }
+            }
+            if let (Some(hist), Some(saved_hist)) = (st.ple_hist.as_mut(), df.rb.ple_hist.as_ref()) {
+                self.s.memcpy_dtod(saved_hist, hist)?;
+                st.ple_prev.clone_from(&df.rb.ple_prev);
+                if t_keep > 0 {
+                    let ple_normed = df.rb.ple_normed.as_ref().context("missing PLE rollback buffer")?;
+                    let rows = t_keep as u32;
+                    let hcd = c.hc_dim() as u32;
+                    let hlen = ((c.ple_conv_k - 1) * c.ple_ngram) as u32;
+                    {
+                        let mut lb = self.s.launch_builder(&self.qk.ple_hist);
+                        lb.arg(hist).arg(ple_normed).arg(&rows).arg(&hcd).arg(&hlen);
+                        // SAFETY: `ple_normed` holds `m >= t_keep` rows of width `hcd`.
+                        unsafe { lb.launch(cfg1((hcd.div_ceil(256), 1), 256)) }?;
+                    }
+                    let n_prev = c.ple_ngram - 1;
+                    if n_prev > 0 {
+                        for &tok in &df.rb.verify_toks[..t_keep] {
+                            st.ple_prev.rotate_left(1);
+                            st.ple_prev[n_prev - 1] = tok;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.sc_put(sc);
+        match res {
+            Ok(()) => st.len = keep_len,
+            Err(e) => {
+                tracing::error!(seq, keep_len, "Qwen4 truncate_seq replay failed: {e:#}");
+                st.len = usize::MAX;
+            }
+        }
+        self.seqs.insert(seq, st);
+    }
+
     fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         bail!("Qwen4 is a chat/completion model; use /v1/chat/completions")
     }
@@ -3555,6 +4487,14 @@ impl Backend for Qwen4Backend {
         self.prof_report();
         self.seqs.remove(&seq);
         self.graphs.borrow_mut().retain(|k, _| k.0 != seq);
+        if let Some(df_cell) = self.dflash.as_ref() {
+            let mut df = df_cell.borrow_mut();
+            df.draft.release(seq);
+            df.stats.last.remove(&seq);
+            if df.rb.pending.is_some_and(|(s, _, _)| s == seq) {
+                df.rb.pending = None;
+            }
+        }
     }
 }
 
@@ -3619,6 +4559,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: 16384,
                 max_rows,
+                draft_path: None,
             },
         )
         .unwrap();
@@ -3685,6 +4626,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: 2048,
                 max_rows: 512,
+                draft_path: None,
             },
         )
         .unwrap();
@@ -3772,6 +4714,7 @@ mod tests {
                     kv_block_size: 16,
                     max_context: 8192,
                     max_rows: 512,
+                    draft_path: None,
                 },
             )
             .unwrap();
@@ -3815,6 +4758,7 @@ mod tests {
                 kv_block_size: 16,
                 max_context: 8192,
                 max_rows: 512,
+                draft_path: None,
             },
         )
         .unwrap();

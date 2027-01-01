@@ -43,8 +43,9 @@ use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
 use crate::unified_moe::{
-    dedup_eids, PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer,
-    DEFAULT_PREFETCH_LEAD_TICKS,
+    cpu_fallback_enabled, cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, order_misses_for_fetch,
+    probe_link_once, HybridShareController, MissFetchCandidate, PinnedPlane, SlotPlan, SlotTracker, TieredSlotPolicy,
+    UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -821,6 +822,8 @@ enum MoeExperts {
     ResidentUnified(UnifiedMoeLayer),
     Tiered {
         layer: Box<std::cell::RefCell<UnifiedMoeLayer>>,
+        /// Per-expert repacked `(p0 + p1 + p2)` byte footprint across `(gate, up, down)`.
+        expert_blob_bytes: usize,
         #[allow(dead_code)]
         gate_ty: GgmlType,
         #[allow(dead_code)]
@@ -1006,10 +1009,28 @@ struct RouteOverlap {
     ids_host_tmp: Vec<u32>,
     wts_host_tmp: Vec<f32>,
     logits_host_tmp: Vec<f32>,
+    /// Wave 6E CPU cold-expert overlap buffers (allocated only when tiered layers exist).
+    cpu_x_pin: PinnedHostD2h,
+    cpu_partial_pin: PinnedPlane,
+    cpu_ev: Option<CudaEvent>,
+    cpu_d2h_done_ev: Option<CudaEvent>,
+    cpu_gate_host: Vec<f32>,
+    cpu_up_host: Vec<f32>,
+    cpu_down_host: Vec<f32>,
+    cpu_partial_host: Vec<f32>,
+    cpu_fallback_eids: Vec<usize>,
+    cpu_row_wt_tmp: Vec<(usize, f32)>,
 }
 
 impl RouteOverlap {
-    fn new(s: &Arc<CudaStream>, max_rows: usize, top_k: usize, n_experts: usize) -> Result<Self> {
+    fn new(
+        s: &Arc<CudaStream>,
+        max_rows: usize,
+        top_k: usize,
+        n_experts: usize,
+        cpu_x_bytes: usize,
+        max_n_ff: usize,
+    ) -> Result<Self> {
         let ctx = s.context();
         let d2h_stream = ctx.new_stream()?;
         let ev_flags = Some(cu::CUevent_flags::CU_EVENT_DISABLE_TIMING);
@@ -1018,6 +1039,10 @@ impl RouteOverlap {
         let max_pairs = (max_rows * top_k).max(1);
         let pair_bytes = max_pairs * 4;
         let d2h_bytes = max_pairs.max(max_rows * n_experts).max(1) * 4;
+        let has_cpu_buf = cpu_x_bytes > 0;
+        let cpu_ev = has_cpu_buf.then(|| ctx.new_event(ev_flags).ok()).flatten();
+        let cpu_d2h_done_ev = has_cpu_buf.then(|| ctx.new_event(ev_flags).ok()).flatten();
+        let hidden = if has_cpu_buf { cpu_x_bytes / 4 } else { 0 };
         Ok(Self {
             d2h_stream,
             route_done_ev,
@@ -1038,6 +1063,16 @@ impl RouteOverlap {
             ids_host_tmp: Vec::with_capacity(max_pairs),
             wts_host_tmp: Vec::with_capacity(max_pairs),
             logits_host_tmp: Vec::with_capacity(max_rows * n_experts),
+            cpu_x_pin: PinnedHostD2h::new(ctx, cpu_x_bytes),
+            cpu_partial_pin: PinnedPlane::zeros(cpu_x_bytes),
+            cpu_ev,
+            cpu_d2h_done_ev,
+            cpu_gate_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
+            cpu_up_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
+            cpu_down_host: Vec::with_capacity(if has_cpu_buf { hidden } else { 0 }),
+            cpu_partial_host: Vec::with_capacity(hidden),
+            cpu_fallback_eids: Vec::with_capacity(max_pairs),
+            cpu_row_wt_tmp: Vec::with_capacity(max_pairs),
         })
     }
 
@@ -1054,6 +1089,72 @@ impl RouteOverlap {
             self.wave_gen = 1;
         }
         self.wave_gen
+    }
+}
+
+/// Order deduplicated local active experts for fetch before queuing tiered H2D DMAs:
+/// resident hits are kept first in first-seen order, and cold misses are ordered via
+/// [`order_misses_for_fetch`] by *(token count desc, previous-step promotion earner desc,
+/// expert blob bytes asc, eid asc)*.
+///
+/// Reuses caller-supplied `token_counts` (zero extra allocation) and leaves every touched
+/// entry reset to `0` on return.
+fn order_active_eids_for_fetch(
+    active_eids: &[usize],
+    prev_step_eids: &[usize],
+    expert_blob_bytes: usize,
+    is_resident: impl Fn(usize) -> bool,
+    token_counts: &mut [usize],
+) -> Vec<usize> {
+    if active_eids.is_empty() {
+        return Vec::new();
+    }
+    let mut unique = Vec::with_capacity(active_eids.len());
+    for &eid in active_eids {
+        let Some(cnt) = token_counts.get_mut(eid) else {
+            continue;
+        };
+        if *cnt == 0 {
+            unique.push(eid);
+        }
+        *cnt += 1;
+    }
+    let mut ordered = Vec::with_capacity(unique.len());
+    let mut cold_misses = Vec::with_capacity(unique.len());
+    for &eid in &unique {
+        let token_count = token_counts[eid];
+        token_counts[eid] = 0;
+        if is_resident(eid) {
+            ordered.push(eid);
+        } else {
+            cold_misses.push(MissFetchCandidate {
+                eid,
+                token_count,
+                promotes_permanent: prev_step_eids.contains(&eid),
+                blob_bytes: expert_blob_bytes,
+            });
+        }
+    }
+    order_misses_for_fetch(&mut cold_misses);
+    ordered.extend(cold_misses.into_iter().map(|m| m.eid));
+    ordered
+}
+
+/// CPU SwiGLU matching `ling_swiglu_f32` bit-for-bit across all `limit` modes:
+/// - `limit > 1e-6`: `min(silu(gate), limit) * clamp(up, -limit, limit)` (post-SiLU clamp)
+/// - `limit <= 1e-6`: delegates to [`cpu_swiglu_inplace`] (unclamped or DeepSeek pre-SiLU mode)
+#[inline]
+fn glm5_cpu_swiglu_inplace(gate: &mut [f32], up: &[f32], limit: f32) {
+    debug_assert_eq!(gate.len(), up.len());
+    if limit > 1e-6 {
+        let lo = -limit;
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            let a = (*g / (1.0 + (-*g).exp())).min(limit);
+            let uv = u.clamp(lo, limit);
+            *g = a * uv;
+        }
+    } else {
+        cpu_swiglu_inplace(gate, up, limit);
     }
 }
 
@@ -1254,6 +1355,7 @@ pub struct Glm5Backend {
     /// Per-rank, per-layer flag: true when the previous step overflowed `n_slots` (suppresses
     /// speculative `il+1` prefetch to avoid PCIe ping-pong thrashing).
     last_overflow: Vec<Vec<bool>>,
+    hybrid: HybridShareController,
     alloc: BlockAllocator,
     seqs: HashMap<SeqId, SeqState>,
     idx_freqs: Vec<f64>,
@@ -2083,7 +2185,13 @@ impl Glm5Backend {
                         let tracker = SlotTracker::new(cfg.n_experts, n_slots, TieredSlotPolicy::default());
                         let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
                         n_tiered += 1;
-                        MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
+                        MoeExperts::Tiered {
+                            layer: Box::new(std::cell::RefCell::new(um)),
+                            expert_blob_bytes: slot_bytes as usize,
+                            gate_ty,
+                            up_ty,
+                            down_ty,
+                        }
                     }
                 } else {
                     let need_raw = (expert_slice_bytes(&g, &g_name, e_lo, e_hi)?
@@ -2178,6 +2286,29 @@ impl Glm5Backend {
         for d in &devs {
             d.s.synchronize()?;
         }
+        let hybrid = if total_tiered > 0 {
+            let link_gbs = probe_link_once(devs[0].s.context(), &devs[0].s);
+            let all_tiered_pinned = cpu_fallback_enabled()
+                && devs.iter().all(|d| {
+                    d.layers.iter().all(|l| match &l.ffn {
+                        FfnW::Moe { experts: MoeExperts::Tiered { layer, .. }, .. } => !layer.borrow().is_nvme(),
+                        _ => true,
+                    })
+                });
+            let gpu_only = !all_tiered_pinned;
+            let (fr_mg, decay) = dynamic_eviction_params(0.0, link_gbs);
+            tracing::info!(
+                link_gbs = format_args!("{link_gbs:.2}"),
+                dyn_margin = fr_mg,
+                dyn_decay = decay,
+                gpu_only,
+                cpu_threads = if gpu_only { 0 } else { moe_cpu_threads() },
+                "glm5: probed PCIe H2D link for tiered MoE HybridShareController"
+            );
+            HybridShareController::new(link_gbs, 1.0, gpu_only)
+        } else {
+            HybridShareController::default()
+        };
 
         tracing::info!(
             "glm5: loaded on {w} GPU(s) in {:.1}s ({}L [{} KDA + {} DSA MLA], {} dense + {} MoE, {} experts top-{}+{}; \
@@ -2210,6 +2341,7 @@ impl Glm5Backend {
             ar_ffn,
             last_active_eids,
             last_overflow,
+            hybrid,
             alloc: BlockAllocator::new(n_kv_blocks),
             seqs: HashMap::new(),
             idx_freqs,
@@ -2280,6 +2412,8 @@ impl Glm5Backend {
         let has_i8_moe = layers.iter().any(|l| {
             matches!(l.ffn, FfnW::Moe { experts: MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }, .. })
         });
+        let has_tiered = layers.iter().any(|l| matches!(l.ffn, FfnW::Moe { experts: MoeExperts::Tiered { .. }, .. }));
+        let cpu_x_bytes = if has_tiered && cpu_fallback_enabled() { r * n * 4 } else { 0 };
         let idx_h = c.idx_heads.max(1);
         let idx_d = c.idx_dim.max(1);
         let idx_tk = c.idx_top_k.max(1);
@@ -2348,7 +2482,7 @@ impl Glm5Backend {
             ntiles: u(1)?,
             i8_tiles: if has_i8_moe { Some(u((c.n_experts + (r * tk).div_ceil(16) + 1) * 4)?) } else { None },
             i8_up: if has_i8_moe { Some(f(r * tk * max_n_ff)?) } else { None },
-            route_ov: RouteOverlap::new(s, r, tk, c.n_experts)?,
+            route_ov: RouteOverlap::new(s, r, tk, c.n_experts, cpu_x_bytes, max_n_ff)?,
             a_xn: act(r * n)?,
             a_di: act(r * di.max(mla.n_heads * mla.v_dim))?,
             a_kda_lora: act(r * max_kda_rank)?,
@@ -2945,13 +3079,16 @@ impl Ctx<'_> {
     }
 
     /// Execute a tiered [`UnifiedMoeLayer`] using already-synced `sc.route_ov.ids_host_tmp`,
-    /// reusable `wave_ids_dev`/`wave_wts_dev`, and exact `BM=16` tile counts.
+    /// reusable `wave_ids_dev`/`wave_wts_dev`, exact `BM=16` tile counts, and Wave 6A/6E
+    /// hybrid CPU+GPU cold-expert overlap.
     #[allow(clippy::too_many_arguments)]
     fn run_unified_tiered_moe(
         &self,
         sc: &mut Scratch,
         n_ff: usize,
         unified: &std::cell::RefCell<UnifiedMoeLayer>,
+        expert_blob_bytes: usize,
+        hybrid: &mut HybridShareController,
         out: &mut CudaSlice<f32>,
         limit: f32,
         a_xn_ready: bool,
@@ -2982,20 +3119,44 @@ impl Ctx<'_> {
 
         let mut wts_loaded = wts_loaded_init;
         let mut um = unified.borrow_mut();
+        let layer_cpu_ok = !hybrid.gpu_only && cpu_fallback_enabled() && !um.is_nvme();
+        if layer_cpu_ok {
+            hybrid.apply_to_policy(&mut um.tracker.policy);
+            um.tracker.policy.gpu_only = false;
+        } else {
+            um.tracker.policy.gpu_only = true;
+        }
         let n_slots = um.tracker.n_slots();
-        let unique = dedup_eids(&active_eids);
-        *last_overflow = unique.len() > n_slots;
-        *last_eids = if *last_overflow { Vec::new() } else { cap_local_prefetch_eids(&unique, e_lo, e_hi, n_slots) };
+        // Order cold misses by (token_count desc, previous-step promotion earner desc, blob_bytes asc)
+        // before planning/queuing H2D fetches, and reuse `wave_counts` cleanly (zeroed on return).
+        let ordered_unique = order_active_eids_for_fetch(
+            &active_eids,
+            last_eids,
+            expert_blob_bytes,
+            |e| um.tracker.resident_slot(e).is_some(),
+            &mut sc.route_ov.wave_counts,
+        );
+        *last_overflow = ordered_unique.len() > n_slots;
+        *last_eids =
+            if *last_overflow { Vec::new() } else { cap_local_prefetch_eids(&ordered_unique, e_lo, e_hi, n_slots) };
 
         let mut first_wave = true;
-        um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
-            let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
-            first_wave = false;
+        let run_wave = |sc: &mut Scratch,
+                        out: &mut CudaSlice<f32>,
+                        first_wave: &mut bool,
+                        wts_loaded: &mut bool,
+                        um_ref: &UnifiedMoeLayer,
+                        plan: &SlotPlan,
+                        has_cpu_fb: bool|
+         -> Result<()> {
+            let filter_gpu_pairs = !*first_wave || !plan.deferred_wave.is_empty() || has_cpu_fb;
+            let sync_after_wave = !*first_wave || !plan.deferred_wave.is_empty();
+            *first_wave = false;
             let i8_tiles = sc.i8_tiles.as_mut().context("glm5 tiered MoE missing i8_tiles scratch")?;
             let i8_up = sc.i8_up.as_mut().context("glm5 tiered MoE missing i8_up scratch")?;
             let gate = um_ref.gate.as_ref().context("glm5 tiered MoE missing gate matrix")?;
             if rows == 1 {
-                if !multi_wave {
+                if !filter_gpu_pairs {
                     gate.launch(
                         i8m,
                         self.s(),
@@ -3047,9 +3208,9 @@ impl Ctx<'_> {
                         true,
                     )?;
                 } else {
-                    if !wts_loaded {
+                    if !*wts_loaded {
                         sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
-                        wts_loaded = true;
+                        *wts_loaded = true;
                     }
                     let gen = sc.route_ov.next_gen();
                     for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
@@ -3136,8 +3297,8 @@ impl Ctx<'_> {
                     }
                 }
             } else {
-                // Filter foreign (and out-of-wave) experts to `u32::MAX` using reusable pinned/device
-                // buffers and compute exact `BM=16` tile counts to eliminate ~75-95% of empty CTAs.
+                // Filter foreign (and out-of-wave / CPU-fallback) experts to `u32::MAX` using reusable
+                // pinned/device buffers and compute exact `BM=16` tile counts to eliminate ~75-95% of empty CTAs.
                 let gen = sc.route_ov.next_gen();
                 for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
                     if e < sc.route_ov.wave_seen.len() {
@@ -3239,11 +3400,224 @@ impl Ctx<'_> {
                     true,
                 )?;
             }
-            if multi_wave {
+            // Wait for this wave's kernels before any next wave's async H2D overwrites VRAM slots.
+            // Do NOT sync when only overlapping CPU fallback with this single GPU wave.
+            if sync_after_wave {
                 self.s().synchronize()?;
             }
             Ok(())
-        })?;
+        };
+
+        if um.is_resident() {
+            let empty = SlotPlan::empty();
+            run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &empty, false)?;
+        } else {
+            // Drive planning through `plan_step_with_share` so stochastic admission rounding
+            // replaces any `floor(share * misses)` truncation automatically when hybrid CPU
+            // fallback is active (`gpu_only: false`).
+            um.tracker.decay_step();
+            if let Some(hints) = um.prefetch_experts.clone() {
+                if !hints.is_empty() {
+                    let lead = um.prefetch_lead_ticks;
+                    um.tracker.protect_experts(&hints, lead);
+                }
+            }
+            let mut plan = um.tracker.plan_step_with_share(&ordered_unique, hybrid.share);
+
+            // Verify every `plan.cpu_fallback` expert has pinned host planes across all 3 matrices
+            // (gate/up/down). Any expert lacking host planes (e.g. NVMe-backed) is safely routed
+            // back through GPU deferred waves.
+            sc.route_ov.cpu_fallback_eids.clear();
+            if !plan.cpu_fallback.is_empty() {
+                let matrices_ok = matches!(
+                    (um.gate.as_ref(), &um.up, &um.down),
+                    (Some(UnifiedI8Matrix::Tiered(_)), UnifiedI8Matrix::Tiered(_), UnifiedI8Matrix::Tiered(_))
+                );
+                if layer_cpu_ok && matrices_ok {
+                    let g = match um.gate.as_ref() {
+                        Some(UnifiedI8Matrix::Tiered(m)) => m,
+                        _ => unreachable!(),
+                    };
+                    let u = match &um.up {
+                        UnifiedI8Matrix::Tiered(m) => m,
+                        _ => unreachable!(),
+                    };
+                    let d = match &um.down {
+                        UnifiedI8Matrix::Tiered(m) => m,
+                        _ => unreachable!(),
+                    };
+                    for eid in plan.cpu_fallback.drain(..) {
+                        if g.host_expert_planes(eid).is_some()
+                            && u.host_expert_planes(eid).is_some()
+                            && d.host_expert_planes(eid).is_some()
+                        {
+                            sc.route_ov.cpu_fallback_eids.push(eid);
+                        } else {
+                            plan.deferred_wave.push(eid);
+                        }
+                    }
+                } else {
+                    plan.deferred_wave.append(&mut plan.cpu_fallback);
+                }
+            }
+            let has_cpu_fb = !sc.route_ov.cpu_fallback_eids.is_empty();
+
+            // Queue async H2D staging for GPU-admitted misses first.
+            if !plan.load.is_empty() {
+                let _ = um.stage_loads_async(self.s(), &plan.load)?;
+            }
+
+            // Overlapped async D2H of `sc.curn` (+ `sc.wts` if not yet on host) ONLY when
+            // `plan.cpu_fallback` is non-empty, so 100%-hit steps pay zero extra traffic.
+            let x_elems = rows * c.hidden;
+            let cpu_x_async = if has_cpu_fb && sc.route_ov.cpu_x_pin.is_available() {
+                if let (Some(cpu_ev), Some(done_ev)) =
+                    (sc.route_ov.cpu_ev.as_ref(), sc.route_ov.cpu_d2h_done_ev.as_ref())
+                {
+                    cpu_ev.record(self.s())?;
+                    sc.route_ov.d2h_stream.wait(cpu_ev)?;
+                    sc.route_ov.cpu_x_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.curn, 0, x_elems, 0)?;
+                    if !wts_loaded && sc.route_ov.wts_pin.is_available() {
+                        sc.route_ov.wts_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
+                    }
+                    done_ev.record(&sc.route_ov.d2h_stream)?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            um.wait_loads(self.s())?;
+            // Launch GPU wave asynchronously BEFORE running CPU cold-expert SwiGLU so both run
+            // simultaneously (`active_resident + plan.load` on GPU || `cpu_fallback` on AVX2 cores).
+            run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &plan, has_cpu_fb)?;
+
+            if has_cpu_fb {
+                let cpu_x_fallback_vec;
+                let cpu_x_slice: &[f32] = if cpu_x_async {
+                    sc.route_ov.cpu_d2h_done_ev.as_ref().unwrap().synchronize()?;
+                    if !wts_loaded && sc.route_ov.wts_pin.is_available() {
+                        sc.route_ov.wts_host_tmp.clear();
+                        // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `wts_pin`.
+                        let wsrc = unsafe { sc.route_ov.wts_pin.slice::<f32>(0, n_pairs) };
+                        sc.route_ov.wts_host_tmp.extend_from_slice(wsrc);
+                        wts_loaded = true;
+                    }
+                    // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `cpu_x_pin`.
+                    unsafe { sc.route_ov.cpu_x_pin.slice::<f32>(0, x_elems) }
+                } else {
+                    cpu_x_fallback_vec = self.s().clone_dtoh(&sc.curn.slice(0..x_elems))?;
+                    &cpu_x_fallback_vec
+                };
+                if !wts_loaded {
+                    sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                }
+
+                let (
+                    Some(UnifiedI8Matrix::Tiered(g_mat)),
+                    UnifiedI8Matrix::Tiered(u_mat),
+                    UnifiedI8Matrix::Tiered(d_mat),
+                ) = (um.gate.as_ref(), &um.up, &um.down)
+                else {
+                    unreachable!("validated tiered matrices above")
+                };
+
+                let hidden = c.hidden;
+                sc.route_ov.cpu_partial_host.clear();
+                sc.route_ov.cpu_partial_host.resize(x_elems, 0.0);
+                sc.route_ov.cpu_gate_host.resize(n_ff, 0.0);
+                sc.route_ov.cpu_up_host.resize(n_ff, 0.0);
+                sc.route_ov.cpu_down_host.resize(hidden, 0.0);
+
+                let t_cpu = std::time::Instant::now();
+                let mut cpu_bytes = 0usize;
+                let exp_bytes = g_mat.expert_bytes() + u_mat.expert_bytes() + d_mat.expert_bytes();
+                for &eid in &sc.route_ov.cpu_fallback_eids {
+                    sc.route_ov.cpu_row_wt_tmp.clear();
+                    for (p, &id_u32) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                        if id_u32 as usize == eid {
+                            let row = p / c.top_k;
+                            let wt = sc.route_ov.wts_host_tmp[p];
+                            sc.route_ov.cpu_row_wt_tmp.push((row, wt));
+                        }
+                    }
+                    if sc.route_ov.cpu_row_wt_tmp.is_empty() {
+                        continue;
+                    }
+                    cpu_bytes += exp_bytes;
+                    if sc.route_ov.cpu_row_wt_tmp.len() == 1 {
+                        let (row, wt) = sc.route_ov.cpu_row_wt_tmp[0];
+                        let x_row = &cpu_x_slice[row * hidden..(row + 1) * hidden];
+                        g_mat.cpu_matvec_expert(eid, x_row, &mut sc.route_ov.cpu_gate_host)?;
+                        u_mat.cpu_matvec_expert(eid, x_row, &mut sc.route_ov.cpu_up_host)?;
+                        glm5_cpu_swiglu_inplace(&mut sc.route_ov.cpu_gate_host, &sc.route_ov.cpu_up_host, limit);
+                        d_mat.cpu_matvec_expert(eid, &sc.route_ov.cpu_gate_host, &mut sc.route_ov.cpu_down_host)?;
+                        let dst = &mut sc.route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
+                        for (o, &dv) in dst.iter_mut().zip(sc.route_ov.cpu_down_host.iter()) {
+                            *o += wt * dv;
+                        }
+                    } else {
+                        let r_cnt = sc.route_ov.cpu_row_wt_tmp.len();
+                        let xs: Vec<&[f32]> = sc
+                            .route_ov
+                            .cpu_row_wt_tmp
+                            .iter()
+                            .map(|&(row, _)| &cpu_x_slice[row * hidden..(row + 1) * hidden])
+                            .collect();
+                        let mut g_bufs = vec![0.0f32; r_cnt * n_ff];
+                        let mut u_bufs = vec![0.0f32; r_cnt * n_ff];
+                        {
+                            let mut gs: Vec<&mut [f32]> = g_bufs.chunks_exact_mut(n_ff).collect();
+                            g_mat.cpu_matvec_expert_batch(eid, &xs, &mut gs)?;
+                        }
+                        {
+                            let mut us: Vec<&mut [f32]> = u_bufs.chunks_exact_mut(n_ff).collect();
+                            u_mat.cpu_matvec_expert_batch(eid, &xs, &mut us)?;
+                        }
+                        glm5_cpu_swiglu_inplace(&mut g_bufs, &u_bufs, limit);
+                        let g_refs: Vec<&[f32]> = g_bufs.chunks_exact(n_ff).collect();
+                        let mut d_bufs = vec![0.0f32; r_cnt * hidden];
+                        {
+                            let mut ds: Vec<&mut [f32]> = d_bufs.chunks_exact_mut(hidden).collect();
+                            d_mat.cpu_matvec_expert_batch(eid, &g_refs, &mut ds)?;
+                        }
+                        for (ri, &(row, wt)) in sc.route_ov.cpu_row_wt_tmp.iter().enumerate() {
+                            let dst = &mut sc.route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
+                            let src = &d_bufs[ri * hidden..(ri + 1) * hidden];
+                            for (o, &dv) in dst.iter_mut().zip(src.iter()) {
+                                *o += wt * dv;
+                            }
+                        }
+                    }
+                }
+                let cpu_secs = t_cpu.elapsed().as_secs_f64();
+                if cpu_secs > 0.0 && cpu_bytes > 0 {
+                    hybrid.observe_cpu_bw((cpu_bytes as f64) / cpu_secs / 1e9);
+                }
+            }
+
+            while !plan.deferred_wave.is_empty() {
+                ensure!(um.tracker.n_slots() > 0, "glm5: deferred tiered experts remain with n_slots == 0");
+                let next = std::mem::take(&mut plan.deferred_wave);
+                plan = um.stage_deferred_wave(self.s(), &next)?;
+                if plan.load.is_empty() && plan.active_resident.is_empty() {
+                    break;
+                }
+                run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &plan, false)?;
+            }
+
+            if has_cpu_fb {
+                h2d_copy_async_slice(
+                    self.s(),
+                    &sc.route_ov.cpu_partial_host[..x_elems],
+                    &mut sc.route_ov.cpu_partial_pin,
+                    &mut sc.mix_out,
+                )?;
+                self.k.add_assign(out, &sc.mix_out, x_elems as u32)?;
+            }
+        }
         Ok(())
     }
 
@@ -3256,6 +3630,7 @@ impl Ctx<'_> {
         out: &mut CudaSlice<f32>,
         rank0: bool,
         ok_xn: bool,
+        hybrid: &mut HybridShareController,
         last_eids: &mut Vec<usize>,
         last_overflow: &mut bool,
     ) -> Result<()> {
@@ -3442,11 +3817,13 @@ impl Ctx<'_> {
                         self.run_unified_resident_moe(sc, *n_ff, um, out, limit, a_xn_ready, out_seeded)?;
                         return Ok(());
                     }
-                    MoeExperts::Tiered { layer: unified, .. } => {
+                    MoeExperts::Tiered { layer: unified, expert_blob_bytes, .. } => {
                         self.run_unified_tiered_moe(
                             sc,
                             *n_ff,
                             unified,
+                            *expert_blob_bytes,
+                            hybrid,
                             out,
                             limit,
                             a_xn_ready,
@@ -3812,6 +4189,7 @@ impl Glm5Backend {
                     &mut self.ar_ffn[gi],
                     gi == 0,
                     ok_xn,
+                    &mut self.hybrid,
                     &mut self.last_active_eids[gi][il],
                     &mut self.last_overflow[gi][il],
                 )?;
@@ -4086,6 +4464,7 @@ impl Glm5Backend {
                     &mut self.ar_ffn[gi],
                     gi == 0,
                     ok_xn,
+                    &mut self.hybrid,
                     &mut self.last_active_eids[gi][il],
                     &mut self.last_overflow[gi][il],
                 )?;
@@ -4483,5 +4862,43 @@ mod tests {
         assert!(kept > 0 && zeroed > 0, "expected EP split: kept={kept} zeroed={zeroed}");
         let total: f32 = wts.iter().sum();
         assert!(total > 0.0 && total <= 2.5 + 1e-4, "total={total}");
+    }
+
+    #[test]
+    fn order_active_eids_orders_misses_and_clears_counts() {
+        let mut counts = vec![0usize; 16];
+        // Resident hits: 2 (x1), 7 (x2).
+        // Cold misses: 9 (x1, prev), 4 (x3), 5 (x1, not prev), 1 (x1, prev).
+        let active = [9, 4, 2, 4, 7, 5, 4, 7, 1, 99];
+        let prev = [1, 9];
+        let ordered = order_active_eids_for_fetch(&active, &prev, 1024, |e| e == 2 || e == 7, &mut counts);
+        // Hits stay first in first-seen order (2, 7); misses ordered by (count desc, prev desc, eid asc).
+        assert_eq!(ordered, vec![2, 7, 4, 1, 9, 5]);
+        assert!(counts.iter().all(|&c| c == 0));
+
+        // While gpu_only=true, HybridShareController preserves LocalMaxxer default policy values.
+        let hybrid = HybridShareController::new(24.0, 1.0, true);
+        let mut policy = TieredSlotPolicy::default();
+        hybrid.apply_to_policy(&mut policy);
+        assert!(policy.gpu_only);
+        assert_eq!(policy.decay, TieredSlotPolicy::default().decay);
+        assert_eq!(policy.margin, TieredSlotPolicy::default().margin);
+        assert_eq!(dynamic_eviction_params(0.0, 24.0), (0.0, 0.70));
+    }
+
+    #[test]
+    fn glm5_cpu_swiglu_matches_ling_clamp_modes() {
+        let mut g_pos = vec![10.0f32, -2.0];
+        let u_pos = vec![12.0f32, -12.0];
+        glm5_cpu_swiglu_inplace(&mut g_pos, &u_pos, 5.0);
+        // Positive limit matches ling_swiglu_f32: min(silu(g), limit) * clamp(u, -limit, limit).
+        let s1 = -2.0f32 / (1.0 + 2.0f32.exp());
+        assert!((g_pos[0] - 5.0 * 5.0).abs() < 1e-5);
+        assert!((g_pos[1] - s1 * (-5.0)).abs() < 1e-5);
+
+        let mut g_zero = vec![3.0f32];
+        glm5_cpu_swiglu_inplace(&mut g_zero, &[2.0], 0.0);
+        let ref_val = (3.0f32 / (1.0 + (-3.0f32).exp())) * 2.0;
+        assert!((g_zero[0] - ref_val).abs() < 1e-5);
     }
 }
