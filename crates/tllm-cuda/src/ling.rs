@@ -277,77 +277,53 @@ struct Experts {
     ty: GgmlType,
 }
 
-/// Repacked `TLLM-INT8` grouped-MoE expert tensor; keeps `I8tcWeight` buffers alive behind the pointer tables.
-struct I8MoeExperts {
-    kind: crate::w4_marlin::I8tcKind,
-    #[allow(dead_code)]
-    weights: Vec<crate::w4_marlin::I8tcWeight>,
-    p0_ptrs: CudaSlice<u64>,
-    p1_ptrs: CudaSlice<u64>,
-    p2_ptrs: Option<CudaSlice<u64>>,
-}
-
-struct I8MoeLayer {
-    gate: I8MoeExperts,
-    up: I8MoeExperts,
-    down: I8MoeExperts,
+/// True when `TLLM-INT8` MoE kernels (`launch_m1` / `launch_grouped`) support `(ty, n_in)`.
+fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
+    crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && crate::w4_marlin::W4MarlinKernels::supports_i8_moe(ty, n_in)
 }
 
 fn i8_expert_bytes(ty: GgmlType, n_in: usize, n_out: usize, n_local: usize) -> usize {
-    if !crate::w4_marlin::W4MarlinKernels::i8tc_enabled() || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty, n_in)
-    {
+    if !supports_i8_moe(ty, n_in) {
         return 0;
     }
     crate::w4_marlin::W4MarlinKernels::i8tc_bytes(ty, n_in, n_out).saturating_mul(n_local)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn repack_i8_experts(
+/// Repack one 3-D GGUF expert tensor straight into a single-copy `Resident` [`UnifiedI8Matrix`].
+/// Peak temporary VRAM is bounded to one raw expert (`tmp`).
+fn load_resident_i8_matrix(
+    g: &Gguf,
     s: &Arc<CudaStream>,
     w4k: &crate::w4_marlin::W4MarlinKernels,
-    dev: &CudaSlice<u8>,
-    ty: GgmlType,
-    n_in: usize,
-    n_out: usize,
-    n_exp: usize,
-    lo: usize,
-    hi: usize,
-) -> Result<Option<I8MoeExperts>> {
-    if n_exp > 512
-        || lo >= hi
-        || hi > n_exp
-        || !crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
-        || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty, n_in)
-    {
-        return Ok(None);
-    }
-    let per = ty.bytes_for((n_in * n_out) as u64);
-    ensure!(dev.len() >= (hi - lo) * per, "repack_i8_experts: dev buffer {} < {}", dev.len(), (hi - lo) * per);
-    let mut p0_tbl = vec![0u64; n_exp];
-    let mut p1_tbl = vec![0u64; n_exp];
-    let mut p2_tbl = vec![0u64; n_exp];
-    let mut has_p2 = false;
+    name: &str,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<(UnifiedI8Matrix, GgmlType)> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(
+        n_exp > 0 && n_exp <= 512 && supports_i8_moe(t.ty, n_in),
+        "{name}: resident TLLM-INT8 unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
     let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
-    let mut weights = Vec::with_capacity(hi - lo);
-    let mut tmp = s.alloc_zeros::<u8>(per + 64)?;
-    for e in lo..hi {
-        let local = e - lo;
-        s.memcpy_dtod(&dev.slice(local * per..(local + 1) * per), &mut tmp.slice_mut(0..per))?;
-        let w = w4k.repack_i8tc(s, &tmp, ty, n_in, n_out)?;
+    let mut weights = Vec::with_capacity(n_exp);
+    let mut global_indices = Vec::with_capacity(n_exp);
+    for e in 0..n_exp {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
         kind = w.kind;
-        p0_tbl[e] = w.p0.device_ptr(s).0;
-        p1_tbl[e] = w.p1.device_ptr(s).0;
-        if let Some(p2) = w.p2.as_ref() {
-            p2_tbl[e] = p2.device_ptr(s).0;
-            has_p2 = true;
-        }
         weights.push(w);
+        global_indices.push(e);
     }
     s.synchronize()?;
-    let p0_ptrs = s.clone_htod(&p0_tbl)?;
-    let p1_ptrs = s.clone_htod(&p1_tbl)?;
-    let p2_ptrs = if has_p2 { Some(s.clone_htod(&p2_tbl)?) } else { None };
-    Ok(Some(I8MoeExperts { kind, weights, p0_ptrs, p1_ptrs, p2_ptrs }))
+    let mat = UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)?;
+    Ok((mat, t.ty))
 }
 
 /// Repack one 3-D expert tensor expert-by-expert directly into page-locked host `(p0, p1, p2)`
@@ -366,7 +342,7 @@ fn load_tiered_i8_matrix(
     ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
     ensure!(
-        n_exp <= 512 && crate::w4_marlin::W4MarlinKernels::supports_i8tc(t.ty, n_in),
+        n_exp > 0 && n_exp <= 512 && supports_i8_moe(t.ty, n_in),
         "{name}: tiered TLLM-INT8 fallback unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
         t.ty
     );
@@ -561,12 +537,17 @@ enum Mix {
 
 #[allow(clippy::large_enum_variant)]
 enum MoeExperts {
-    Resident {
-        gate: Experts,
-        up: Experts,
-        down: Experts,
-        i8: Option<I8MoeLayer>,
+    /// Single-copy GPU-resident `TLLM-INT8` experts (`launch_m1` at `M=1`, `launch_grouped` at `M>=2`).
+    ResidentUnified {
+        layer: Box<UnifiedMoeLayer>,
+        #[allow(dead_code)]
+        gate_ty: GgmlType,
+        #[allow(dead_code)]
+        up_ty: GgmlType,
+        #[allow(dead_code)]
+        down_ty: GgmlType,
     },
+    /// Tiered `TLLM-INT8` experts backed by pinned host RAM + bounded VRAM slot pool.
     Tiered {
         layer: Box<std::cell::RefCell<UnifiedMoeLayer>>,
         #[allow(dead_code)]
@@ -576,14 +557,18 @@ enum MoeExperts {
         #[allow(dead_code)]
         down_ty: GgmlType,
     },
+    /// Raw GGUF expert fallback when `canon`/`i8moe` is unavailable or `supports_i8_moe` is `false`.
+    ResidentRaw { gate: Experts, up: Experts, down: Experts },
 }
 
 impl MoeExperts {
     #[allow(dead_code)]
     fn tys(&self) -> (GgmlType, GgmlType, GgmlType) {
         match self {
-            Self::Resident { gate, up, down, .. } => (gate.ty, up.ty, down.ty),
-            Self::Tiered { gate_ty, up_ty, down_ty, .. } => (*gate_ty, *up_ty, *down_ty),
+            Self::ResidentUnified { gate_ty, up_ty, down_ty, .. } | Self::Tiered { gate_ty, up_ty, down_ty, .. } => {
+                (*gate_ty, *up_ty, *down_ty)
+            }
+            Self::ResidentRaw { gate, up, down } => (gate.ty, up.ty, down.ty),
         }
     }
 }
@@ -815,7 +800,6 @@ pub struct LingBackend {
     /// Per-step activation scratch `(act_fp8 [max_rows * max_fp8_in], act_scale [max_rows])` for `Fp8Kernels`.
     fp8_scratch: std::cell::RefCell<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
     i8moe: Option<crate::w4_marlin::I8MoeKernels>,
-    i8moe_min: usize,
     layers: Vec<Layer>,
     token_embd: Option<QuantWeight>,
     out_norm: CudaSlice<f32>,
@@ -1130,126 +1114,193 @@ impl LingBackend {
         see_dims(c.n_ff_shared, c.hidden);
         let dense_scratch_bytes = ((dense_max_w + max_rows * dense_max_in) * std::mem::size_of::<u16>()) as u64;
 
-        let mut n_res = 0usize;
+        let moe_lo = c.n_dense.max(lo);
+        let n_moe_stage = hi.saturating_sub(moe_lo);
+        let mut layer_i8_need = vec![0u64; n_moe_stage];
+        let mut layer_i8_slot_bytes = vec![0u64; n_moe_stage];
+        let mut peak_per_raw = 0usize;
+        let mut first_skip: Option<(usize, GgmlType, GgmlType, GgmlType)> = None;
+        for il in moe_lo..hi {
+            let p = format!("blk.{il}");
+            let g_t = g.tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+            let u_t = g.tensor(&format!("{p}.ffn_up_exps.weight"))?;
+            let d_t = g.tensor(&format!("{p}.ffn_down_exps.weight"))?;
+            peak_per_raw = peak_per_raw
+                .max(g_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64))
+                .max(u_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64))
+                .max(d_t.ty.bytes_for((c.n_ff_exp * c.hidden) as u64));
+            let can_i8 = canon.is_some()
+                && i8moe.is_some()
+                && c.n_experts <= 512
+                && supports_i8_moe(g_t.ty, c.hidden)
+                && supports_i8_moe(u_t.ty, c.hidden)
+                && supports_i8_moe(d_t.ty, c.n_ff_exp);
+            if can_i8 {
+                let bg = i8_expert_bytes(g_t.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                let bu = i8_expert_bytes(u_t.ty, c.hidden, c.n_ff_exp, c.n_experts);
+                let bd = i8_expert_bytes(d_t.ty, c.n_ff_exp, c.hidden, c.n_experts);
+                let idx = il - moe_lo;
+                layer_i8_need[idx] = (bg + bu + bd + 3 * 3 * c.n_experts * std::mem::size_of::<u64>()) as u64;
+                layer_i8_slot_bytes[idx] = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, c.hidden, c.n_ff_exp)
+                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, c.hidden, c.n_ff_exp)
+                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, c.n_ff_exp, c.hidden))
+                    as u64;
+            } else if first_skip.is_none() {
+                first_skip = Some((il, g_t.ty, u_t.ty, d_t.ty));
+            }
+        }
+        if canon.is_some() && i8moe.is_some() && c.n_experts > 512 {
+            tracing::warn!(
+                n_experts = c.n_experts,
+                "Ling: skipping TLLM-INT8 MoE (tllm_i8_moe_sort requires n_experts <= 512)"
+            );
+        } else if let (Some(_), Some(_), Some((il, gt, ut, dt))) = (&canon, &i8moe, first_skip) {
+            tracing::info!(
+                layer = il,
+                gate = ?gt,
+                up = ?ut,
+                down = ?dt,
+                "Ling: falling back to raw MoE kernels for unsupported expert quant types"
+            );
+        }
+        let total_i8_need: u64 = layer_i8_need.iter().sum();
+        let min_tiered_slots = c.top_k.clamp(1, c.n_experts) as u64;
+        let mut repack_tmp =
+            if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
+                Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
+            } else {
+                None
+            };
+
+        let mut n_res_unified = 0usize;
+        let mut n_res_raw = 0usize;
         let mut n_tiered = 0usize;
         let mut tiered_logged = false;
-        for il in c.n_dense.max(lo)..hi {
+        for il in moe_lo..hi {
             let p = format!("blk.{il}");
             let g_name = format!("{p}.ffn_gate_exps.weight");
             let u_name = format!("{p}.ffn_up_exps.weight");
             let d_name = format!("{p}.ffn_down_exps.weight");
-            let need = (expert_bytes(&g, &g_name)? + expert_bytes(&g, &u_name)? + expert_bytes(&g, &d_name)?) as u64;
+            let idx = il - moe_lo;
+            let need_i8 = layer_i8_need[idx];
             let router = load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?;
             let bias = load_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?;
             let sh_gate = load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?;
             let sh_up = load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?;
             let sh_down = load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?;
-            let experts = if need <= budget {
-                budget -= need;
-                n_res += 1;
-                MoeExperts::Resident {
+            let experts = if need_i8 > 0 {
+                let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
+                let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
+                // When not all layers fit resident, keep enough budget for `top_k` slots per remaining
+                // tiered layer when feasible so Resident -> Tiered transitions don't starve slots.
+                let rem_min_tiered = if total_i8_need > budget {
+                    layer_i8_slot_bytes[idx + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+                } else {
+                    0
+                };
+                if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
+                    budget -= need_i8;
+                    let (u_gate, gate_ty) = load_resident_i8_matrix(&g, &s, &can.k, &g_name, tmp)?;
+                    let (u_up, up_ty) = load_resident_i8_matrix(&g, &s, &can.k, &u_name, tmp)?;
+                    let (u_down, down_ty) = load_resident_i8_matrix(&g, &s, &can.k, &d_name, tmp)?;
+                    let tracker = SlotTracker::new(c.n_experts, 0, TieredSlotPolicy::default());
+                    let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                    n_res_unified += 1;
+                    MoeExperts::ResidentUnified { layer: Box::new(um), gate_ty, up_ty, down_ty }
+                } else {
+                    // Once a layer enters Tiered, reserve all remaining VRAM for the tiered slot
+                    // pool so smaller tail layers don't steal from the pool budget.
+                    budget = 0;
+                    let rem_tiered = layer_i8_need[idx..].iter().filter(|&&b| b > 0).count();
+                    let mut rem_shared_router_bytes = 0u64;
+                    for j in (il + 1)..hi {
+                        let pj = format!("blk.{j}");
+                        for suffix in [
+                            "ffn_gate_inp.weight",
+                            "exp_probs_b.bias",
+                            "ffn_gate_shexp.weight",
+                            "ffn_up_shexp.weight",
+                            "ffn_down_shexp.weight",
+                        ] {
+                            if let Ok(t) = g.tensor(&format!("{pj}.{suffix}")) {
+                                rem_shared_router_bytes = rem_shared_router_bytes.saturating_add(t.n_bytes() as u64);
+                            }
+                        }
+                    }
+                    let slot_bytes = layer_i8_slot_bytes[idx];
+                    let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                    // `tmp` is already allocated in `repack_tmp`; reserve only one expert's `I8tcWeight`.
+                    let headroom = tiered_reserve
+                        .saturating_add(dense_scratch_bytes)
+                        .saturating_add(i8_scratch_bytes)
+                        .saturating_add(rem_shared_router_bytes)
+                        .saturating_add(ptr_table_bytes)
+                        .saturating_add(slot_bytes);
+                    let cur_free = ctx.mem_get_info()?.0 as u64;
+                    ensure!(
+                        cur_free > headroom.saturating_add(slot_bytes),
+                        "Ling: layer {il} tiered experts need at least {:.1} MiB for 1 VRAM slot + {:.1} MiB headroom, \
+                         but only {:.1} MiB VRAM is free",
+                        slot_bytes as f64 / (1u64 << 20) as f64,
+                        headroom as f64 / (1u64 << 20) as f64,
+                        cur_free as f64 / (1u64 << 20) as f64
+                    );
+                    let pool_budget = cur_free.saturating_sub(headroom);
+                    let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                    let n_slots = match tiered_slots_override {
+                        Some(ov) => ov.clamp(1, c.n_experts),
+                        None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, c.n_experts),
+                    };
+                    if !tiered_logged {
+                        tiered_logged = true;
+                        tracing::info!(
+                            first_layer = il,
+                            rem_tiered,
+                            n_slots,
+                            top_k = c.top_k,
+                            slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                            free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                            headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                            "Ling: falling back to UnifiedMoeLayer::Tiered (pinned host RAM + bounded VRAM slots)"
+                        );
+                        if n_slots < c.top_k {
+                            tracing::warn!(
+                                n_slots,
+                                top_k = c.top_k,
+                                "Ling: tiered VRAM slots < top_k; single-token decode will split into multiple waves"
+                            );
+                        }
+                    }
+                    let (u_gate, gate_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &g_name, n_slots, tmp)?;
+                    let (u_up, up_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &u_name, n_slots, tmp)?;
+                    let (u_down, down_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &d_name, n_slots, tmp)?;
+                    let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
+                    let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                    n_tiered += 1;
+                    MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
+                }
+            } else {
+                let need_raw = (expert_bytes(&g, &g_name)?
+                    + expert_bytes(&g, &u_name)?
+                    + expert_bytes(&g, &d_name)?
+                    + (3 * c.n_experts * std::mem::size_of::<u64>())) as u64;
+                ensure!(
+                    need_raw <= budget,
+                    "Ling: layer {il} raw experts ({:.2} GB) do not fit in {:.2} GB remaining VRAM, \
+                     and TLLM-INT8 tiered fallback is unavailable (canon={}, i8moe={}, n_experts={})",
+                    need_raw as f64 / 1e9,
+                    budget as f64 / 1e9,
+                    canon.is_some(),
+                    i8moe.is_some(),
+                    c.n_experts
+                );
+                budget -= need_raw;
+                n_res_raw += 1;
+                MoeExperts::ResidentRaw {
                     gate: load_experts(&g, &s, &g_name)?,
                     up: load_experts(&g, &s, &u_name)?,
                     down: load_experts(&g, &s, &d_name)?,
-                    i8: None,
                 }
-            } else {
-                let can = canon.as_ref().with_context(|| {
-                    format!(
-                        "Ling: layer {il} experts ({:.2} GB) do not fit in {:.2} GB remaining VRAM, \
-                         and CanonicalLinear PTX is unavailable for tiered TLLM-INT8 fallback",
-                        need as f64 / 1e9,
-                        budget as f64 / 1e9
-                    )
-                })?;
-                ensure!(
-                    i8moe.is_some(),
-                    "Ling: layer {il} experts ({:.2} GB) do not fit in {:.2} GB remaining VRAM, \
-                     and I8MoeKernels PTX is unavailable for tiered TLLM-INT8 fallback",
-                    need as f64 / 1e9,
-                    budget as f64 / 1e9
-                );
-                // Once a layer enters Tiered, reserve all remaining VRAM for the tiered slot
-                // pool so smaller tail layers don't steal from the pool budget.
-                budget = 0;
-                let rem_tiered = hi - il;
-                let mut rem_shared_router_bytes = 0u64;
-                for j in (il + 1)..hi {
-                    let pj = format!("blk.{j}");
-                    for suffix in [
-                        "ffn_gate_inp.weight",
-                        "exp_probs_b.bias",
-                        "ffn_gate_shexp.weight",
-                        "ffn_up_shexp.weight",
-                        "ffn_down_shexp.weight",
-                    ] {
-                        if let Ok(t) = g.tensor(&format!("{pj}.{suffix}")) {
-                            rem_shared_router_bytes = rem_shared_router_bytes.saturating_add(t.n_bytes() as u64);
-                        }
-                    }
-                }
-                let g_t = g.tensor(&g_name)?;
-                let u_t = g.tensor(&u_name)?;
-                let d_t = g.tensor(&d_name)?;
-                let g_per_raw = g_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64);
-                let u_per_raw = u_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64);
-                let d_per_raw = d_t.ty.bytes_for((c.n_ff_exp * c.hidden) as u64);
-                let peak_per_raw = g_per_raw.max(u_per_raw).max(d_per_raw);
-                let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, c.hidden, c.n_ff_exp)
-                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, c.hidden, c.n_ff_exp)
-                    + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, c.n_ff_exp, c.hidden))
-                    as u64;
-                let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
-                let repack_tmp_bytes = (peak_per_raw + 64) as u64 + slot_bytes;
-                let headroom = tiered_reserve
-                    .saturating_add(dense_scratch_bytes)
-                    .saturating_add(i8_scratch_bytes)
-                    .saturating_add(rem_shared_router_bytes)
-                    .saturating_add(ptr_table_bytes)
-                    .saturating_add(repack_tmp_bytes);
-                let cur_free = ctx.mem_get_info()?.0 as u64;
-                ensure!(
-                    cur_free > headroom.saturating_add(slot_bytes),
-                    "Ling: layer {il} tiered experts need at least {:.1} MiB for 1 VRAM slot + {:.1} MiB headroom, \
-                     but only {:.1} MiB VRAM is free",
-                    slot_bytes as f64 / (1u64 << 20) as f64,
-                    headroom as f64 / (1u64 << 20) as f64,
-                    cur_free as f64 / (1u64 << 20) as f64
-                );
-                let pool_budget = cur_free.saturating_sub(headroom);
-                let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
-                let n_slots = match tiered_slots_override {
-                    Some(ov) => ov.clamp(1, c.n_experts),
-                    None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, c.n_experts),
-                };
-                if !tiered_logged {
-                    tiered_logged = true;
-                    tracing::info!(
-                        first_layer = il,
-                        rem_tiered,
-                        n_slots,
-                        top_k = c.top_k,
-                        slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
-                        free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
-                        headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
-                        "Ling: falling back to UnifiedMoeLayer::Tiered (pinned host RAM + bounded VRAM slots)"
-                    );
-                    if n_slots < c.top_k {
-                        tracing::warn!(
-                            n_slots,
-                            top_k = c.top_k,
-                            "Ling: tiered VRAM slots < top_k; single-token decode will split into multiple waves"
-                        );
-                    }
-                }
-                let mut tmp = s.alloc_zeros::<u8>(peak_per_raw + 64)?;
-                let (u_gate, gate_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &g_name, n_slots, &mut tmp)?;
-                let (u_up, up_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &u_name, n_slots, &mut tmp)?;
-                let (u_down, down_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &d_name, n_slots, &mut tmp)?;
-                let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
-                let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
-                n_tiered += 1;
-                MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
             };
             let moe = MoeW { router, bias, experts, sh_gate, sh_up, sh_down };
             layers[il - lo].ffn = Ffn::Moe(Box::new(moe));
@@ -1257,6 +1308,7 @@ impl LingBackend {
                 tracing::info!("Ling: loaded {}/{} layers", il + 1, c.n_layers);
             }
         }
+        drop(repack_tmp);
         // bf16 scratch of the dense prefill / batched-decode GEMM: the largest dense weight and `max_rows` activations
         let mut max_w = c.hidden;
         let mut max_in = c.hidden;
@@ -1469,118 +1521,22 @@ impl LingBackend {
                 );
             }
         }
-        // ---- TLLM-INT8 grouped-MoE repack (routed experts, keeps raw dev for decode fallback) ----
-        if let (Some(can), Some(_)) = (&canon, &i8moe) {
-            if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && c.n_experts <= 512 {
-                let mut extra_i8 = 0u64;
-                let mut peak_tmp = 0u64;
-                for l in &layers {
-                    if let Ffn::Moe(m) = &l.ffn {
-                        if let MoeExperts::Resident { gate, up, down, .. } = &m.experts {
-                            let bg = i8_expert_bytes(gate.ty, c.hidden, c.n_ff_exp, c.n_experts);
-                            let bu = i8_expert_bytes(up.ty, c.hidden, c.n_ff_exp, c.n_experts);
-                            let bd = i8_expert_bytes(down.ty, c.n_ff_exp, c.hidden, c.n_experts);
-                            if bg > 0 && bu > 0 && bd > 0 {
-                                extra_i8 = extra_i8
-                                    .saturating_add(bg as u64)
-                                    .saturating_add(bu as u64)
-                                    .saturating_add(bd as u64)
-                                    .saturating_add((3 * 3 * c.n_experts * 8) as u64);
-                                peak_tmp = peak_tmp
-                                    .max(gate.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
-                                    .max(up.ty.bytes_for((c.hidden * c.n_ff_exp) as u64) as u64 + 64)
-                                    .max(down.ty.bytes_for((c.n_ff_exp * c.hidden) as u64) as u64 + 64);
-                            }
-                        }
-                    }
-                }
-                let scratch_extra = (tiles_u32 * 4 + up_f32 * 4) as u64;
-                let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
-                if extra_i8 > 0
-                    && free > extra_i8.saturating_add(scratch_extra).saturating_add(peak_tmp).saturating_add(3u64 << 30)
-                {
-                    let tr = std::time::Instant::now();
-                    let mut n_rep = 0usize;
-                    for l in &mut layers {
-                        if let Ffn::Moe(m) = &mut l.ffn {
-                            if let MoeExperts::Resident { gate, up, down, i8 } = &mut m.experts {
-                                if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(gate.ty, c.hidden)
-                                    || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(up.ty, c.hidden)
-                                    || !crate::w4_marlin::W4MarlinKernels::supports_i8tc(down.ty, c.n_ff_exp)
-                                {
-                                    continue;
-                                }
-                                let g_i8 = repack_i8_experts(
-                                    &s,
-                                    &can.k,
-                                    &gate.dev,
-                                    gate.ty,
-                                    c.hidden,
-                                    c.n_ff_exp,
-                                    c.n_experts,
-                                    0,
-                                    c.n_experts,
-                                )?;
-                                let u_i8 = repack_i8_experts(
-                                    &s,
-                                    &can.k,
-                                    &up.dev,
-                                    up.ty,
-                                    c.hidden,
-                                    c.n_ff_exp,
-                                    c.n_experts,
-                                    0,
-                                    c.n_experts,
-                                )?;
-                                let dn_i8 = repack_i8_experts(
-                                    &s,
-                                    &can.k,
-                                    &down.dev,
-                                    down.ty,
-                                    c.n_ff_exp,
-                                    c.hidden,
-                                    c.n_experts,
-                                    0,
-                                    c.n_experts,
-                                )?;
-                                if let (Some(g_mat), Some(u_mat), Some(d_mat)) = (g_i8, u_i8, dn_i8) {
-                                    *i8 = Some(I8MoeLayer { gate: g_mat, up: u_mat, down: d_mat });
-                                    n_rep += 1;
-                                }
-                            }
-                        }
-                    }
-                    if n_rep > 0 {
-                        sc.i8_tiles = Some(s.alloc_zeros::<u32>(tiles_u32)?);
-                        sc.i8_up = Some(s.alloc_zeros::<f32>(up_f32)?);
-                        tracing::info!(
-                            layers = n_rep,
-                            extra_mib = format_args!("{:.1}", extra_i8 as f64 / (1u64 << 20) as f64),
-                            ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
-                            "Ling: TLLM-INT8 grouped MoE expert repack complete"
-                        );
-                    }
-                } else if extra_i8 > 0 {
-                    tracing::info!(
-                        free_mib = free >> 20,
-                        need_mib =
-                            extra_i8.saturating_add(scratch_extra).saturating_add(peak_tmp).saturating_add(3u64 << 30)
-                                >> 20,
-                        "Ling: skipping TLLM-INT8 grouped MoE repack (insufficient VRAM headroom)"
-                    );
-                }
-            }
-        }
-        if n_tiered > 0 && sc.i8_tiles.is_none() {
+        if (n_res_unified > 0 || n_tiered > 0) && sc.i8_tiles.is_none() {
             sc.i8_tiles = Some(s.alloc_zeros::<u32>(tiles_u32)?);
             sc.i8_up = Some(s.alloc_zeros::<f32>(up_f32)?);
         }
         s.synchronize()?;
+        let n_res = n_res_unified + n_res_raw;
         if n_tiered == 0 {
-            tracing::info!("Ling: {n_res} MoE layers resident in VRAM ({:.1}s total)", t0.elapsed().as_secs_f32());
+            tracing::info!(
+                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_raw} raw) \
+                 ({:.1}s total)",
+                t0.elapsed().as_secs_f32()
+            );
         } else {
             tracing::info!(
-                "Ling: {n_res} MoE layers resident in VRAM, {n_tiered} tiered via UnifiedMoeLayer ({:.1}s total)",
+                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_raw} raw), \
+                 {n_tiered} tiered via UnifiedMoeLayer ({:.1}s total)",
                 t0.elapsed().as_secs_f32()
             );
         }
@@ -1595,7 +1551,6 @@ impl LingBackend {
             fp8_weights,
             fp8_scratch: std::cell::RefCell::new(fp8_scratch),
             i8moe,
-            i8moe_min: std::env::var("TLLM_LING_I8MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             layers,
             token_embd,
             out_norm,
@@ -1966,6 +1921,71 @@ impl LingBackend {
                 .all(|&t| crate::w4_marlin::W4MarlinKernels::supports_i8_moe(t, c.hidden))
     }
 
+    /// Run a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
+    /// `M>=2` uses grouped `BM=16` `launch_grouped`.
+    fn run_unified_resident_moe(
+        &self,
+        sc: &mut Scratch,
+        layer: &Layer,
+        um: &UnifiedMoeLayer,
+        rows: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let i8m = self.i8moe.as_ref().context("resident unified MoE requires I8MoeKernels")?;
+        let i8_tiles = sc.i8_tiles.as_mut().context("resident unified MoE missing i8_tiles scratch")?;
+        let i8_up = sc.i8_up.as_mut().context("resident unified MoE missing i8_up scratch")?;
+        let gate = um.gate.as_ref().context("Ling unified MoE missing gate matrix")?;
+        let n_pairs = rows * c.top_k;
+        if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
+            self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+        }
+        let max_tiles = if rows == 1 {
+            0
+        } else {
+            i8m.sort_pairs(&self.s, &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+        };
+        gate.launch(
+            i8m,
+            &self.s,
+            rows,
+            &mut sc.mid,
+            &sc.a_xn,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        um.up.launch(
+            i8m, &self.s, rows, i8_up, &sc.a_xn, &sc.ids, i8_tiles, &sc.ntiles, &sc.order, None, c.top_k, max_tiles,
+            false, false,
+        )?;
+        self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+        self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+        self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
+        um.down.launch(
+            i8m,
+            &self.s,
+            rows,
+            &mut sc.ffn_out,
+            &sc.a_mid,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            Some(&sc.wts),
+            c.top_k,
+            max_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
     /// Run a tiered MoE layer via [`UnifiedMoeLayer::run_waves`]: `M=1` uses zero-sort `launch_m1`,
     /// `M>1` uses grouped `BM=16` `launch_grouped`, and steps with `active_unique > n_slots` split
     /// cleanly across slot-sized waves without double-counting experts.
@@ -2224,159 +2244,18 @@ impl LingBackend {
                 }
                 self.mark("route");
                 match &w.experts {
+                    MoeExperts::ResidentUnified { layer: um, .. } => {
+                        if !self.skipped("moe") {
+                            self.run_unified_resident_moe(sc, layer, um, rows)?;
+                        }
+                    }
                     MoeExperts::Tiered { layer: unified, .. } => {
                         if !self.skipped("moe") {
                             self.run_unified_tiered_moe(sc, layer, unified, rows)?;
                         }
                     }
-                    MoeExperts::Resident { gate, up, down, i8 } => {
-                        let i8_ran = if !self.skipped("moe")
-                            && !self.skipped("i8moe")
-                            && rows >= self.i8moe_min
-                            && c.n_experts <= 512
-                        {
-                            if let (Some(i8m), Some(i8l), Some(i8_tiles), Some(i8_up)) =
-                                (self.i8moe.as_ref(), i8.as_ref(), sc.i8_tiles.as_mut(), sc.i8_up.as_mut())
-                            {
-                                let n_pairs = rows * c.top_k;
-                                if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
-                                    self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
-                                }
-                                let max_tiles = if rows == 1 {
-                                    None
-                                } else {
-                                    Some(i8m.sort_pairs(
-                                        &self.s,
-                                        &mut sc.order,
-                                        i8_tiles,
-                                        &mut sc.ntiles,
-                                        &sc.ids,
-                                        c.n_experts,
-                                        n_pairs,
-                                    )?)
-                                };
-                                if let Some(max_tiles) = max_tiles {
-                                    i8m.launch_grouped(
-                                        &self.s,
-                                        i8l.gate.kind,
-                                        &mut sc.mid,
-                                        &sc.a_xn,
-                                        i8_tiles,
-                                        &sc.ntiles,
-                                        &sc.order,
-                                        &i8l.gate.p0_ptrs,
-                                        &i8l.gate.p1_ptrs,
-                                        i8l.gate.p2_ptrs.as_ref(),
-                                        None,
-                                        c.hidden,
-                                        c.n_ff_exp,
-                                        c.top_k,
-                                        max_tiles,
-                                        false,
-                                        false,
-                                    )?;
-                                    i8m.launch_grouped(
-                                        &self.s,
-                                        i8l.up.kind,
-                                        i8_up,
-                                        &sc.a_xn,
-                                        i8_tiles,
-                                        &sc.ntiles,
-                                        &sc.order,
-                                        &i8l.up.p0_ptrs,
-                                        &i8l.up.p1_ptrs,
-                                        i8l.up.p2_ptrs.as_ref(),
-                                        None,
-                                        c.hidden,
-                                        c.n_ff_exp,
-                                        c.top_k,
-                                        max_tiles,
-                                        false,
-                                        false,
-                                    )?;
-                                } else {
-                                    i8m.launch_m1(
-                                        &self.s,
-                                        i8l.gate.kind,
-                                        &mut sc.mid,
-                                        &sc.a_xn,
-                                        &sc.ids,
-                                        &i8l.gate.p0_ptrs,
-                                        &i8l.gate.p1_ptrs,
-                                        i8l.gate.p2_ptrs.as_ref(),
-                                        None,
-                                        c.hidden,
-                                        c.n_ff_exp,
-                                        c.top_k,
-                                        false,
-                                        false,
-                                    )?;
-                                    i8m.launch_m1(
-                                        &self.s,
-                                        i8l.up.kind,
-                                        i8_up,
-                                        &sc.a_xn,
-                                        &sc.ids,
-                                        &i8l.up.p0_ptrs,
-                                        &i8l.up.p1_ptrs,
-                                        i8l.up.p2_ptrs.as_ref(),
-                                        None,
-                                        c.hidden,
-                                        c.n_ff_exp,
-                                        c.top_k,
-                                        false,
-                                        false,
-                                    )?;
-                                }
-                                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
-                                self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
-                                self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
-                                if let Some(max_tiles) = max_tiles {
-                                    i8m.launch_grouped(
-                                        &self.s,
-                                        i8l.down.kind,
-                                        &mut sc.ffn_out,
-                                        &sc.a_mid,
-                                        i8_tiles,
-                                        &sc.ntiles,
-                                        &sc.order,
-                                        &i8l.down.p0_ptrs,
-                                        &i8l.down.p1_ptrs,
-                                        i8l.down.p2_ptrs.as_ref(),
-                                        Some(&sc.wts),
-                                        c.n_ff_exp,
-                                        c.hidden,
-                                        c.top_k,
-                                        max_tiles,
-                                        true,
-                                        true,
-                                    )?;
-                                } else {
-                                    i8m.launch_m1(
-                                        &self.s,
-                                        i8l.down.kind,
-                                        &mut sc.ffn_out,
-                                        &sc.a_mid,
-                                        &sc.ids,
-                                        &i8l.down.p0_ptrs,
-                                        &i8l.down.p1_ptrs,
-                                        i8l.down.p2_ptrs.as_ref(),
-                                        Some(&sc.wts),
-                                        c.n_ff_exp,
-                                        c.hidden,
-                                        c.top_k,
-                                        true,
-                                        true,
-                                    )?;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if self.skipped("moe") || i8_ran {
+                    MoeExperts::ResidentRaw { gate, up, down } => {
+                        if self.skipped("moe") {
                         } else if rows >= self.grouped_min
                             && self.lk.moe_gemm.is_some()
                             && c.hidden.is_multiple_of(64)
