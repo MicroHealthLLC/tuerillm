@@ -1037,84 +1037,73 @@ impl Dory2Backend {
 
         // ---- canonical W4/W8/INT8 Tensor-Core repack (skip embeddings) ----
         if let Some(c) = &canon {
-            let mut extra = lm_head.as_ref().map_or(0u64, |w| w.w4_extra_bytes() as u64);
-            for (w, _) in &su.w.parts {
-                extra = extra.saturating_add(w.w4_extra_bytes() as u64);
-            }
-            for lw in &layers {
-                match &lw.mixer {
-                    Mixer::Gdp(g) => {
-                        for (w, _) in g.in_proj.parts.iter().chain(&g.out_proj.parts) {
-                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
-                        }
-                    }
-                    Mixer::Attn(a) => {
-                        for (w, _) in a.qkv.parts.iter().chain(&a.o.parts) {
-                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
-                        }
-                    }
-                    Mixer::Mlp(m) => {
-                        for (w, _) in m.up.parts.iter().chain(&m.down.parts) {
-                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
-                        }
-                    }
-                }
-                if let Some(cw) = &lw.cond {
-                    for p in [&cw.down, &cw.up].into_iter().flatten() {
-                        for (w, _) in &p.parts {
-                            extra = extra.saturating_add(w.w4_extra_bytes() as u64);
-                        }
-                    }
-                }
-            }
-            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
-            if free > extra.saturating_add(2u64 << 30) {
-                let mut n_rep = 0usize;
-                let t0 = std::time::Instant::now();
+            fn for_each_dense(
+                lm_head: &mut Option<QuantWeight>,
+                su: &mut SuW,
+                layers: &mut [Layer],
+                mut f: impl FnMut(&mut QuantWeight) -> Result<()>,
+            ) -> Result<()> {
                 if let Some(w) = lm_head.as_mut() {
-                    if c.repack(&s, w)? {
-                        n_rep += 1;
-                    }
+                    f(w)?;
                 }
                 for (w, _) in &mut su.w.parts {
-                    if c.repack(&s, w)? {
-                        n_rep += 1;
-                    }
+                    f(w)?;
                 }
-                for lw in &mut layers {
+                for lw in layers.iter_mut() {
                     match &mut lw.mixer {
                         Mixer::Gdp(g) => {
                             for (w, _) in g.in_proj.parts.iter_mut().chain(&mut g.out_proj.parts) {
-                                if c.repack(&s, w)? {
-                                    n_rep += 1;
-                                }
+                                f(w)?;
                             }
                         }
                         Mixer::Attn(a) => {
                             for (w, _) in a.qkv.parts.iter_mut().chain(&mut a.o.parts) {
-                                if c.repack(&s, w)? {
-                                    n_rep += 1;
-                                }
+                                f(w)?;
                             }
                         }
                         Mixer::Mlp(m) => {
                             for (w, _) in m.up.parts.iter_mut().chain(&mut m.down.parts) {
-                                if c.repack(&s, w)? {
-                                    n_rep += 1;
-                                }
+                                f(w)?;
                             }
                         }
                     }
                     if let Some(cw) = &mut lw.cond {
                         for p in [&mut cw.down, &mut cw.up].into_iter().flatten() {
                             for (w, _) in &mut p.parts {
-                                if c.repack(&s, w)? {
-                                    n_rep += 1;
-                                }
+                                f(w)?;
                             }
                         }
                     }
                 }
+                Ok(())
+            }
+            let mut extra = 0u64;
+            let mut nvfp4_total = 0u64;
+            for_each_dense(&mut lm_head, &mut su, &mut layers, |w| {
+                if w.ty == GgmlType::NVFP4 {
+                    // Companion repack keeps raw `w.bytes` intact for fast `m <= 8` dp4a GEMV.
+                    if w.i8tc.is_none() && w.n_in.is_multiple_of(64) {
+                        nvfp4_total = nvfp4_total.saturating_add(crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                            GgmlType::NVFP4,
+                            w.n_in,
+                            w.n_out,
+                        ) as u64);
+                    }
+                } else {
+                    extra = extra.saturating_add(w.w4_extra_bytes() as u64);
+                }
+                Ok(())
+            })?;
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            if free > extra.saturating_add(2u64 << 30) {
+                let mut n_rep = 0usize;
+                let t0 = std::time::Instant::now();
+                for_each_dense(&mut lm_head, &mut su, &mut layers, |w| {
+                    if w.ty != GgmlType::NVFP4 && c.repack(&s, w)? {
+                        n_rep += 1;
+                    }
+                    Ok(())
+                })?;
                 s.synchronize()?;
                 if n_rep > 0 {
                     tracing::info!(
@@ -1130,6 +1119,46 @@ impl Dory2Backend {
                     need_mib = extra.saturating_add(2u64 << 30) >> 20,
                     "Dory2: skipping canonical repack (insufficient VRAM headroom)"
                 );
+            }
+            // Companion TLLM-INT8 repack for NVFP4 (`m > 8` Tensor Core) without stubbing raw `w.bytes`.
+            let nvfp4_i8tc_on = std::env::var("TLLM_I8TC_NVFP4").map_or(true, |v| v != "0")
+                && crate::w4_marlin::W4MarlinKernels::i8tc_enabled();
+            if nvfp4_total > 0 && nvfp4_i8tc_on {
+                if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(GgmlType::NVFP4, 64) {
+                    tracing::info!(
+                        "Dory2: skipping companion NVFP4 i8tc repack (W4MarlinKernels::supports_i8tc(NVFP4) is false; gated by TLLM_I8TC_NVFP4 in w4_marlin.rs)"
+                    );
+                } else {
+                    let free_nv = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                    let need_nv = nvfp4_total.saturating_add(3u64 << 30);
+                    if free_nv > need_nv {
+                        let mut n_nv = 0usize;
+                        let t0 = std::time::Instant::now();
+                        for_each_dense(&mut lm_head, &mut su, &mut layers, |w| {
+                            if w.ty == GgmlType::NVFP4 && w.i8tc.is_none() && w.n_in.is_multiple_of(64) {
+                                let rep = c.k.repack_i8tc(&s, &w.bytes, GgmlType::NVFP4, w.n_in, w.n_out)?;
+                                w.i8tc = Some(Box::new(rep));
+                                n_nv += 1;
+                            }
+                            Ok(())
+                        })?;
+                        s.synchronize()?;
+                        if n_nv > 0 {
+                            tracing::info!(
+                                repacked = n_nv,
+                                extra_mib = format_args!("{:.1}", nvfp4_total as f64 / (1u64 << 20) as f64),
+                                ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                                "Dory2: companion NVFP4 TLLM-INT8 repack complete (raw bytes kept for m<=8 GEMV)"
+                            );
+                        }
+                    } else {
+                        tracing::info!(
+                            free_mib = free_nv >> 20,
+                            need_mib = need_nv >> 20,
+                            "Dory2: skipping companion NVFP4 i8tc repack (insufficient VRAM headroom)"
+                        );
+                    }
+                }
             }
         }
 
@@ -1334,10 +1363,35 @@ impl Dory2Backend {
         Ok(out)
     }
 
+    fn nvfp4_gemv_part(
+        &self,
+        w: &QuantWeight,
+        sc: f32,
+        y: &mut CudaSlice<f32>,
+        xq: &CudaSlice<f32>,
+        xd: &CudaSlice<f32>,
+        m: usize,
+        ldy: u32,
+    ) -> Result<()> {
+        let f = &self.dk.nv_gemv[match m {
+            1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            _ => 3,
+        }];
+        let (mu, ni, no) = (m as u32, w.n_in as u32, w.n_out as u32);
+        let mut lb = self.s.launch_builder(f);
+        lb.arg(y).arg(&w.bytes).arg(xq).arg(xd).arg(&mu).arg(&ni).arg(&no).arg(&ldy).arg(&sc);
+        let grid = no.div_ceil(8);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
+        unsafe { lb.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }?;
+        Ok(())
+    }
+
     fn proj(&self, p: &Proj, x: &CudaSlice<f32>, m: usize) -> Result<CudaSlice<f32>> {
         if m <= 8
             && nvfp4_dp4a()
-            && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.i8tc.is_none() && w.n_in == p.parts[0].0.n_in)
+            && p.parts.iter().all(|(w, _)| w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in == p.parts[0].0.n_in)
             && p.parts[0].0.n_in.is_multiple_of(64)
         {
             return self.proj_nvfp4(p, x, m);
@@ -1346,8 +1400,10 @@ impl Dory2Backend {
         if p.parts.len() == 1 {
             let (w, sc) = &p.parts[0];
             let done = match &self.canon {
-                Some(c) => c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?,
-                None => false,
+                Some(c) if m > 8 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
+                    c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?
+                }
+                _ => false,
             };
             if !done {
                 w.matmul(&self.k, &mut out, x, None, m as u32)?;
@@ -1360,14 +1416,33 @@ impl Dory2Backend {
         let mut col = 0usize;
         for (w, sc) in &p.parts {
             let mut tmp = self.buf(w.n_out)?;
-            let done = match &self.canon {
-                Some(c) => c.try_matmul(&self.k, w, &mut tmp, x, None, m as u32)?,
-                None => false,
-            };
+            let mut scaled = false;
+            let done =
+                if m <= 8 && nvfp4_dp4a() && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in.is_multiple_of(64)
+                {
+                    let (mut xq, mut xd) = (self.buf(w.n_in / 4)?, self.buf(w.n_in / 16)?);
+                    let nb = (m * w.n_in / 16) as u32;
+                    let mut lb = self.s.launch_builder(&self.dk.quant16);
+                    lb.arg(&mut xq).arg(&mut xd).arg(x).arg(&nb);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
+                    unsafe { lb.launch(LaunchConfig::for_num_elems(nb)) }?;
+                    self.nvfp4_gemv_part(w, *sc, &mut tmp, &xq, &xd, m, w.n_out as u32)?;
+                    self.give(xq);
+                    self.give(xd);
+                    scaled = true;
+                    true
+                } else {
+                    match &self.canon {
+                        Some(c) if m > 8 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
+                            c.try_matmul(&self.k, w, &mut tmp, x, None, m as u32)?
+                        }
+                        _ => false,
+                    }
+                };
             if !done {
                 w.matmul(&self.k, &mut tmp, x, None, m as u32)?;
             }
-            if *sc != 1.0 {
+            if !scaled && *sc != 1.0 {
                 self.k.scale(&mut tmp, *sc, (m * w.n_out) as u32)?;
             }
             self.k.strided_copy_rows(

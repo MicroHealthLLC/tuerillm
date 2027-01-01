@@ -629,6 +629,14 @@ struct Scratch {
     sel_rows: usize,
     /// chunk start position (device copy, read by the position-dependent kernels)
     dpos: CudaSlice<u32>,
+    /// per-sequence start positions for batched single-token decode (`[rows]`)
+    dpos_batch: CudaSlice<u32>,
+    /// lazily grown batched LM-head / sampling buffers (kept separate from the `m == 1` graph buffers)
+    b_logits: Option<CudaSlice<f32>>,
+    b_arg_out: Option<CudaSlice<u32>>,
+    b_samp_out: Option<CudaSlice<f32>>,
+    b_samp_inv_t: Option<CudaSlice<f32>>,
+    b_samp_seed: Option<CudaSlice<u64>>,
     emb_in: CudaSlice<f32>,
     arg_out: CudaSlice<u32>,
     samp_out: CudaSlice<f32>,
@@ -685,7 +693,7 @@ impl Scratch {
             iq: f(rows * cfg.idx_heads * cfg.idx_dim)?,
             kraw: f(rows * cfg.idx_dim)?,
             cs: f(rows * cfg.rot)?,
-            cs_pool: f((rows / cfg.idx_ratio + 2) * cfg.rot)?,
+            cs_pool: f(rows.max(rows / cfg.idx_ratio + 2) * cfg.rot)?,
             logits_r: f(rows * cfg.n_experts)?,
             ids: s.alloc_zeros::<u32>(rows * cfg.top_k)?,
             wts: f(rows * cfg.top_k)?,
@@ -708,6 +716,12 @@ impl Scratch {
             score_cap: sel_rows * ng_cap,
             sel_rows,
             dpos: s.alloc_zeros::<u32>(1)?,
+            dpos_batch: s.alloc_zeros::<u32>(rows.max(1))?,
+            b_logits: None,
+            b_arg_out: None,
+            b_samp_out: None,
+            b_samp_inv_t: None,
+            b_samp_seed: None,
             emb_in: f(rows * d)?,
             arg_out: s.alloc_zeros::<u32>(1)?,
             samp_out: f(SAMPLE_OUT_STRIDE)?,
@@ -2152,6 +2166,470 @@ impl Qwen4Backend {
         Ok(true)
     }
 
+    /// Upload per-sequence inputs for a batched single-token decode step (`m = items.len()`).
+    fn upload_inputs_batched(
+        &self,
+        sc: &mut Scratch,
+        states: &mut [SeqState],
+        tokens: &[u32],
+        positions: &[usize],
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let m = tokens.len();
+        let emb = self.embed_rows(tokens)?;
+        self.s.memcpy_htod(&emb, &mut sc.emb_in.slice_mut(0..emb.len()))?;
+        if c.ple_layer.is_some() {
+            let ple_row = c.ple_head_dim * (c.ple_ngram - 1) * c.ple_heads_per;
+            let mut ple_all = Vec::with_capacity(m * ple_row);
+            for (st, &tok) in states.iter_mut().zip(tokens.iter()) {
+                ple_all.extend_from_slice(&self.ple_rows(st, &[tok])?);
+            }
+            self.s.memcpy_htod(&ple_all, &mut sc.ple_emb.slice_mut(0..ple_all.len()))?;
+        }
+        let ratio = c.idx_ratio;
+        let rot = c.rot;
+        let mut cs_all = Vec::with_capacity(m * rot);
+        let mut csp_all = Vec::with_capacity(m * rot);
+        let mut pos32 = Vec::with_capacity(m);
+        for &pos in positions {
+            cs_all.extend_from_slice(&rope_table(pos, 1, 1, rot, c.rope_theta));
+            csp_all.extend_from_slice(&rope_table(pos / ratio * ratio, 1, ratio, rot, c.rope_theta));
+            pos32.push(pos as u32);
+        }
+        self.s.memcpy_htod(&cs_all, &mut sc.cs.slice_mut(0..cs_all.len()))?;
+        self.s.memcpy_htod(&csp_all, &mut sc.cs_pool.slice_mut(0..csp_all.len()))?;
+        self.s.memcpy_htod(&pos32, &mut sc.dpos_batch.slice_mut(0..m))?;
+        Ok(())
+    }
+
+    fn run_ple_batched(&self, sc: &mut Scratch, w: &PleW, states: &mut [SeqState], m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let ple_k_done = if let Some(c) = &self.canon {
+            c.try_matmul(&self.k, &w.key, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?
+        } else {
+            false
+        };
+        if !ple_k_done {
+            w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?;
+        }
+        let ple_v_done = if let Some(c) = &self.canon {
+            c.try_matmul(&self.k, &w.value, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?
+        } else {
+            false
+        };
+        if !ple_v_done {
+            w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?;
+        }
+        let (d, hc, eps) = (c.hidden as u32, c.hc as u32, c.eps);
+        {
+            let mut lb = self.s.launch_builder(&self.qk.ple_pre);
+            lb.arg(&mut sc.ple_gated).arg(&mut sc.ple_normed).arg(&sc.ple_key).arg(&sc.ple_val).arg(&sc.res);
+            lb.arg(&w.norm_key).arg(&w.norm_query).arg(&w.norm_conv).arg(&d).arg(&hc).arg(&eps);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1((m as u32, 1), 256)) }?;
+        }
+        let hcd = c.hc_dim();
+        let (cd, k, dil) = (hcd as u32, c.ple_conv_k as u32, c.ple_ngram as u32);
+        let hlen = (k - 1) * dil;
+        let one = 1u32;
+        for (i, st) in states.iter_mut().enumerate() {
+            let hist = st.ple_hist.as_mut().context("PLE history missing")?;
+            let mut res_i = sc.res.slice_mut(i * hcd..(i + 1) * hcd);
+            let gated_i = sc.ple_gated.slice(i * hcd..(i + 1) * hcd);
+            let normed_i = sc.ple_normed.slice(i * hcd..(i + 1) * hcd);
+            {
+                let mut lb = self.s.launch_builder(&self.qk.ple_conv);
+                lb.arg(&mut res_i).arg(&gated_i).arg(&normed_i).arg(&*hist).arg(&w.conv).arg(&cd).arg(&k).arg(&dil);
+                // SAFETY: per-sequence single-row slices within buffers sized for `rows >= m`.
+                unsafe { lb.launch(cfg1((cd.div_ceil(256), 1), 256)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.ple_hist);
+                lb.arg(hist).arg(&normed_i).arg(&one).arg(&cd).arg(&hlen);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((cd.div_ceil(256), 1), 256)) }?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_gdn_batched(&self, sc: &mut Scratch, w: &GdnW, states: &mut [SeqState], gi: usize, m: usize) -> Result<()> {
+        let c = &self.cfg;
+        let cd_u = c.conv_dim();
+        let vd = c.value_dim();
+        let stride_u = cd_u + vd;
+        let bs_u = 2 * c.gdn_v_heads;
+        let a_v_row = (vd / 32) * 40;
+        let (cd, stride) = (cd_u as u32, stride_u as u32);
+        self.mm(&w.qkvz, &mut sc.big, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.ba, &mut sc.ba, &sc.mixed, &sc.a_mixed, m)?;
+        self.mark("gdn_proj");
+        self.dbg("qkvz", &sc.big, m * stride_u);
+        self.dbg("ba", &sc.ba, m * bs_u);
+        let (kk, upd, one) = (c.conv_k as u32, 1u32, 1u32);
+        let (nk, nv, qs, bs, zs, zo, eps) =
+            (c.gdn_k_heads as u32, c.gdn_v_heads as u32, cd, bs_u as u32, stride, cd, c.eps);
+        for (i, st) in states.iter_mut().enumerate() {
+            let gs = &mut st.gdn[gi];
+            let big_i = sc.big.slice(i * stride_u..(i + 1) * stride_u);
+            {
+                let mut co_i = sc.conv_out.slice_mut(i * cd_u..(i + 1) * cd_u);
+                let mut lb = self.s.launch_builder(&self.qk.gdn_conv);
+                lb.arg(&mut co_i).arg(&big_i).arg(&w.conv).arg(&mut gs.conv).arg(&cd).arg(&kk).arg(&stride).arg(&upd);
+                // SAFETY: per-sequence single-row slices within buffers sized for `rows >= m`.
+                unsafe { lb.launch(cfg1((cd.div_ceil(128), 1), 128)) }?;
+            }
+            let co_r = sc.conv_out.slice(i * cd_u..(i + 1) * cd_u);
+            let ba_i = sc.ba.slice(i * bs_u..(i + 1) * bs_u);
+            let mut yn_i = sc.yn.slice_mut(i * vd..(i + 1) * vd);
+            let mut av_i = sc.a_v.slice_mut(i * a_v_row..(i + 1) * a_v_row);
+            {
+                let mut lb = self.s.launch_builder(&self.qk.gdn_scan);
+                lb.arg(&mut yn_i).arg(&mut av_i).arg(&co_r).arg(&ba_i).arg(&w.a_neg).arg(&w.dt);
+                lb.arg(&mut gs.s).arg(&big_i).arg(&w.norm);
+                lb.arg(&one).arg(&nk).arg(&nv).arg(&qs).arg(&bs).arg(&zs).arg(&zo).arg(&eps);
+                // SAFETY: as above; one block (16 warps) per value head.
+                unsafe { lb.launch(cfg1((nv, 1), 512)) }?;
+            }
+        }
+        self.mark("k_gdn_scan");
+        self.dbg("conv_silu", &sc.conv_out, m * cd_u);
+        self.dbg("gdn_norm", &sc.yn, m * vd);
+        self.mm(&w.out, &mut sc.blk, &sc.yn, &sc.a_v, m)?;
+        self.mark("gdn_out");
+        self.dbg("linear_attn_out", &sc.blk, m * c.hidden);
+        Ok(())
+    }
+
+    fn run_attn_batched(
+        &self,
+        sc: &mut Scratch,
+        w: &AttnW,
+        states: &mut [SeqState],
+        ai: usize,
+        positions: &[usize],
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let m = positions.len();
+        let rot = c.rot;
+        let ratio = c.idx_ratio;
+        let n_qfull = c.n_heads * 2 * c.head_dim;
+        let n_qout = c.n_heads * c.head_dim;
+        let kv_row = c.kv_row();
+        let n_iq = c.idx_heads * c.idx_dim;
+        self.mark("attn_pre");
+        self.mm(&w.q, &mut sc.qfull, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.k, &mut sc.kproj, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.v, &mut sc.vproj, &sc.mixed, &sc.a_mixed, m)?;
+        self.mm(&w.ik, &mut sc.kraw, &sc.mixed, &sc.a_mixed, m)?;
+        let any_sparse = positions.iter().any(|&p| (p + 1) / ratio > c.idx_budget / ratio);
+        if any_sparse {
+            self.mm(&w.iq, &mut sc.iq, &sc.mixed, &sc.a_mixed, m)?;
+        }
+        self.mark("attn_prep");
+        let (nh, nkv, hd, rotu, eps) = (c.n_heads as u32, c.n_kv as u32, c.head_dim as u32, rot as u32, c.eps);
+        let (one, ru, ih, bud) = (1u32, ratio as u32, c.idx_heads as u32, c.idx_budget as u32);
+        let ng_max = (sc.score_cap / sc.sel_rows) as u32;
+        let n_sel = c.n_sel() as u32;
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let null = 0u64;
+        let (zero, pre) = (0u32, 0u32);
+        for (i, (&pos_i, st)) in positions.iter().zip(states.iter_mut()).enumerate() {
+            let kv = &mut st.kv[ai];
+            let qf_i = sc.qfull.slice(i * n_qfull..(i + 1) * n_qfull);
+            let kp_i = sc.kproj.slice(i * kv_row..(i + 1) * kv_row);
+            let vp_i = sc.vproj.slice(i * kv_row..(i + 1) * kv_row);
+            let kr_i = sc.kraw.slice(i * c.idx_dim..(i + 1) * c.idx_dim);
+            let cs_i = sc.cs.slice(i * rot..(i + 1) * rot);
+            let csp_i = sc.cs_pool.slice(i * rot..(i + 1) * rot);
+            let dpos_i = sc.dpos_batch.slice(i..i + 1);
+            {
+                let mut qo_i = sc.qout.slice_mut(i * n_qout..(i + 1) * n_qout);
+                let mut lb = self.s.launch_builder(&self.qk.attn_prep);
+                lb.arg(&mut qo_i).arg(&mut kv.k).arg(&mut kv.v).arg(&qf_i).arg(&kp_i).arg(&vp_i);
+                lb.arg(&w.q_norm)
+                    .arg(&w.k_norm)
+                    .arg(&cs_i)
+                    .arg(&dpos_i)
+                    .arg(&nh)
+                    .arg(&nkv)
+                    .arg(&hd)
+                    .arg(&rotu)
+                    .arg(&eps);
+                // SAFETY: each sequence's KV cache holds `pos_i + 1` tokens (ensure_cap); slices sized for `rows >= m`.
+                unsafe { lb.launch(cfg1((1, nh + 2 * nkv), 256)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.idx_store);
+                lb.arg(&mut kv.raw).arg(&kr_i).arg(&dpos_i);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((1, 1), 128)) }?;
+            }
+            {
+                let mut lb = self.s.launch_builder(&self.qk.idx_pool);
+                lb.arg(&mut kv.pooled).arg(&kv.raw).arg(&w.ik_norm).arg(&csp_i).arg(&dpos_i).arg(&one).arg(&ru);
+                lb.arg(&rotu).arg(&eps);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((1, 1), 128)) }?;
+            }
+            let sparse = (pos_i + 1) / ratio > c.idx_budget / ratio;
+            let qo_r = sc.qout.slice(i * n_qout..(i + 1) * n_qout);
+            let mut ao_i = sc.aout.slice_mut(i * n_qout..(i + 1) * n_qout);
+            if !sparse {
+                let mut lb = self.s.launch_builder(&self.qk.attn);
+                lb.arg(&mut ao_i).arg(&qo_r).arg(&qf_i).arg(&kv.k).arg(&kv.v).arg(&null).arg(&zero);
+                lb.arg(&dpos_i).arg(&zero).arg(&nh).arg(&nkv).arg(&scale);
+                // SAFETY: as above.
+                unsafe { lb.launch(cfg1((1, nh), 128)) }?;
+            } else {
+                {
+                    let mut iq_i = sc.iq.slice_mut(i * n_iq..(i + 1) * n_iq);
+                    let mut lb = self.s.launch_builder(&self.qk.idx_q);
+                    lb.arg(&mut iq_i).arg(&w.iq_norm).arg(&cs_i).arg(&ih).arg(&rotu).arg(&eps);
+                    // SAFETY: as above.
+                    unsafe { lb.launch(cfg1((1, ih), 128)) }?;
+                }
+                let iq_r = sc.iq.slice(i * n_iq..(i + 1) * n_iq);
+                {
+                    let mut lb = self.s.launch_builder(&self.qk.idx_select);
+                    lb.arg(&mut sc.sel)
+                        .arg(&mut sc.score)
+                        .arg(&iq_r)
+                        .arg(&kv.pooled)
+                        .arg(&dpos_i)
+                        .arg(&zero)
+                        .arg(&ih)
+                        .arg(&ru);
+                    lb.arg(&bud).arg(&ng_max).arg(&pre);
+                    // SAFETY: `sel` holds `sel_rows >= 1` rows of `n_sel`, `score` holds `sel_rows * ng_max`; sequential on stream `self.s`.
+                    unsafe { lb.launch(cfg1((1, 1), 256)) }?;
+                }
+                {
+                    let mut lb = self.s.launch_builder(&self.qk.attn);
+                    lb.arg(&mut ao_i).arg(&qo_r).arg(&qf_i).arg(&kv.k).arg(&kv.v).arg(&sc.sel).arg(&n_sel);
+                    lb.arg(&dpos_i).arg(&zero).arg(&nh).arg(&nkv).arg(&scale);
+                    // SAFETY: as above.
+                    unsafe { lb.launch(cfg1((1, nh), 128)) }?;
+                }
+            }
+        }
+        self.mark("attn_core");
+        self.dbg("attn_gated", &sc.aout, m * n_qout);
+        self.mm(&w.o, &mut sc.blk, &sc.aout, &sc.a_v, m)?;
+        self.dbg("attn_output", &sc.blk, m * c.hidden);
+        Ok(())
+    }
+
+    /// Batched single-token decode across `m` distinct sequences (shared dense projections + grouped MoE).
+    fn device_step_batched(
+        &self,
+        sc: &mut Scratch,
+        states: &mut [SeqState],
+        positions: &[usize],
+        need_logits: bool,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let m = positions.len();
+        let (d, hc) = (c.hidden as u32, c.hc as u32);
+        self.mark("start");
+        {
+            let mut lb = self.s.launch_builder(&self.qk.embed_rep);
+            lb.arg(&mut sc.res).arg(&sc.emb_in).arg(&d).arg(&hc);
+            // SAFETY: buffers sized for `rows >= m`.
+            unsafe { lb.launch(cfg1(((c.hidden as u32).div_ceil(256), m as u32), 256)) }?;
+        }
+        self.mark("host_embed");
+        let (mut gi, mut ai) = (0usize, 0usize);
+        for layer in &self.layers {
+            if let Some(pw) = layer.ple.as_ref().filter(|_| !self.skip("ple")) {
+                self.run_ple_batched(sc, pw, states, m)?;
+            }
+            self.mark("ple");
+            if !self.skip("hc") {
+                self.hc_mix(sc, &layer.hc_attn, m)?;
+            }
+            self.mark("hc_mix");
+            match &layer.mixer {
+                Mixer::Gdn(w) => {
+                    if !self.skip("gdn") {
+                        self.run_gdn_batched(sc, w, states, gi, m)?;
+                    }
+                    gi += 1;
+                }
+                Mixer::Attn(w) => {
+                    if !self.skip("attn") {
+                        self.run_attn_batched(sc, w, states, ai, positions)?;
+                    }
+                    ai += 1;
+                }
+            }
+            self.mark("mixer");
+            if !self.skip("combine") {
+                self.hc_combine(sc, m)?;
+            }
+            self.mark("hc_combine");
+            if !self.skip("hc") {
+                self.hc_mix(sc, &layer.hc_ffn, m)?;
+            }
+            self.mark("hc_mix");
+            if !self.skip("moe") {
+                self.run_moe(sc, &layer.moe, m)?;
+            }
+            if !self.skip("combine") {
+                self.hc_combine_ffn(sc, m)?;
+            }
+            self.mark("hc_combine");
+        }
+        if !need_logits {
+            return Ok(());
+        }
+        // Final hyper-connection mixer directly on `sc.res [m, hc, d]`, then batched LM head.
+        self.hc_mix(sc, &self.head, m)?;
+        self.mark("head_mix");
+        let v = c.vocab;
+        if sc.b_logits.as_ref().is_none_or(|b| b.len() < m * v) {
+            sc.b_logits = Some(self.s.alloc_zeros::<f32>(m * v)?);
+        }
+        let b_logits = sc.b_logits.as_mut().expect("b_logits allocated");
+        self.mm(&self.lm_head, b_logits, &sc.mixed, &sc.a_mixed, m)?;
+        self.mark("lm_head");
+        Ok(())
+    }
+
+    fn forward_batched_decode(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
+        let (idx_ratio, v) = (self.cfg.idx_ratio, self.cfg.vocab);
+        let m = items.len();
+        ensure!(m >= 1 && m <= self.max_rows, "batched decode of {m} rows (max {})", self.max_rows);
+        let mut tokens = Vec::with_capacity(m);
+        let mut positions = Vec::with_capacity(m);
+        let mut eff_wants = Vec::with_capacity(m);
+        let mut states: Vec<SeqState> = Vec::with_capacity(m);
+        for (it, want) in items.iter().zip(wants) {
+            ensure!(it.tokens.len() == 1, "forward_batched_decode expects 1 token per item");
+            match self.ensure_state(it.seq, it.start_pos) {
+                Ok(mut st) => {
+                    if let Err(e) = self.ensure_cap(&mut st, it.start_pos + 1) {
+                        self.seqs.insert(it.seq, st);
+                        for (it2, st2) in items.iter().zip(states) {
+                            self.seqs.insert(it2.seq, st2);
+                        }
+                        return Err(e);
+                    }
+                    states.push(st);
+                }
+                Err(e) => {
+                    for (it2, st2) in items.iter().zip(states) {
+                        self.seqs.insert(it2.seq, st2);
+                    }
+                    return Err(e);
+                }
+            }
+            tokens.push(it.tokens[0]);
+            positions.push(it.start_pos);
+            eff_wants.push(if it.need_logits { want.clone() } else { Want::None });
+        }
+        let mut sc = self.sc_take();
+        let r = (|| -> Result<Vec<Out>> {
+            let max_pos = (sc.score_cap / sc.sel_rows) * idx_ratio;
+            for &pos in &positions {
+                ensure!(
+                    pos + 1 + 2 * idx_ratio <= max_pos,
+                    "sequence of {} tokens exceeds the context the indexer buffers were sized for",
+                    pos + 1
+                );
+            }
+            let any_logits = eff_wants.iter().any(|w| !matches!(w, Want::None));
+            self.upload_inputs_batched(&mut sc, &mut states, &tokens, &positions)?;
+            self.device_step_batched(&mut sc, &mut states, &positions, any_logits)?;
+            if !any_logits {
+                self.s.synchronize()?;
+                return Ok(vec![]);
+            }
+            let any_greedy = eff_wants.iter().any(|w| matches!(w, Want::Greedy));
+            let any_sample = eff_wants.iter().any(|w| matches!(w, Want::Sample(_))) && self.k.has_sample_candidates();
+            if any_greedy && sc.b_arg_out.as_ref().is_none_or(|b| b.len() < m) {
+                sc.b_arg_out = Some(self.s.alloc_zeros::<u32>(m)?);
+            }
+            if any_sample {
+                if sc.b_samp_out.as_ref().is_none_or(|b| b.len() < m * SAMPLE_OUT_STRIDE) {
+                    sc.b_samp_out = Some(self.s.alloc_zeros::<f32>(m * SAMPLE_OUT_STRIDE)?);
+                }
+                if sc.b_samp_inv_t.as_ref().is_none_or(|b| b.len() < m) {
+                    sc.b_samp_inv_t = Some(self.s.alloc_zeros::<f32>(m)?);
+                }
+                if sc.b_samp_seed.as_ref().is_none_or(|b| b.len() < m) {
+                    sc.b_samp_seed = Some(self.s.alloc_zeros::<u64>(m)?);
+                }
+            }
+            let b_logits = sc.b_logits.as_ref().expect("b_logits allocated");
+            if any_greedy {
+                let b_arg_out = sc.b_arg_out.as_mut().expect("b_arg_out allocated");
+                self.k.argmax_rows(b_arg_out, b_logits, m as u32, v as u32)?;
+            }
+            if any_sample {
+                let inv: Vec<f32> = eff_wants
+                    .iter()
+                    .map(|w| if let Want::Sample(rs) = w { rs.inv_temperature() } else { 1.0 })
+                    .collect();
+                let seeds: Vec<u64> =
+                    eff_wants.iter().map(|w| if let Want::Sample(rs) = w { rs.seed } else { 0 }).collect();
+                let b_inv = sc.b_samp_inv_t.as_mut().expect("b_samp_inv_t allocated");
+                let b_seed = sc.b_samp_seed.as_mut().expect("b_samp_seed allocated");
+                let b_samp = sc.b_samp_out.as_mut().expect("b_samp_out allocated");
+                self.s.memcpy_htod(&inv, &mut b_inv.slice_mut(0..m))?;
+                self.s.memcpy_htod(&seeds, &mut b_seed.slice_mut(0..m))?;
+                self.k.sample_candidates(b_samp, b_logits, b_inv, b_seed, m as u32, v as u32, v as u32, 128)?;
+            }
+            let mut ids = vec![0u32; if any_greedy { m } else { 0 }];
+            if any_greedy {
+                let b_arg_out = sc.b_arg_out.as_ref().expect("b_arg_out allocated");
+                self.s.memcpy_dtoh(&b_arg_out.slice(0..m), &mut ids)?;
+            }
+            let mut samp = vec![0.0f32; if any_sample { m * SAMPLE_OUT_STRIDE } else { 0 }];
+            if any_sample {
+                let b_samp = sc.b_samp_out.as_ref().expect("b_samp_out allocated");
+                self.s.memcpy_dtoh(&b_samp.slice(0..m * SAMPLE_OUT_STRIDE), &mut samp)?;
+            }
+            if any_greedy || any_sample {
+                self.s.synchronize()?;
+            }
+            let mut out = Vec::with_capacity(m);
+            let mut copied_logits = false;
+            for (i, w) in eff_wants.iter().enumerate() {
+                let full = |copied: &mut bool| -> Result<Out> {
+                    let mut l = vec![0.0f32; v];
+                    self.s.memcpy_dtoh(&b_logits.slice(i * v..(i + 1) * v), &mut l)?;
+                    *copied = true;
+                    Ok(Out::Logits(l))
+                };
+                match w {
+                    Want::None => {}
+                    Want::Greedy => out.push(Out::Greedy(ids[i])),
+                    Want::Sample(rs) if any_sample => {
+                        let cand = parse_sample_row(&samp[i * SAMPLE_OUT_STRIDE..(i + 1) * SAMPLE_OUT_STRIDE], v);
+                        if tllm_core::device_sample::plan(&cand, rs).is_some() {
+                            out.push(Out::Cand(Box::new(cand)));
+                        } else {
+                            out.push(full(&mut copied_logits)?);
+                        }
+                    }
+                    _ => out.push(full(&mut copied_logits)?),
+                }
+            }
+            if copied_logits {
+                self.s.synchronize()?;
+            }
+            self.mark("logits_dtoh");
+            Ok(out)
+        })();
+        self.sc_put(sc);
+        for (it, mut st) in items.iter().zip(states) {
+            st.len = if r.is_ok() { it.start_pos + 1 } else { usize::MAX };
+            self.seqs.insert(it.seq, st);
+        }
+        r
+    }
+
     /// One chunk of one sequence through all layers.
     fn run_chunk(&mut self, seq: SeqId, tokens: &[u32], start_pos: usize, want: &Want) -> Result<Out> {
         let m = tokens.len();
@@ -2272,6 +2750,7 @@ impl Qwen4Backend {
 }
 
 /// What a chunk should hand back.
+#[derive(Clone)]
 enum Want {
     /// prefill chunk: nothing (no head, no logits)
     None,
@@ -2287,10 +2766,56 @@ enum Out {
     Cand(Box<SampleCandidates>),
 }
 
+/// Maximum sequences per batched decode LM-head call (bounds temporary `[B, vocab]` logits VRAM).
+const MAX_DECODE_BATCH: usize = 64;
+
 impl Qwen4Backend {
+    fn flush_decode(
+        &mut self,
+        items: &[ForwardItem],
+        wants: &[Want],
+        start: usize,
+        end: usize,
+        out: &mut Vec<Out>,
+    ) -> Result<()> {
+        if end == start {
+            return Ok(());
+        }
+        if end - start == 1 {
+            let it = &items[start];
+            let w = if it.need_logits { &wants[start] } else { &Want::None };
+            let r = self.run_chunk(it.seq, &it.tokens, it.start_pos, w)?;
+            if !matches!(r, Out::None) {
+                out.push(r);
+            }
+        } else {
+            out.extend(self.forward_batched_decode(&items[start..end], &wants[start..end])?);
+        }
+        Ok(())
+    }
+
     fn forward_wanted(&mut self, items: &[ForwardItem], wants: &[Want]) -> Result<Vec<Out>> {
         let mut out = Vec::new();
-        for (it, want) in items.iter().zip(wants) {
+        let cap = self.max_rows.min(MAX_DECODE_BATCH);
+        let mut batch_start = 0usize;
+        let mut batch_len = 0usize;
+        for (idx, (it, want)) in items.iter().zip(wants).enumerate() {
+            if it.tokens.len() == 1 {
+                let dup = items[batch_start..batch_start + batch_len].iter().any(|p| p.seq == it.seq);
+                if batch_len > 0 && (dup || batch_len >= cap) {
+                    self.flush_decode(items, wants, batch_start, batch_start + batch_len, &mut out)?;
+                    batch_len = 0;
+                }
+                if batch_len == 0 {
+                    batch_start = idx;
+                }
+                batch_len += 1;
+                continue;
+            }
+            if batch_len > 0 {
+                self.flush_decode(items, wants, batch_start, batch_start + batch_len, &mut out)?;
+                batch_len = 0;
+            }
             let mut done = 0usize;
             while done < it.tokens.len() {
                 let n = (it.tokens.len() - done).min(self.max_rows);
@@ -2302,6 +2827,9 @@ impl Qwen4Backend {
                 }
                 done += n;
             }
+        }
+        if batch_len > 0 {
+            self.flush_decode(items, wants, batch_start, batch_start + batch_len, &mut out)?;
         }
         Ok(out)
     }

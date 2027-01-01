@@ -2611,21 +2611,104 @@ impl InklingBackend {
             None
         };
         if let (Some(_), Some(c)) = (&i8_moe, &canon) {
-            let eligible = |set: &ExpertSet, n_in: usize, n_out: usize| -> bool {
-                set.scale_host.is_none()
-                    && set.w.len() == cfg.n_experts
-                    && cfg.n_experts > 0
-                    && set.w.iter().all(|w| w.ty == set.w[0].ty && w.n_in == n_in && w.n_out == n_out)
-                    && crate::w4_marlin::W4MarlinKernels::supports_i8tc(set.w[0].ty, n_in)
+            const RESERVE_BYTES: u64 = 1536u64 << 20; // 1.5 GiB
+            let check_set = |set: &ExpertSet, n_in: usize, n_out: usize| -> std::result::Result<(), &'static str> {
+                if set.scale_host.is_some() {
+                    return Err("scale_host");
+                }
+                if cfg.n_experts == 0 || set.w.len() != cfg.n_experts {
+                    return Err("n_in/n_out");
+                }
+                let ty0 = set.w[0].ty;
+                if set.w.iter().any(|w| w.n_in != n_in || w.n_out != n_out) {
+                    return Err("n_in/n_out");
+                }
+                if set.w.iter().any(|w| w.ty != ty0) {
+                    return Err("unsupported ty");
+                }
+                if !crate::w4_marlin::W4MarlinKernels::supports_i8tc(ty0, n_in) {
+                    let bad_align = !n_in.is_multiple_of(32)
+                        || (matches!(
+                            ty0,
+                            GgmlType::Q2K
+                                | GgmlType::Q3K
+                                | GgmlType::Q4K
+                                | GgmlType::Q5K
+                                | GgmlType::Q6K
+                                | GgmlType::IQ3S
+                                | GgmlType::IQ3XXS
+                                | GgmlType::IQ4XS
+                                | GgmlType::IQ2XXS
+                                | GgmlType::IQ2XS
+                                | GgmlType::IQ2S
+                        ) && !n_in.is_multiple_of(256))
+                        || (ty0 == GgmlType::NVFP4 && !n_in.is_multiple_of(64));
+                    return Err(if bad_align { "n_in/n_out" } else { "unsupported ty" });
+                }
+                // `I8MoeKernels` implements only the first 9 `I8tcKind` entries.
+                if !matches!(
+                    ty0,
+                    GgmlType::Q8_0
+                        | GgmlType::Q4K
+                        | GgmlType::IQ3S
+                        | GgmlType::IQ3XXS
+                        | GgmlType::IQ4XS
+                        | GgmlType::IQ2XXS
+                        | GgmlType::IQ2XS
+                        | GgmlType::IQ2S
+                        | GgmlType::Q2K
+                        | GgmlType::Q3K
+                ) {
+                    return Err("unsupported ty");
+                }
+                Ok(())
             };
-            let mut net_extra = 0usize;
-            let mut peak_one = 0usize;
-            let mut any_elig = false;
-            for l in &layers {
-                if !eligible(&l.gate_up, cfg.hidden, 2 * l.n_ff) || !eligible(&l.down, l.n_ff, cfg.hidden) {
+            let repack_set = |set: &mut ExpertSet| -> Result<()> {
+                let mut weights = Vec::with_capacity(set.w.len());
+                for w in &mut set.w {
+                    let rep = c.k.repack_i8tc(&s, &w.bytes, w.ty, w.n_in, w.n_out)?;
+                    w.bytes = s.alloc_zeros::<u8>(16)?;
+                    weights.push(rep);
+                }
+                let kind = weights[0].kind;
+                let p0_host: Vec<u64> = weights.iter().map(|w| w.p0.device_ptr(&s).0).collect();
+                let p1_host: Vec<u64> = weights.iter().map(|w| w.p1.device_ptr(&s).0).collect();
+                let p2_host = weights[0].p2.is_some().then(|| {
+                    weights.iter().map(|w| w.p2.as_ref().map_or(0, |p| p.device_ptr(&s).0)).collect::<Vec<u64>>()
+                });
+                let p0_ptrs = s.clone_htod(&p0_host)?;
+                let p1_ptrs = s.clone_htod(&p1_host)?;
+                let p2_ptrs = p2_host.as_ref().map(|h| s.clone_htod(h)).transpose()?;
+                set.i8 = Some(I8ExpertSet { kind, _weights: weights, p0_ptrs, p1_ptrs, p2_ptrs });
+                Ok(())
+            };
+            let mut n_rep_layers = 0usize;
+            let mut skip_scale_host = 0usize;
+            let mut skip_ty = 0usize;
+            let mut skip_shape = 0usize;
+            let mut skip_vram = 0usize;
+            let mut first_skip_ty: Option<GgmlType> = None;
+            let total_layers = layers.len();
+            let t0 = std::time::Instant::now();
+            for l in &mut layers {
+                let elig = check_set(&l.gate_up, cfg.hidden, 2 * l.n_ff)
+                    .map_err(|r| (r, l.gate_up.w.first().map(|w| w.ty)))
+                    .and_then(|()| {
+                        check_set(&l.down, l.n_ff, cfg.hidden).map_err(|r| (r, l.down.w.first().map(|w| w.ty)))
+                    });
+                if let Err((reason, ty)) = elig {
+                    match reason {
+                        "scale_host" => skip_scale_host += 1,
+                        "unsupported ty" => {
+                            skip_ty += 1;
+                            if first_skip_ty.is_none() {
+                                first_skip_ty = ty;
+                            }
+                        }
+                        _ => skip_shape += 1,
+                    }
                     continue;
                 }
-                any_elig = true;
                 let (gu_ty, dn_ty) = (l.gate_up.ty(), l.down.ty());
                 let raw_gu: usize = l.gate_up.w.iter().map(|w| w.bytes.len()).sum();
                 let raw_dn: usize = l.down.w.iter().map(|w| w.bytes.len()).sum();
@@ -2633,53 +2716,30 @@ impl InklingBackend {
                 let one_dn = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(dn_ty, l.n_ff, cfg.hidden);
                 let est_gu = one_gu.saturating_mul(cfg.n_experts);
                 let est_dn = one_dn.saturating_mul(cfg.n_experts);
-                net_extra = net_extra
-                    .saturating_add(est_gu.saturating_add(est_dn).saturating_sub(raw_gu.saturating_add(raw_dn)));
-                peak_one = peak_one.max(one_gu).max(one_dn);
-            }
-            let fits = any_elig
-                && ctx.mem_get_info().is_ok_and(|(free, _)| {
-                    (free as u64) > (net_extra.saturating_add(peak_one) as u64).saturating_add(3u64 << 30)
-                });
-            if fits {
-                let repack_set = |set: &mut ExpertSet| -> Result<()> {
-                    let mut weights = Vec::with_capacity(set.w.len());
-                    for w in &mut set.w {
-                        let rep = c.k.repack_i8tc(&s, &w.bytes, w.ty, w.n_in, w.n_out)?;
-                        w.bytes = s.alloc_zeros::<u8>(16)?;
-                        weights.push(rep);
-                    }
-                    let kind = weights[0].kind;
-                    let p0_host: Vec<u64> = weights.iter().map(|w| w.p0.device_ptr(&s).0).collect();
-                    let p1_host: Vec<u64> = weights.iter().map(|w| w.p1.device_ptr(&s).0).collect();
-                    let p2_host = weights[0].p2.is_some().then(|| {
-                        weights.iter().map(|w| w.p2.as_ref().map_or(0, |p| p.device_ptr(&s).0)).collect::<Vec<u64>>()
-                    });
-                    let p0_ptrs = s.clone_htod(&p0_host)?;
-                    let p1_ptrs = s.clone_htod(&p1_host)?;
-                    let p2_ptrs = p2_host.as_ref().map(|h| s.clone_htod(h)).transpose()?;
-                    set.i8 = Some(I8ExpertSet { kind, _weights: weights, p0_ptrs, p1_ptrs, p2_ptrs });
-                    Ok(())
-                };
-                let mut n_rep_layers = 0usize;
-                let t0 = std::time::Instant::now();
-                for l in &mut layers {
-                    if !eligible(&l.gate_up, cfg.hidden, 2 * l.n_ff) || !eligible(&l.down, l.n_ff, cfg.hidden) {
-                        continue;
-                    }
-                    repack_set(&mut l.gate_up)?;
-                    repack_set(&mut l.down)?;
-                    n_rep_layers += 1;
+                let layer_net_extra = est_gu.saturating_add(est_dn).saturating_sub(raw_gu.saturating_add(raw_dn));
+                let peak_one = one_gu.max(one_dn);
+                let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                if free <= (layer_net_extra.saturating_add(peak_one) as u64).saturating_add(RESERVE_BYTES) {
+                    skip_vram += 1;
+                    continue;
                 }
-                if n_rep_layers > 0 {
-                    s.synchronize()?;
-                    tracing::info!(
-                        layers = n_rep_layers,
-                        ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
-                        "Inkling-2: TLLM-INT8 grouped MoE expert repack complete"
-                    );
-                }
+                repack_set(&mut l.gate_up)?;
+                repack_set(&mut l.down)?;
+                s.synchronize()?;
+                n_rep_layers += 1;
             }
+            tracing::info!(
+                repacked = n_rep_layers,
+                skipped = total_layers - n_rep_layers,
+                total = total_layers,
+                skip_scale_host,
+                skip_ty,
+                skip_shape,
+                skip_vram,
+                first_skip_ty = ?first_skip_ty,
+                ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                "Inkling-2: TLLM-INT8 grouped MoE expert repack complete"
+            );
         }
         let (state_off, state_floats) = cfg.state_layout();
         let n_slots = cfg.n_slots();

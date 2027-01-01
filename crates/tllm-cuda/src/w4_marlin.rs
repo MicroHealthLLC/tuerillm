@@ -502,7 +502,7 @@ impl W4MarlinKernels {
     pub fn supports_i8tc(ty: GgmlType, n_in: usize) -> bool {
         match ty {
             GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4NL | GgmlType::MXFP4 => n_in.is_multiple_of(32),
-            GgmlType::NVFP4 => n_in.is_multiple_of(64) && std::env::var("TLLM_I8TC_NVFP4").is_ok_and(|v| v != "0"),
+            GgmlType::NVFP4 => n_in.is_multiple_of(64) && std::env::var("TLLM_I8TC_NVFP4").map_or(true, |v| v != "0"),
             GgmlType::Q2K
             | GgmlType::Q3K
             | GgmlType::Q4K
