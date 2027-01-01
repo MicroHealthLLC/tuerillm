@@ -40,7 +40,7 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, QuantWeight};
-use crate::unified_moe::{SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 /// Longest causal-conv kernel the device conv keeps in registers (`tllm_kernels::ink::MAX_CONV`).
 const MAX_CONV: usize = 8;
@@ -1937,8 +1937,9 @@ fn load_resident_i8_matrix(
     Ok(LoadedI8Matrix { mat, ty: eff_ty, scale })
 }
 
-/// Repack one 3-D GGUF expert tensor expert-by-expert into page-locked host `(p0, p1, p2)` bytes
-/// wrapped in [`UnifiedI8Matrix::from_tiered_bytes`]. Peak VRAM is bounded to one expert + `n_slots`.
+/// Repack one 3-D GGUF expert tensor expert-by-expert directly into page-locked host `(p0, p1, p2)`
+/// planes (zero duplicate `Vec<u8>` copy) wrapped in [`UnifiedI8Matrix::from_tiered_pinned_sharded`].
+/// Peak VRAM is bounded to one expert + `n_slots`.
 fn load_tiered_i8_matrix(
     g: &Gguf,
     ctx: &Arc<CudaContext>,
@@ -1967,9 +1968,9 @@ fn load_tiered_i8_matrix(
     let mut b0 = 0usize;
     let mut b1 = 0usize;
     let mut b2 = 0usize;
-    let mut raw_p0 = Vec::new();
-    let mut raw_p1 = Vec::new();
-    let mut raw_p2: Option<Vec<u8>> = None;
+    let mut p0: Option<PinnedPlane> = None;
+    let mut p1: Option<PinnedPlane> = None;
+    let mut p2: Option<PinnedPlane> = None;
 
     for e in 0..n_exp {
         let chunk = &raw[e * raw_per..(e + 1) * raw_per];
@@ -1985,36 +1986,38 @@ fn load_tiered_i8_matrix(
             b0 = w.p0.len();
             b1 = w.p1.len();
             b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
-            raw_p0 = vec![0u8; n_exp * b0];
-            raw_p1 = vec![0u8; n_exp * b1];
-            raw_p2 = (b2 > 0).then(|| vec![0u8; n_exp * b2]);
+            p0 = Some(PinnedPlane::zeros(n_exp * b0));
+            p1 = Some(PinnedPlane::zeros(n_exp * b1));
+            p2 = (b2 > 0).then(|| PinnedPlane::zeros(n_exp * b2));
         } else {
             ensure!(
                 w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
                 "{name}: expert {e} repacked plane size mismatch"
             );
         }
-        s.memcpy_dtoh(&w.p0, &mut raw_p0[e * b0..(e + 1) * b0])?;
-        s.memcpy_dtoh(&w.p1, &mut raw_p1[e * b1..(e + 1) * b1])?;
-        if let (Some(p2), Some(dst2)) = (w.p2.as_ref(), raw_p2.as_mut()) {
-            s.memcpy_dtoh(p2, &mut dst2[e * b2..(e + 1) * b2])?;
+        s.memcpy_dtoh(&w.p0, p0.as_mut().context("missing p0 plane")?.slice_mut(e * b0, b0))?;
+        s.memcpy_dtoh(&w.p1, p1.as_mut().context("missing p1 plane")?.slice_mut(e * b1, b1))?;
+        if let (Some(wp2), Some(dst2)) = (w.p2.as_ref(), p2.as_mut()) {
+            s.memcpy_dtoh(wp2, dst2.slice_mut(e * b2, b2))?;
         }
     }
     s.synchronize()?;
-    let mat = UnifiedI8Matrix::from_tiered_bytes(
+    let mat = UnifiedI8Matrix::from_tiered_pinned_sharded(
         ctx,
         s,
         kind,
         n_in,
         n_out,
         n_exp,
+        0,
+        n_exp,
         n_slots,
+        p0.context("missing p0 plane")?,
+        p1.context("missing p1 plane")?,
+        p2,
         b0,
         b1,
         b2,
-        &raw_p0,
-        &raw_p1,
-        raw_p2.as_deref(),
     )?;
     Ok(LoadedI8Matrix { mat, ty: eff_ty, scale })
 }

@@ -42,7 +42,7 @@ use crate::pixtral_vision::PixtralVisionTower;
 use crate::ptx::{parse_sample_row, Kernels, NcHcRead, NcHcWrite, RepackedQ8, SAMPLE_OUT_STRIDE};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, IsqMode, PreQuantizedHost, QuantWeight};
 use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
-use crate::unified_moe::{SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 /// Default prefill sub-chunk size (`TLLM_NC_PREFILL_SUBCHUNK` overrides, clamped `128..=4096`).
 /// Prefers `4096` when VRAM headroom permits (halving TP ARs, launch overhead, and dense weight
@@ -776,8 +776,9 @@ fn load_resident_i8_matrix(
     UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)
 }
 
-/// Repack experts `[lo, hi)` of one 3-D expert tensor expert-by-expert into host `(p0, p1, p2)`
-/// bytes and wrap it in [`UnifiedI8Matrix::from_tiered_bytes`]. Peak VRAM is bounded to one expert
+/// Repack experts `[lo, hi)` of one 3-D expert tensor expert-by-expert directly into sharded
+/// page-locked host `(p0, p1, p2)` planes (`(hi - lo) * b{0,1,2}` bytes, zero duplicate copy) and
+/// wrap them in [`UnifiedI8Matrix::from_tiered_pinned_sharded`]. Peak VRAM is bounded to one expert
 /// (`tmp` + one `I8tcWeight`).
 #[allow(clippy::too_many_arguments)]
 fn load_tiered_i8_matrix(
@@ -811,13 +812,14 @@ fn load_tiered_i8_matrix(
         bail!("{name}: temp buffer {} < expert size {per}", tmp.len());
     }
 
+    let n_local = hi - lo;
     let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
     let mut b0 = 0usize;
     let mut b1 = 0usize;
     let mut b2 = 0usize;
-    let mut raw_p0 = Vec::new();
-    let mut raw_p1 = Vec::new();
-    let mut raw_p2: Option<Vec<u8>> = None;
+    let mut p0: Option<PinnedPlane> = None;
+    let mut p1: Option<PinnedPlane> = None;
+    let mut p2: Option<PinnedPlane> = None;
 
     for e in lo..hi {
         s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
@@ -827,33 +829,36 @@ fn load_tiered_i8_matrix(
             b0 = w.p0.len();
             b1 = w.p1.len();
             b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
-            raw_p0 = vec![0u8; n_exp * b0];
-            raw_p1 = vec![0u8; n_exp * b1];
-            raw_p2 = (b2 > 0).then(|| vec![0u8; n_exp * b2]);
+            p0 = Some(PinnedPlane::zeros(n_local * b0));
+            p1 = Some(PinnedPlane::zeros(n_local * b1));
+            p2 = (b2 > 0).then(|| PinnedPlane::zeros(n_local * b2));
         } else if w.p0.len() != b0 || w.p1.len() != b1 || w.p2.as_ref().map_or(0, CudaSlice::len) != b2 {
             bail!("{name}: expert {e} repacked plane size mismatch");
         }
-        s.memcpy_dtoh(&w.p0, &mut raw_p0[e * b0..(e + 1) * b0])?;
-        s.memcpy_dtoh(&w.p1, &mut raw_p1[e * b1..(e + 1) * b1])?;
-        if let (Some(p2), Some(dst2)) = (w.p2.as_ref(), raw_p2.as_mut()) {
-            s.memcpy_dtoh(p2, &mut dst2[e * b2..(e + 1) * b2])?;
+        let local_e = e - lo;
+        s.memcpy_dtoh(&w.p0, p0.as_mut().context("missing p0 plane")?.slice_mut(local_e * b0, b0))?;
+        s.memcpy_dtoh(&w.p1, p1.as_mut().context("missing p1 plane")?.slice_mut(local_e * b1, b1))?;
+        if let (Some(wp2), Some(dst2)) = (w.p2.as_ref(), p2.as_mut()) {
+            s.memcpy_dtoh(wp2, dst2.slice_mut(local_e * b2, b2))?;
         }
     }
     s.synchronize()?;
-    let mat = UnifiedI8Matrix::from_tiered_bytes(
+    let mat = UnifiedI8Matrix::from_tiered_pinned_sharded(
         ctx,
         s,
         kind,
         n_in,
         n_out,
         n_exp,
+        lo,
+        hi,
         n_slots,
+        p0.context("missing p0 plane")?,
+        p1.context("missing p1 plane")?,
+        p2,
         b0,
         b1,
         b2,
-        &raw_p0,
-        &raw_p1,
-        raw_p2.as_deref(),
     )?;
     Ok((mat, t.ty))
 }

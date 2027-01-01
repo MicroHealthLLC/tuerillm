@@ -1059,6 +1059,9 @@ pub struct TieredI8Matrix {
     pub n_in: usize,
     pub n_out: usize,
     pub n_experts: usize,
+    /// Global expert range `[e_lo, e_hi)` backed by the host planes (`0..n_experts` when unsharded).
+    pub e_lo: usize,
+    pub e_hi: usize,
     pub b0: usize,
     pub b1: usize,
     pub b2: usize,
@@ -1083,6 +1086,29 @@ impl TieredI8Matrix {
     #[inline]
     pub fn is_nvme(&self) -> bool {
         self.host_p0.is_nvme() || self.host_p1.is_nvme() || self.host_p2.as_ref().is_some_and(HostBacking::is_nvme)
+    }
+
+    /// Number of local experts backed by this matrix's host planes (`e_hi - e_lo`).
+    #[inline]
+    pub fn n_local(&self) -> usize {
+        self.e_hi - self.e_lo
+    }
+
+    /// Validate that global expert id `eid` lies in `[e_lo, e_hi)` and return its byte offset
+    /// inside a sharded host plane with per-expert stride `plane_bytes`.
+    #[inline]
+    pub fn shard_plane_offset(e_lo: usize, e_hi: usize, eid: usize, plane_bytes: usize) -> Result<usize> {
+        if eid < e_lo || eid >= e_hi {
+            bail!("TieredI8Matrix: expert id {eid} out of local shard range {e_lo}..{e_hi}");
+        }
+        (eid - e_lo)
+            .checked_mul(plane_bytes)
+            .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: shard offset overflow for eid={eid}"))
+    }
+
+    #[inline]
+    fn local_plane_offset(&self, eid: usize, plane_bytes: usize) -> Result<usize> {
+        Self::shard_plane_offset(self.e_lo, self.e_hi, eid, plane_bytes)
     }
 }
 
@@ -1165,12 +1191,131 @@ impl UnifiedI8Matrix {
             n_in,
             n_out,
             n_experts,
+            e_lo: 0,
+            e_hi: n_experts,
             b0,
             b1,
             b2,
             host_p0: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p0)),
             host_p1: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p1)),
             host_p2: raw_p2.map(|b| HostBacking::Pinned(PinnedPlane::from_bytes(b))),
+            nvme_stage: None,
+            slot_p0,
+            slot_p1,
+            slot_p2,
+            p0_host_tbl,
+            p1_host_tbl,
+            p2_host_tbl,
+            p0_ptrs,
+            p1_ptrs,
+            p2_ptrs,
+            h2d,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_sharded_range_and_lens(
+        n_experts: usize,
+        e_lo: usize,
+        e_hi: usize,
+        b0: usize,
+        b1: usize,
+        b2: usize,
+        p0_len: usize,
+        p1_len: usize,
+        p2_len: Option<usize>,
+    ) -> Result<()> {
+        if e_lo >= e_hi || e_hi > n_experts {
+            bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: bad expert range {e_lo}..{e_hi} of {n_experts}");
+        }
+        let n_local = e_hi - e_lo;
+        let need0 =
+            n_local.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("from_tiered_pinned_sharded: p0 size overflow"))?;
+        let need1 =
+            n_local.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("from_tiered_pinned_sharded: p1 size overflow"))?;
+        if p0_len != need0 {
+            bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: p0 len {p0_len} != n_local*b0 {need0}");
+        }
+        if p1_len != need1 {
+            bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: p1 len {p1_len} != n_local*b1 {need1}");
+        }
+        if b2 > 0 {
+            let need2 = n_local
+                .checked_mul(b2)
+                .ok_or_else(|| anyhow::anyhow!("from_tiered_pinned_sharded: p2 size overflow"))?;
+            let Some(len2) = p2_len else {
+                bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: b2={b2} requires Some(p2)");
+            };
+            if len2 != need2 {
+                bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: p2 len {len2} != n_local*b2 {need2}");
+            }
+        } else if let Some(len2) = p2_len {
+            if len2 != 0 {
+                bail!("UnifiedI8Matrix::from_tiered_pinned_sharded: b2=0 requires None or empty p2");
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a zero-repack, zero-copy tiered matrix backed by pre-allocated page-locked host
+    /// planes holding **only** local experts `[e_lo, e_hi)`.
+    ///
+    /// Each plane must have exact length `(e_hi - e_lo) * b{0,1,2}` so EP/TP ranks avoid allocating
+    /// unused foreign expert storage or making a duplicate `cuMemHostAlloc` copy. Device pointer
+    /// tables (`p{0,1,2}_ptrs`) keep length `n_experts` and are indexed by global expert id;
+    /// foreign ranks remain `0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tiered_pinned_sharded(
+        ctx: &Arc<CudaContext>,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        n_in: usize,
+        n_out: usize,
+        n_experts: usize,
+        e_lo: usize,
+        e_hi: usize,
+        n_slots: usize,
+        p0: PinnedPlane,
+        p1: PinnedPlane,
+        p2: Option<PinnedPlane>,
+        b0: usize,
+        b1: usize,
+        b2: usize,
+    ) -> Result<Self> {
+        Self::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            p0.len(),
+            p1.len(),
+            p2.as_ref().map(PinnedPlane::len),
+        )?;
+        let slot_p0 = s.alloc_zeros::<u8>(n_slots * b0)?;
+        let slot_p1 = s.alloc_zeros::<u8>(n_slots * b1)?;
+        let slot_p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(n_slots * b2)).transpose()?;
+        let p0_host_tbl = vec![0u64; n_experts];
+        let p1_host_tbl = vec![0u64; n_experts];
+        let p2_host_tbl = (b2 > 0).then(|| vec![0u64; n_experts]);
+        let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let h2d = ctx.new_stream()?;
+        Ok(Self::Tiered(TieredI8Matrix {
+            kind,
+            n_in,
+            n_out,
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            host_p0: HostBacking::Pinned(p0),
+            host_p1: HostBacking::Pinned(p1),
+            host_p2: if b2 > 0 { p2.map(HostBacking::Pinned) } else { None },
             nvme_stage: None,
             slot_p0,
             slot_p1,
@@ -1244,6 +1389,8 @@ impl UnifiedI8Matrix {
             n_in,
             n_out,
             n_experts,
+            e_lo: 0,
+            e_hi: n_experts,
             b0,
             b1,
             b2,
@@ -1307,6 +1454,9 @@ impl UnifiedI8Matrix {
             if eid >= t.n_experts {
                 continue;
             }
+            let off0 = t.local_plane_offset(eid, t.b0)?;
+            let off1 = t.local_plane_offset(eid, t.b1)?;
+            let off2 = if t.b2 > 0 { Some(t.local_plane_offset(eid, t.b2)?) } else { None };
             // Clear any previous owner of this slot so stale pointers are never dereferenced.
             let p0_addr = base0 + (slot * t.b0) as u64;
             let p1_addr = base1 + (slot * t.b1) as u64;
@@ -1335,7 +1485,7 @@ impl UnifiedI8Matrix {
                 &t.h2d,
                 &t.host_p0,
                 t.nvme_stage.as_mut().map(|st| &mut st.p0),
-                eid * t.b0,
+                off0,
                 t.b0,
                 &mut t.slot_p0.slice_mut(slot * t.b0..(slot + 1) * t.b0),
             )?;
@@ -1343,17 +1493,18 @@ impl UnifiedI8Matrix {
                 &t.h2d,
                 &t.host_p1,
                 t.nvme_stage.as_mut().map(|st| &mut st.p1),
-                eid * t.b1,
+                off1,
                 t.b1,
                 &mut t.slot_p1.slice_mut(slot * t.b1..(slot + 1) * t.b1),
             )?;
             let mut used_stage2 = false;
-            if let (Some(hp2), Some(sp2), Some(tbl2)) = (&t.host_p2, &mut t.slot_p2, &mut t.p2_host_tbl) {
+            if let (Some(hp2), Some(sp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.slot_p2, &mut t.p2_host_tbl, off2)
+            {
                 used_stage2 = stage_plane(
                     &t.h2d,
                     hp2,
                     t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
-                    eid * t.b2,
+                    o2,
                     t.b2,
                     &mut sp2.slice_mut(slot * t.b2..(slot + 1) * t.b2),
                 )?;
@@ -1863,5 +2014,141 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&path_no_p2);
+    }
+
+    #[test]
+    fn sharded_tiered_indexing_and_bounds_checks() {
+        let (n_experts, e_lo, e_hi) = (16, 4, 8);
+        let (b0, b1, b2) = (64, 16, 8);
+        let n_local = e_hi - e_lo;
+
+        // Exact shard plane sizing accepted; bad ranges and mismatched lengths rejected.
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            n_local * b0,
+            n_local * b1,
+            Some(n_local * b2),
+        )
+        .is_ok());
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            0,
+            n_local * b0,
+            n_local * b1,
+            None,
+        )
+        .is_ok());
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            0,
+            n_local * b0,
+            n_local * b1,
+            Some(0),
+        )
+        .is_ok());
+        // Empty or out-of-range shard intervals.
+        assert!(
+            UnifiedI8Matrix::validate_sharded_range_and_lens(n_experts, e_lo, e_lo, b0, b1, 0, 0, 0, None,).is_err()
+        );
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(n_experts, 12, 17, b0, b1, 0, 5 * b0, 5 * b1, None,)
+            .is_err());
+        // Full-`n_experts` plane length rejected for a shard (prevents silent over-allocation).
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            0,
+            n_experts * b0,
+            n_local * b1,
+            None,
+        )
+        .is_err());
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            0,
+            n_local * b0,
+            n_local * b1 + 1,
+            None,
+        )
+        .is_err());
+        // Missing/mismatched/unexpected p2.
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            n_local * b0,
+            n_local * b1,
+            None,
+        )
+        .is_err());
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            n_local * b0,
+            n_local * b1,
+            Some((n_local - 1) * b2),
+        )
+        .is_err());
+        assert!(UnifiedI8Matrix::validate_sharded_range_and_lens(
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            0,
+            n_local * b0,
+            n_local * b1,
+            Some(b2),
+        )
+        .is_err());
+
+        // Global eid -> local shard offset mapping & bounds enforcement.
+        assert_eq!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 4, b0).unwrap(), 0);
+        assert_eq!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 5, b0).unwrap(), b0);
+        assert_eq!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 7, b0).unwrap(), 3 * b0);
+        assert!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 3, b0).is_err());
+        assert!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 8, b0).is_err());
+        assert!(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, 15, b0).is_err());
+        assert!(TieredI8Matrix::shard_plane_offset(0, n_experts, usize::MAX, b0).is_err());
+        assert!(TieredI8Matrix::shard_plane_offset(0, 4, 3, usize::MAX).is_err());
+
+        // Zero-copy fill directly into a sharded `PinnedPlane` and verify readback by global eid.
+        let mut p0 = PinnedPlane::zeros(n_local * b0);
+        for eid in e_lo..e_hi {
+            let off = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0).unwrap();
+            let dst = p0.slice_mut(off, b0);
+            dst.fill(eid as u8);
+        }
+        let hb = HostBacking::Pinned(p0);
+        for eid in e_lo..e_hi {
+            let off = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0).unwrap();
+            assert_eq!(hb.read_slice(off, b0).unwrap(), vec![eid as u8; b0]);
+        }
     }
 }

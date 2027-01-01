@@ -30,7 +30,7 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
-use crate::unified_moe::{SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -494,8 +494,10 @@ fn load_resident_i8_matrix(
     UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)
 }
 
-/// Repack experts `[lo, hi)` of one 3-D expert tensor expert-by-expert into host `(p0, p1, p2)` bytes and wrap it
-/// in [`UnifiedI8Matrix::from_tiered_bytes`]. Peak VRAM is bounded to one expert (`tmp` + one `I8tcWeight`).
+/// Repack experts `[lo, hi)` of one 3-D expert tensor expert-by-expert directly into sharded
+/// page-locked host `(p0, p1, p2)` planes (`(hi - lo) * b{0,1,2}` bytes, zero duplicate copy) and
+/// wrap them in [`UnifiedI8Matrix::from_tiered_pinned_sharded`]. Peak VRAM is bounded to one expert
+/// (`tmp` + one `I8tcWeight`).
 #[allow(clippy::too_many_arguments)]
 fn load_tiered_i8_matrix(
     g: &Gguf,
@@ -522,13 +524,14 @@ fn load_tiered_i8_matrix(
     ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
+    let n_local = hi - lo;
     let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
     let mut b0 = 0usize;
     let mut b1 = 0usize;
     let mut b2 = 0usize;
-    let mut raw_p0 = Vec::new();
-    let mut raw_p1 = Vec::new();
-    let mut raw_p2: Option<Vec<u8>> = None;
+    let mut p0: Option<PinnedPlane> = None;
+    let mut p1: Option<PinnedPlane> = None;
+    let mut p2: Option<PinnedPlane> = None;
 
     for e in lo..hi {
         s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
@@ -538,36 +541,39 @@ fn load_tiered_i8_matrix(
             b0 = w.p0.len();
             b1 = w.p1.len();
             b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
-            raw_p0 = vec![0u8; n_exp * b0];
-            raw_p1 = vec![0u8; n_exp * b1];
-            raw_p2 = (b2 > 0).then(|| vec![0u8; n_exp * b2]);
+            p0 = Some(PinnedPlane::zeros(n_local * b0));
+            p1 = Some(PinnedPlane::zeros(n_local * b1));
+            p2 = (b2 > 0).then(|| PinnedPlane::zeros(n_local * b2));
         } else {
             ensure!(
                 w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
                 "{name}: expert {e} repacked plane size mismatch"
             );
         }
-        s.memcpy_dtoh(&w.p0, &mut raw_p0[e * b0..(e + 1) * b0])?;
-        s.memcpy_dtoh(&w.p1, &mut raw_p1[e * b1..(e + 1) * b1])?;
-        if let (Some(p2), Some(dst2)) = (w.p2.as_ref(), raw_p2.as_mut()) {
-            s.memcpy_dtoh(p2, &mut dst2[e * b2..(e + 1) * b2])?;
+        let local_e = e - lo;
+        s.memcpy_dtoh(&w.p0, p0.as_mut().context("missing p0 plane")?.slice_mut(local_e * b0, b0))?;
+        s.memcpy_dtoh(&w.p1, p1.as_mut().context("missing p1 plane")?.slice_mut(local_e * b1, b1))?;
+        if let (Some(wp2), Some(dst2)) = (w.p2.as_ref(), p2.as_mut()) {
+            s.memcpy_dtoh(wp2, dst2.slice_mut(local_e * b2, b2))?;
         }
     }
     s.synchronize()?;
-    let mat = UnifiedI8Matrix::from_tiered_bytes(
+    let mat = UnifiedI8Matrix::from_tiered_pinned_sharded(
         ctx,
         s,
         kind,
         n_in,
         n_out,
         n_exp,
+        lo,
+        hi,
         n_slots,
+        p0.context("missing p0 plane")?,
+        p1.context("missing p1 plane")?,
+        p2,
         b0,
         b1,
         b2,
-        &raw_p0,
-        &raw_p1,
-        raw_p2.as_deref(),
     )?;
     Ok((mat, t.ty))
 }
@@ -1188,6 +1194,7 @@ impl Dsv4Backend {
             };
             let mut peak_per_raw = 0usize;
             let mut layer_i8_need = vec![0u64; cfg.n_layers];
+            let mut layer_i8_slot_bytes = vec![0u64; cfg.n_layers];
             for il in 0..cfg.n_layers {
                 let p = format!("blk.{il}");
                 let g_t = g.tensor(&format!("{p}.ffn_gate_exps.weight"))?;
@@ -1209,8 +1216,14 @@ impl Dsv4Backend {
                     let bu = i8_expert_bytes(u_t.ty, n, n_ff, n_local);
                     let bd = i8_expert_bytes(d_t.ty, n_ff, n, n_local);
                     layer_i8_need[il] = (bg + bu + bd + 3 * 3 * cfg.n_experts * std::mem::size_of::<u64>()) as u64;
+                    layer_i8_slot_bytes[il] = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, n, n_ff)
+                        + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, n, n_ff)
+                        + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, n_ff, n))
+                        as u64;
                 }
             }
+            let total_i8_need: u64 = layer_i8_need.iter().sum();
+            let min_tiered_slots = cfg.n_used.clamp(1, n_local) as u64;
             let mut repack_tmp =
                 if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
                     Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
@@ -1231,7 +1244,14 @@ impl Dsv4Backend {
                 let experts = if need_i8 > 0 {
                     let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
                     let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
-                    if need_i8 <= budget {
+                    // When not all layers fit resident, keep enough budget for `top_k` slots per remaining
+                    // tiered layer when feasible so Resident -> Tiered transitions don't starve slots.
+                    let rem_min_tiered = if total_i8_need > budget {
+                        layer_i8_slot_bytes[il + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+                    } else {
+                        0
+                    };
+                    if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
                         budget -= need_i8;
                         let u_gate = load_resident_i8_matrix(&g, &s, &can.k, &g_name, e_lo, e_hi, tmp)?;
                         let u_up = load_resident_i8_matrix(&g, &s, &can.k, &u_name, e_lo, e_hi, tmp)?;
