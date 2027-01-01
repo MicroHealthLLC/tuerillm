@@ -1101,7 +1101,9 @@ impl Qwen4Backend {
                 );
             }
         }
-        let max_rows = opts.max_rows.clamp(1, 2048);
+        let total_vram = ctx.mem_get_info().map(|(_, t)| t as u64).unwrap_or(u64::MAX);
+        let max_rows =
+            if total_vram <= (28u64 << 30) { opts.max_rows.clamp(1, 128) } else { opts.max_rows.clamp(1, 2048) };
         // ---- routed experts: UnifiedMoeLayer::Resident (single copy) when they fit, else Tiered ----
         let (d, nff, n_exp) = (cfg.hidden, cfg.n_ff_exp, cfg.n_experts);
         let ng_cap = opts.max_context.max(cfg.idx_budget) / cfg.idx_ratio + 2;

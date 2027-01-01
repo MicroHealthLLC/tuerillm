@@ -1125,6 +1125,9 @@ impl Glm5Backend {
             .unwrap_or_else(|| table_stride.max(64));
 
         let tp = TpGroup::new(&opts.ordinals)?;
+        let min_total_vram =
+            tp.ctxs.iter().filter_map(|c| c.mem_get_info().ok().map(|(_, t)| t as u64)).min().unwrap_or(u64::MAX);
+        let max_rows = if min_total_vram <= (28u64 << 30) { max_rows.min(128) } else { max_rows };
         let t0 = std::time::Instant::now();
         let n = cfg.hidden;
         let per_e = cfg.n_experts.div_ceil(w);

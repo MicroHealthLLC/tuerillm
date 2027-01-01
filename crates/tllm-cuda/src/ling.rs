@@ -1050,7 +1050,12 @@ impl LingBackend {
         tracing::info!("Ling: dense weights loaded in {:.1}s", t0.elapsed().as_secs_f32());
 
         // ---- scratch, latent KV pool ---------------------------------------------------------
-        let max_rows = opts.max_rows.clamp(1, 2048);
+        // On <= 28 GiB GPUs (e.g. 24 GiB A5000/4090), cap prefill chunk rows at 128 to trim
+        // `Scratch` from several GiB down to < 1 GiB/GPU so Ling-3.2-air TP2 keeps far more
+        // MoE layers resident and reserves full B=32 KDA state without OOMing.
+        let total_vram = ctx.mem_get_info().map(|(_, t)| t as u64).unwrap_or(u64::MAX);
+        let max_rows =
+            if total_vram <= (28u64 << 30) { opts.max_rows.clamp(1, 128) } else { opts.max_rows.clamp(1, 2048) };
         let max_segs: usize =
             std::env::var("TLLM_LING_MAX_SEGS").ok().and_then(|v| v.parse().ok()).unwrap_or(64).min(max_rows);
         let tstride = opts.max_context.div_ceil(BLOCK_SIZE).max(1);

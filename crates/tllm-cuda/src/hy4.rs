@@ -1216,6 +1216,9 @@ impl Hy4Backend {
         let max_rows = opts.max_rows.clamp(1, ((256usize << 20) / 4 / score_cap).max(1));
         let ratio_list = distinct_nonzero_ratios(&cfg);
         let tp = TpGroup::new(&opts.ordinals)?;
+        let min_total_vram =
+            tp.ctxs.iter().filter_map(|c| c.mem_get_info().ok().map(|(_, t)| t as u64)).min().unwrap_or(u64::MAX);
+        let max_rows = if min_total_vram <= (28u64 << 30) { max_rows.min(128) } else { max_rows };
         let t0 = std::time::Instant::now();
         let n = cfg.hidden;
         let per_e = if has_moe { cfg.n_experts.div_ceil(w) } else { 0 };
