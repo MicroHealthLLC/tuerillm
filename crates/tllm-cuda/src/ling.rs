@@ -29,7 +29,7 @@ use tllm_core::kv::SeqId;
 use tllm_core::ops;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
-use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
+use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
 use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
 use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
@@ -267,7 +267,7 @@ impl LingKernels {
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
             swiglu: f("ling_swiglu_f32")?,
             gather: f("ling_gather_rows_f32")?,
-            mla: MlaKernels::load(&module)?,
+            mla: MlaKernels::load_with_bf16(&module, s.context())?,
         })
     }
 }
@@ -521,6 +521,39 @@ fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
     QuantWeight::load_2d(g, s, name, IsqMode::None).with_context(|| format!("loading {name}"))
 }
 
+/// Round-to-nearest-even `f32 -> bf16` raw bit conversion (matches `hy4.rs` / `tp.rs`).
+#[inline(always)]
+fn f32_to_bf16_u16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fff + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Any tensor as host `bf16` (`Vec<u16>`). Zero-conversion LE copy when already `GgmlType::BF16`;
+/// otherwise dequantized row-by-row with a single row scratch buffer to avoid large host `f32` allocations.
+fn host_bf16(g: &Gguf, name: &str) -> Result<Vec<u16>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    let n = t.n_elements() as usize;
+    let row = t.dims[0] as usize;
+    ensure!(row > 0 && n.is_multiple_of(row), "{name}: invalid dimensions {:?}", t.dims);
+    let raw = g.tensor_bytes(t)?;
+    if t.ty == GgmlType::BF16 {
+        ensure!(raw.len() == n * 2, "{name}: BF16 byte size {} != {}", raw.len(), n * 2);
+        return Ok(raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect());
+    }
+    let rb = t.ty.bytes_for(row as u64);
+    let mut row_f32 = vec![0.0f32; row];
+    let mut out = Vec::with_capacity(n);
+    for r in 0..n / row {
+        ops::dequant_gguf_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut row_f32)?;
+        out.extend(row_f32.iter().copied().map(f32_to_bf16_u16));
+    }
+    Ok(out)
+}
+
 /// Any tensor as host f32 (F32 / F16 / BF16 / quantized).
 fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
@@ -565,7 +598,7 @@ struct MlaW {
     kv_a: QuantWeight,
     gate: QuantWeight,
     out: QuantWeight,
-    proj: MlaProj,
+    proj: MlaWeights,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1057,10 +1090,20 @@ impl LingBackend {
                 })
             } else {
                 let m = &c.mla;
-                let kb = host_f32(g, &format!("{p}.attn_k_b.weight"))?;
-                let vb = host_f32(g, &format!("{p}.attn_v_b.weight"))?;
-                ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "layer {il}: bad attn_k_b shape");
-                ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "layer {il}: bad attn_v_b shape");
+                let kv_norm = load_vec(g, &s, &format!("{p}.attn_kv_a_norm.weight"))?;
+                let proj = if m.bf16_supported() {
+                    let kb = host_bf16(g, &format!("{p}.attn_k_b.weight"))?;
+                    let vb = host_bf16(g, &format!("{p}.attn_v_b.weight"))?;
+                    ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "layer {il}: bad attn_k_b shape");
+                    ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "layer {il}: bad attn_v_b shape");
+                    MlaWeights::Bf16(MlaProjBf16 { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm })
+                } else {
+                    let kb = host_f32(g, &format!("{p}.attn_k_b.weight"))?;
+                    let vb = host_f32(g, &format!("{p}.attn_v_b.weight"))?;
+                    ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "layer {il}: bad attn_k_b shape");
+                    ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "layer {il}: bad attn_v_b shape");
+                    MlaWeights::F32(MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm })
+                };
                 Mix::Mla(MlaW {
                     q: if c.q_lora > 0 {
                         QProj::Lora {
@@ -1074,11 +1117,7 @@ impl LingBackend {
                     kv_a: load_w(g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?,
                     gate: load_w(g, &s, &format!("{p}.attn_gate.weight"))?,
                     out: load_w(g, &s, &format!("{p}.attn_output.weight"))?,
-                    proj: MlaProj {
-                        k_b: s.clone_htod(&kb)?,
-                        v_b: s.clone_htod(&vb)?,
-                        kv_norm: load_vec(g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
-                    },
+                    proj,
                 })
             };
             let ffn = if il < c.n_dense {
@@ -1912,11 +1951,20 @@ impl LingBackend {
             tables: &sc.tables,
             table_stride: self.tstride,
         };
-        self.lk.mla.store(&self.s, m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
+        self.lk.mla.store(&self.s, m, pool, &step, &sc.kva, m.row(), w.proj.kv_norm(), c.eps)?;
         let scale = 1.0 / (m.q_head() as f32).sqrt();
-        self.lk.mla.attend(&self.s, m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
-        self.mark("mla_attn");
-        self.lk.mla.expand_v(&self.s, m, rows, &w.proj, &sc.ctx, &sc.gate, &mut sc.vbo)?;
+        match &w.proj {
+            MlaWeights::Bf16(proj) => {
+                self.lk.mla.attend_bf16(&self.s, m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.mark("mla_attn");
+                self.lk.mla.expand_v_bf16(&self.s, m, rows, proj, &sc.ctx, &sc.gate, &mut sc.vbo)?;
+            }
+            MlaWeights::F32(proj) => {
+                self.lk.mla.attend(&self.s, m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.mark("mla_attn");
+                self.lk.mla.expand_v(&self.s, m, rows, proj, &sc.ctx, &sc.gate, &mut sc.vbo)?;
+            }
+        }
         if rows == 1 {
             self.quant(&mut sc.a_di, &sc.vbo, m.n_heads * m.v_dim)?;
         }

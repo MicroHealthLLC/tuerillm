@@ -35,7 +35,7 @@ use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
-use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
+use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
@@ -365,7 +365,7 @@ impl Glm5Kernels {
             kda_prep: f("ling_kda_prep_f32")?,
             kda_scan: f("ling_kda_scan_f32")?,
             kda_post: f("ling_kda_post_f32")?,
-            mla: MlaKernels::load(&module)?,
+            mla: MlaKernels::load_with_bf16(&module, s.context())?,
             moe_up: f("ling_moe_up_f32")?,
             moe_down: f("ling_moe_down_f32")?,
             moe_up_q8: f("ling_moe_up_q8_f32")?,
@@ -682,6 +682,39 @@ fn load_vec(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>>
     Ok(load_f32_vec(g, s, name)?.0)
 }
 
+/// Round-to-nearest-even `f32 -> bf16` raw bit conversion (matches `tp.rs::host_f32_to_bf16_bits`).
+#[inline(always)]
+fn f32_to_bf16_u16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fff + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Any GGUF tensor loaded as host `bf16` (`Vec<u16>`). Zero-conversion copy when already `GgmlType::BF16`;
+/// otherwise dequantized row-by-row with a single row scratch buffer to avoid large host `f32` allocations.
+fn host_bf16(g: &Gguf, name: &str) -> Result<Vec<u16>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    let n = t.n_elements() as usize;
+    let row = t.dims[0] as usize;
+    ensure!(row > 0 && n.is_multiple_of(row), "{name}: invalid dimensions {:?}", t.dims);
+    let raw = g.tensor_bytes(t)?;
+    if t.ty == GgmlType::BF16 {
+        ensure!(raw.len() == n * 2, "{name}: BF16 byte size {} != {}", raw.len(), n * 2);
+        return Ok(raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect());
+    }
+    let rb = t.ty.bytes_for(row as u64);
+    let mut row_f32 = vec![0.0f32; row];
+    let mut out = Vec::with_capacity(n);
+    for r in 0..n / row {
+        tllm_core::ops::dequant_gguf_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut row_f32)?;
+        out.extend(row_f32.iter().copied().map(f32_to_bf16_u16));
+    }
+    Ok(out)
+}
+
 fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensor(name)?;
     let n: usize = t.dims.iter().product::<u64>() as usize;
@@ -767,7 +800,7 @@ struct MlaW {
     /// Optional sigmoid head gate (`attn_gate.weight`); when absent a constant +20 gate is used (`sigmoid ≈ 1`).
     gate: Option<QuantWeight>,
     out: QuantWeight,
-    proj: MlaProj,
+    proj: MlaWeights,
     indexer: Option<IndexerW>,
 }
 
@@ -1410,10 +1443,8 @@ impl Glm5Backend {
                     })
                 } else {
                     let m = &cfg.mla;
-                    let kb = host_f32(&g, &format!("{p}.attn_k_b.weight"))?;
-                    let vb = host_f32(&g, &format!("{p}.attn_v_b.weight"))?;
-                    ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "glm5: layer {il} bad attn_k_b shape");
-                    ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "glm5: layer {il} bad attn_v_b shape");
+                    let kb_name = format!("{p}.attn_k_b.weight");
+                    let vb_name = format!("{p}.attn_v_b.weight");
                     let q = if cfg.q_lora > 0 {
                         let a = load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?;
                         let (norm, norm_host) = load_f32_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?;
@@ -1446,6 +1477,19 @@ impl Glm5Backend {
                     );
                     let (kv_norm, kv_norm_host) = load_f32_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?;
                     ensure!(kv_norm_host.len() == m.kv_lora, "glm5: layer {il} bad attn_kv_a_norm len");
+                    let proj = if m.bf16_supported() {
+                        let kb = host_bf16(&g, &kb_name)?;
+                        let vb = host_bf16(&g, &vb_name)?;
+                        ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "glm5: layer {il} bad attn_k_b shape");
+                        ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "glm5: layer {il} bad attn_v_b shape");
+                        MlaWeights::Bf16(MlaProjBf16 { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm })
+                    } else {
+                        let kb = host_f32(&g, &kb_name)?;
+                        let vb = host_f32(&g, &vb_name)?;
+                        ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "glm5: layer {il} bad attn_k_b shape");
+                        ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "glm5: layer {il} bad attn_v_b shape");
+                        MlaWeights::F32(MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm })
+                    };
                     let gate_name = format!("{p}.attn_gate.weight");
                     let gate = if g.has_tensor(&gate_name) {
                         let gw = load_w(&g, &s, &gate_name)?;
@@ -1533,14 +1577,7 @@ impl Glm5Backend {
                     } else {
                         None
                     };
-                    MixerW::Mla(MlaW {
-                        q,
-                        kv_a,
-                        gate,
-                        out,
-                        proj: MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm },
-                        indexer,
-                    })
+                    MixerW::Mla(MlaW { q, kv_a, gate, out, proj, indexer })
                 };
 
                 let ffn = if il < cfg.n_dense {
@@ -2521,10 +2558,18 @@ impl Ctx<'_> {
             tables: &sc.tables,
             table_stride: self.table_stride,
         };
-        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
+        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), w.proj.kv_norm(), c.eps)?;
         let scale = 1.0 / (m.q_head() as f32).sqrt();
-        self.d.gk.mla.attend(self.s(), m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
-        self.d.gk.mla.expand_v(self.s(), m, rows, &w.proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+        match &w.proj {
+            MlaWeights::Bf16(proj) => {
+                self.d.gk.mla.attend_bf16(self.s(), m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.d.gk.mla.expand_v_bf16(self.s(), m, rows, proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+            }
+            MlaWeights::F32(proj) => {
+                self.d.gk.mla.attend(self.s(), m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.d.gk.mla.expand_v(self.s(), m, rows, proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+            }
+        }
         let di = m.n_heads * m.v_dim;
         let ok_di = self.pre(&mut sc.a_di, &sc.vbo, di, rows)?;
         self.mm(&w.out, &mut sc.mix_out, &sc.vbo, &sc.a_di, ok_di, rows)
@@ -2609,10 +2654,18 @@ impl Ctx<'_> {
             tables: &sc.tables,
             table_stride: self.table_stride,
         };
-        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
+        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), w.proj.kv_norm(), c.eps)?;
         let scale = 1.0 / (m.q_head() as f32).sqrt();
-        self.d.gk.mla.attend(self.s(), m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
-        self.d.gk.mla.expand_v(self.s(), m, rows, &w.proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+        match &w.proj {
+            MlaWeights::Bf16(proj) => {
+                self.d.gk.mla.attend_bf16(self.s(), m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.d.gk.mla.expand_v_bf16(self.s(), m, rows, proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+            }
+            MlaWeights::F32(proj) => {
+                self.d.gk.mla.attend(self.s(), m, pool, &step, proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+                self.d.gk.mla.expand_v(self.s(), m, rows, proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+            }
+        }
         let di = m.n_heads * m.v_dim;
         let ok_di = self.pre(&mut sc.a_di, &sc.vbo, di, rows)?;
         self.mm(&w.out, &mut sc.mix_out, &sc.vbo, &sc.a_di, ok_di, rows)
