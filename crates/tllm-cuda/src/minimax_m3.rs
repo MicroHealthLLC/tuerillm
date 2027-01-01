@@ -1,0 +1,2933 @@
+//! MiniMax-M3.1-Flash (`minimax-m3`, `minimax_m3`, `minimax_m3_flash`, `minimax-m3-flash`) CUDA backend.
+//!
+//! Architecture (`Arch::MiniMaxM3`, 428B total / 23B active, `unsloth/MiniMax-M3.1-Flash-GGUF`):
+//! - **60 transformer layers**, all using **MSA (MiniMax Sparse Attention)**: GQA (`head_count` /
+//!   `head_count_kv`, `key_length`) with per-layer sparse indexer gating via
+//!   `attention.indexer.types` (bool array), `attention.indexer.top_k`, and
+//!   `attention.indexer.key_length`.
+//! - **3 leading dense FFN layers + 57 MoE layers** (128 routed experts, top-4 + 1 shared expert).
+//! - Native GGUF quants (including 1-bit `Q1_0`/`IQ1_S`/`IQ1_M`, 2-bit `Q2_0`/`IQ2_*`, `Q3_K`,
+//!   `Q4_K`, `Q5_0`, `Q8_0`, `NVFP4`, etc.) all route through
+//!   [`crate::w4_marlin::W4MarlinKernels::supports_i8_moe`] + [`UnifiedMoeLayer`]:
+//!   - `Resident`: single-copy GPU-resident `TLLM-INT8` directly from GGUF (`launch_m1` at `M=1`,
+//!     `launch_grouped` at `M>=2`).
+//!   - `Tiered`: zero-copy sharded page-locked host RAM (`PinnedPlane::zeros((hi - lo) * b)`) via
+//!     [`UnifiedI8Matrix::from_tiered_pinned_sharded`] + bounded VRAM slot pool and wave splitting.
+//! - Multi-GPU EP/TP via [`TpGroup`] (`std::thread::scope` parallel rank loading with
+//!   `cuCtxSetCurrent`), zero env vars required for automatic `Resident` ↔ `Tiered` placement.
+//! - When `world > 1` divides both `head_count` and every layer's `head_count_kv`, attention Q/K/V/O
+//!   are head-sharded (column-parallel Q/K/V, row-parallel O + `all_reduce_sum`), shrinking KV
+//!   cache by `1/world` per GPU. Otherwise attention runs replicated. Routed MoE experts are always
+//!   EP-sharded `[e_lo, e_hi)` with the shared expert on rank 0 and one `all_reduce_sum` per MoE
+//!   layer.
+//!
+//! Real-GGUF tensor-name assumptions to verify on first download of `unsloth/MiniMax-M3.1-Flash-GGUF`:
+//! - Global: `token_embd.weight`, `output_norm.weight`, optional `output.weight` (tied fallback).
+//! - Attention: `blk.{il}.attn_norm.weight`, `attn_q.weight`, `attn_k.weight`, `attn_v.weight`,
+//!   `attn_output.weight`, optional `attn_q_norm.weight` / `attn_k_norm.weight`.
+//! - Sparse indexer (when `attention.indexer.types[il]` is true):
+//!   - `indexer.attn_q.weight` / `indexer.attn_q_b.weight` / `attn_indexer_q.weight`
+//!   - `indexer.attn_k.weight` / `attn_indexer_k.weight`
+//!   - optional `indexer.k_norm.weight` / `attn_indexer_k_norm.weight`
+//!   - optional `indexer.q_norm.weight` / `attn_indexer_q_norm.weight`
+//!   - optional `indexer.proj.weight` / `indexer.wk_proj.weight` / `attn_indexer_proj.weight`
+//!
+//!   If a GGUF omits indexer tensors on an indexer-flagged layer, that layer logs once and runs
+//!   dense paged attention.
+//! - FFN/MoE: `blk.{il}.ffn_norm.weight`; dense `ffn_{gate,up,down}.weight`; MoE
+//!   `ffn_gate_inp.weight`, optional `exp_probs_b.bias` / `ffn_gate_inp.bias`,
+//!   `ffn_{gate,up,down}_exps.weight`, optional `ffn_{gate,up,down}_shexp.weight`.
+//! - RoPE layout: assumes NEOX (`rope_neox = true`); verify `rope.dimension_count` and
+//!   `rope.freq_base` against the downloaded GGUF.
+//! - Router gating: `expert_gating_func == 1` => softmax, `2` => sigmoid; if omitted, defaults to
+//!   sigmoid when router bias exists else softmax (with score-space bias, `bias_on_logits = false`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use cudarc::driver::sys as cu;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
+use tllm_core::gpu::ComputeCap;
+use tllm_core::kv::SeqId;
+use tllm_gguf::{GgmlType, Gguf, Value};
+
+use crate::paged_kv::{KvDtype, PagedKvPool};
+use crate::ptx::{rope_neox_tables_range, rope_tables, Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
+use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
+use crate::tp::TpGroup;
+use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::w4_marlin::{CanonicalLinear, I8MoeKernels, I8tcKind, W4MarlinKernels};
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MiniMaxM3Config {
+    pub hidden: usize,
+    /// Trunk layers (excludes `nextn_predict_layers`).
+    pub n_layers: usize,
+    pub n_nextn: usize,
+    pub vocab: usize,
+    pub max_context: usize,
+    pub eps: f32,
+    pub rope_theta: f64,
+    pub rope_dim: usize,
+    pub rope_neox: bool,
+    // Attention (MSA)
+    pub n_heads: usize,
+    pub kv_heads: Vec<usize>,
+    pub head_dim: usize,
+    pub idx_top_k: usize,
+    pub idx_dim: usize,
+    pub idx_heads: usize,
+    pub indexer_types: Vec<bool>,
+    // FFN / MoE
+    pub n_leading_dense: usize,
+    pub ffn_dense_len: Vec<usize>,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub n_shared: usize,
+    pub expert_ff_len: Vec<usize>,
+    pub shared_ff_len: usize,
+    pub is_moe_layer: Vec<bool>,
+    pub use_sigmoid: bool,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub swiglu_clamp: f32,
+}
+
+fn arr_u64(g: &Gguf, k: &str, n: usize) -> Vec<u64> {
+    match g.arch_key(k) {
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0)).collect(),
+        Some(v) => vec![v.as_u64().unwrap_or(0); n],
+        None => vec![0; n],
+    }
+}
+
+fn first_nonzero_u64(g: &Gguf, k: &str) -> Option<u64> {
+    match g.arch_key(k) {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0),
+        Some(v) => v.as_u64(),
+        None => None,
+    }
+}
+
+fn first_f64(g: &Gguf, k: &str) -> Option<f64> {
+    match g.arch_key(k) {
+        Some(Value::Array(a)) => a.first().and_then(Value::as_f64),
+        Some(v) => v.as_f64(),
+        None => None,
+    }
+}
+
+impl MiniMaxM3Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g.architecture().unwrap_or("");
+        ensure!(
+            matches!(
+                arch.to_ascii_lowercase().as_str(),
+                "minimax-m3" | "minimax_m3" | "minimax_m3_flash" | "minimax-m3-flash"
+            ),
+            "not a MiniMax-M3 GGUF (architecture {arch:?})"
+        );
+        let gu = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let gf = |k: &str| g.arch_key(k).and_then(Value::as_f64);
+
+        let block_count = gu("block_count").context("minimax-m3: missing block_count")? as usize;
+        let n_nextn = gu("nextn_predict_layers").unwrap_or(0) as usize;
+        ensure!(
+            block_count > n_nextn,
+            "minimax-m3: block_count ({block_count}) must exceed nextn_predict_layers ({n_nextn})"
+        );
+        let n_layers = block_count - n_nextn;
+        let hidden = gu("embedding_length").context("minimax-m3: missing embedding_length")? as usize;
+        let vocab = gu("vocab_size")
+            .or_else(|| g.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len() as u64))
+            .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
+            .context("minimax-m3: missing vocab_size")? as usize;
+
+        let n_heads =
+            first_nonzero_u64(g, "attention.head_count").context("minimax-m3: missing attention.head_count")? as usize;
+        let head_dim = gu("attention.key_length")
+            .or_else(|| hidden.checked_div(n_heads).map(|v| v as u64))
+            .context("minimax-m3: missing attention.key_length")? as usize;
+        if let Some(vd) = gu("attention.value_length") {
+            ensure!(vd as usize == head_dim, "minimax-m3: K/V head_dim mismatch ({head_dim} != {vd})");
+        }
+        let mut kv_heads: Vec<usize> = arr_u64(g, "attention.head_count_kv", n_layers)
+            .into_iter()
+            .take(n_layers)
+            .map(|v| if v == 0 { n_heads } else { v as usize })
+            .collect();
+        kv_heads.resize(n_layers, n_heads);
+
+        let idx_top_k = gu("attention.indexer.top_k").unwrap_or(0) as usize;
+        let idx_dim = gu("attention.indexer.key_length").unwrap_or(0) as usize;
+        let idx_heads = gu("attention.indexer.head_count").unwrap_or(1).max(1) as usize;
+        let indexer_types: Vec<bool> = match g.arch_key("attention.indexer.types") {
+            Some(Value::Array(a)) => {
+                (0..n_layers).map(|i| a.get(i).and_then(Value::as_bool).unwrap_or(false)).collect()
+            }
+            _ => vec![idx_top_k > 0 && idx_dim > 0; n_layers],
+        };
+
+        let rope_dim = gu("rope.dimension_count").unwrap_or(head_dim as u64) as usize;
+        let rope_theta = gf("rope.freq_base").unwrap_or(1_000_000.0);
+        let rope_neox = g.arch_key("rope.neox").and_then(Value::as_bool).unwrap_or(true);
+
+        let n_leading_dense = gu("leading_dense_block_count").unwrap_or(0) as usize;
+        let mut ffn_dense_len: Vec<usize> =
+            arr_u64(g, "feed_forward_length", n_layers).into_iter().take(n_layers).map(|v| v as usize).collect();
+        ffn_dense_len.resize(n_layers, 0);
+
+        let n_experts = gu("expert_count").unwrap_or(0) as usize;
+        let top_k = first_nonzero_u64(g, "expert_used_count").unwrap_or(0) as usize;
+        let n_shared = gu("expert_shared_count").unwrap_or(0) as usize;
+        let mut expert_ff_len: Vec<usize> =
+            arr_u64(g, "expert_feed_forward_length", n_layers).into_iter().take(n_layers).map(|v| v as usize).collect();
+        expert_ff_len.resize(n_layers, 0);
+        let first_exp_ff = expert_ff_len.iter().copied().find(|&x| x > 0).unwrap_or(0);
+        let shared_ff_len = gu("expert_shared_feed_forward_length").map(|v| v as usize).unwrap_or(first_exp_ff);
+
+        let is_moe_layer: Vec<bool> =
+            (0..n_layers).map(|i| i >= n_leading_dense && n_experts > 0 && expert_ff_len[i] > 0).collect();
+        let has_any_moe = is_moe_layer.iter().any(|&m| m);
+        let has_any_bias = (0..n_layers).any(|i| {
+            g.has_tensor(&format!("blk.{i}.exp_probs_b.bias")) || g.has_tensor(&format!("blk.{i}.ffn_gate_inp.bias"))
+        });
+        let use_sigmoid = match gu("expert_gating_func") {
+            Some(1) => false,
+            Some(2) => true,
+            _ => has_any_bias || has_any_moe,
+        };
+        let swiglu_clamp = first_f64(g, "swiglu_clamp")
+            .or_else(|| first_f64(g, "swiglu_clamp_exp"))
+            .or_else(|| gf("ffn_clamp_threshold"))
+            .unwrap_or(0.0) as f32;
+
+        let cfg = Self {
+            hidden,
+            n_layers,
+            n_nextn,
+            vocab,
+            max_context: gu("context_length").unwrap_or(1_048_576) as usize,
+            eps: gf("attention.layer_norm_rms_epsilon").or_else(|| gf("attention.layer_norm_epsilon")).unwrap_or(1e-6)
+                as f32,
+            rope_theta,
+            rope_dim,
+            rope_neox,
+            n_heads,
+            kv_heads,
+            head_dim,
+            idx_top_k,
+            idx_dim,
+            idx_heads,
+            indexer_types,
+            n_leading_dense,
+            ffn_dense_len,
+            n_experts,
+            top_k,
+            n_shared,
+            expert_ff_len,
+            shared_ff_len,
+            is_moe_layer,
+            use_sigmoid,
+            norm_weights: g.arch_key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true),
+            weights_scale: gf("expert_weights_scale").unwrap_or(1.0) as f32,
+            swiglu_clamp,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.n_layers > 0 && self.hidden > 0 && self.vocab > 0, "minimax-m3: empty config");
+        ensure!(self.n_heads > 0 && self.head_dim > 0, "minimax-m3: invalid head geometry");
+        ensure!(
+            self.rope_dim > 0 && self.rope_dim <= self.head_dim && self.rope_dim.is_multiple_of(2),
+            "minimax-m3: invalid rope_dim {} for head_dim {}",
+            self.rope_dim,
+            self.head_dim
+        );
+        for (il, &kvh) in self.kv_heads.iter().enumerate() {
+            ensure!(
+                kvh > 0 && self.n_heads.is_multiple_of(kvh),
+                "minimax-m3: layer {il} head_count {} not divisible by head_count_kv {kvh}",
+                self.n_heads
+            );
+        }
+        if self.is_moe_layer.iter().any(|&m| m) {
+            ensure!(
+                self.n_experts > 0 && self.top_k > 0 && self.top_k <= self.n_experts && self.top_k <= 32,
+                "minimax-m3: invalid MoE config (experts={}, top_k={})",
+                self.n_experts,
+                self.top_k
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_indexer(&self, il: usize) -> bool {
+        self.idx_top_k > 0 && self.idx_dim > 0 && self.indexer_types.get(il).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_moe(&self, il: usize) -> bool {
+        self.is_moe_layer.get(il).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn n_dense_layers(&self) -> usize {
+        self.is_moe_layer.iter().filter(|&&m| !m).count()
+    }
+
+    #[inline]
+    pub fn n_moe_layers(&self) -> usize {
+        self.is_moe_layer.iter().filter(|&&m| m).count()
+    }
+
+    #[inline]
+    pub fn n_indexer_layers(&self) -> usize {
+        (0..self.n_layers).filter(|&i| self.has_indexer(i)).count()
+    }
+
+    #[inline]
+    pub fn max_kv_heads(&self) -> usize {
+        self.kv_heads.iter().copied().max().unwrap_or(1).max(1)
+    }
+
+    #[inline]
+    pub fn max_dense_ff(&self) -> usize {
+        self.ffn_dense_len.iter().copied().max().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn max_expert_ff(&self) -> usize {
+        self.expert_ff_len.iter().copied().max().unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Auxiliary PTX kernels (reused from ling_k.rs — zero new PTX needed)
+// ---------------------------------------------------------------------------------------------
+
+struct MmKernels {
+    swiglu: CudaFunction,
+    moe_up: CudaFunction,
+    moe_down: CudaFunction,
+    moe_up_q8: CudaFunction,
+    moe_down_q8: CudaFunction,
+    moe_sched: CudaFunction,
+    moe_combine: CudaFunction,
+    moe_gemm: Option<CudaFunction>,
+}
+
+impl MmKernels {
+    fn load(s: &Arc<CudaStream>, cc: ComputeCap) -> Result<Self> {
+        let src = if cc.major >= 8 { KERNELS_PTX_SM80 } else { KERNELS_PTX };
+        let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load MiniMax-M3 PTX")?;
+        let f = |n: &str| {
+            module.load_function(n).with_context(|| {
+                format!("kernel `{n}` missing from embedded PTX: regenerate with `crates/tllm-kernels/build-ptx.sh`")
+            })
+        };
+        Ok(Self {
+            swiglu: f("ling_swiglu_f32")?,
+            moe_up: f("ling_moe_up_f32")?,
+            moe_down: f("ling_moe_down_f32")?,
+            moe_up_q8: f("ling_moe_up_q8_f32")?,
+            moe_down_q8: f("ling_moe_down_q8_f32")?,
+            moe_sched: f("ling_moe_sched_f32")?,
+            moe_combine: f("ling_moe_combine_f32")?,
+            moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
+        })
+    }
+}
+
+#[inline]
+fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// Rows from which raw-fallback MoE uses the grouped tensor-core GEMM instead of per-pair GEMVs.
+const GROUPED_MIN_ROWS: usize = 12;
+
+/// Bind `ctx` to the current OS thread (required before CUDA/pinned-RAM ops across multi-GPU ranks).
+#[inline]
+fn bind_ctx(ctx: &Arc<CudaContext>, gi: usize) -> Result<()> {
+    // SAFETY: driver call binds a live CUDA context owned by `TpGroup` to the calling thread.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
+    let rc = unsafe { cu::cuCtxSetCurrent(ctx.cu_ctx()) };
+    ensure!(rc == cu::CUresult::CUDA_SUCCESS, "minimax-m3: cuCtxSetCurrent failed for rank {gi}: {rc:?}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weight helpers & UnifiedMoeLayer loaders (mirrors dsv4.rs / nemotron_h.rs)
+// ---------------------------------------------------------------------------------------------
+
+fn first_tensor_name<'a>(g: &Gguf, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|n| g.has_tensor(n))
+}
+
+fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    QuantWeight::load_2d(g, s, name, IsqMode::None).with_context(|| format!("minimax-m3: loading {name}"))
+}
+
+fn load_vec(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>> {
+    Ok(load_f32_vec(g, s, name).with_context(|| format!("minimax-m3: loading {name}"))?.0)
+}
+
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if W4MarlinKernels::i8tc_enabled() && W4MarlinKernels::supports_i8tc(w.ty, w.n_in) {
+        return W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0") {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
+#[inline]
+fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
+    W4MarlinKernels::i8tc_enabled() && W4MarlinKernels::supports_i8_moe(ty, n_in)
+}
+
+#[inline]
+fn i8_expert_bytes(ty: GgmlType, n_in: usize, n_out: usize, n_local: usize) -> usize {
+    if !supports_i8_moe(ty, n_in) {
+        return 0;
+    }
+    W4MarlinKernels::i8tc_bytes(ty, n_in, n_out).saturating_mul(n_local)
+}
+
+fn expert_slice_bytes(g: &Gguf, name: &str, lo: usize, hi: usize) -> Result<usize> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    Ok(t.ty.bytes_for((n_in * n_out) as u64).saturating_mul(hi - lo))
+}
+
+struct Experts {
+    #[allow(dead_code)]
+    dev: CudaSlice<u8>,
+    ptrs: CudaSlice<u64>,
+    ty: GgmlType,
+}
+
+fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str, lo: usize, hi: usize) -> Result<Experts> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    let dev = upload_padded(s, &raw[lo * per..hi * per])?;
+    let base = dev.device_ptr(s).0;
+    let table: Vec<u64> =
+        (0..n_exp).map(|e| if (lo..hi).contains(&e) { base + ((e - lo) * per) as u64 } else { base }).collect();
+    Ok(Experts { dev, ptrs: s.clone_htod(&table)?, ty: t.ty })
+}
+
+/// Repack experts `[lo, hi)` of one 3-D GGUF tensor directly into a single-copy `Resident`
+/// [`UnifiedI8Matrix`]. Peak temporary VRAM is bounded to one raw expert (`tmp`).
+fn load_resident_i8_matrix(
+    g: &Gguf,
+    s: &Arc<CudaStream>,
+    w4k: &W4MarlinKernels,
+    name: &str,
+    lo: usize,
+    hi: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<UnifiedI8Matrix> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    ensure!(
+        n_exp <= 512 && supports_i8_moe(t.ty, n_in),
+        "{name}: resident TLLM-INT8 unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
+    let mut kind = I8tcKind::Q8_0;
+    let mut weights = Vec::with_capacity(hi - lo);
+    let mut global_indices = Vec::with_capacity(hi - lo);
+    for e in lo..hi {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        kind = w.kind;
+        weights.push(w);
+        global_indices.push(e);
+    }
+    s.synchronize()?;
+    UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)
+}
+
+/// Repack experts `[lo, hi)` of one 3-D GGUF expert tensor directly into sharded page-locked
+/// host `(p0, p1, p2)` planes (`PinnedPlane::zeros((hi - lo) * b)`, zero duplicate copy) and wrap
+/// them in [`UnifiedI8Matrix::from_tiered_pinned_sharded`].
+#[allow(clippy::too_many_arguments)]
+fn load_tiered_i8_matrix(
+    g: &Gguf,
+    ctx: &Arc<CudaContext>,
+    s: &Arc<CudaStream>,
+    w4k: &W4MarlinKernels,
+    name: &str,
+    lo: usize,
+    hi: usize,
+    n_slots: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<(UnifiedI8Matrix, GgmlType)> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    ensure!(
+        n_exp <= 512 && supports_i8_moe(t.ty, n_in),
+        "{name}: tiered TLLM-INT8 unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
+    let n_local = hi - lo;
+    let mut kind = I8tcKind::Q8_0;
+    let mut b0 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut p0: Option<PinnedPlane> = None;
+    let mut p1: Option<PinnedPlane> = None;
+    let mut p2: Option<PinnedPlane> = None;
+
+    for e in lo..hi {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        if e == lo {
+            kind = w.kind;
+            b0 = w.p0.len();
+            b1 = w.p1.len();
+            b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
+            p0 = Some(PinnedPlane::zeros(n_local * b0));
+            p1 = Some(PinnedPlane::zeros(n_local * b1));
+            p2 = (b2 > 0).then(|| PinnedPlane::zeros(n_local * b2));
+        } else {
+            ensure!(
+                w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
+                "{name}: expert {e} repacked plane size mismatch"
+            );
+        }
+        let local_e = e - lo;
+        s.memcpy_dtoh(&w.p0, p0.as_mut().context("missing p0 plane")?.slice_mut(local_e * b0, b0))?;
+        s.memcpy_dtoh(&w.p1, p1.as_mut().context("missing p1 plane")?.slice_mut(local_e * b1, b1))?;
+        if let (Some(wp2), Some(dst2)) = (w.p2.as_ref(), p2.as_mut()) {
+            s.memcpy_dtoh(wp2, dst2.slice_mut(local_e * b2, b2))?;
+        }
+    }
+    s.synchronize()?;
+    let mat = UnifiedI8Matrix::from_tiered_pinned_sharded(
+        ctx,
+        s,
+        kind,
+        n_in,
+        n_out,
+        n_exp,
+        lo,
+        hi,
+        n_slots,
+        p0.context("missing p0 plane")?,
+        p1.context("missing p1 plane")?,
+        p2,
+        b0,
+        b1,
+        b2,
+    )?;
+    Ok((mat, t.ty))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layer structures
+// ---------------------------------------------------------------------------------------------
+
+struct IndexerW {
+    wq: QuantWeight,
+    wk: QuantWeight,
+    q_norm: Option<CudaSlice<f32>>,
+    k_norm: Option<CudaSlice<f32>>,
+    proj: Option<QuantWeight>,
+}
+
+struct SharedExpertW {
+    gate: QuantWeight,
+    up: QuantWeight,
+    down: QuantWeight,
+    n_ff: usize,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum MoeExperts {
+    Pending,
+    ResidentUnified(UnifiedMoeLayer),
+    Tiered {
+        layer: Box<RefCell<UnifiedMoeLayer>>,
+        #[allow(dead_code)]
+        gate_ty: GgmlType,
+        #[allow(dead_code)]
+        up_ty: GgmlType,
+        #[allow(dead_code)]
+        down_ty: GgmlType,
+    },
+    ResidentRaw {
+        gate: Experts,
+        up: Experts,
+        down: Experts,
+    },
+}
+
+struct MoeW {
+    router: QuantWeight,
+    bias: Option<CudaSlice<f32>>,
+    experts: MoeExperts,
+    shared: Option<SharedExpertW>,
+    n_ff: usize,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum FfnW {
+    Dense { gate: QuantWeight, up: QuantWeight, down: QuantWeight, n_ff: usize },
+    Moe(Box<MoeW>),
+}
+
+struct LayerW {
+    attn_norm: CudaSlice<f32>,
+    wq: QuantWeight,
+    wk: QuantWeight,
+    wv: QuantWeight,
+    wo: QuantWeight,
+    q_norm: Option<CudaSlice<f32>>,
+    k_norm: Option<CudaSlice<f32>>,
+    local_q_heads: usize,
+    local_kv_heads: usize,
+    indexer: Option<IndexerW>,
+    ffn_norm: CudaSlice<f32>,
+    ffn: FfnW,
+}
+
+struct DevW {
+    ctx: Arc<CudaContext>,
+    s: Arc<CudaStream>,
+    mk: MmKernels,
+    canon: Option<CanonicalLinear>,
+    i8moe: Option<I8MoeKernels>,
+    token_embd: QuantWeight,
+    lm: Option<QuantWeight>,
+    output_norm: CudaSlice<f32>,
+    layers: Vec<LayerW>,
+    e_lo: usize,
+    e_hi: usize,
+    attn_sharded: bool,
+}
+
+struct Scratch {
+    ids_in: CudaSlice<u32>,
+    x: CudaSlice<f32>,
+    xn: CudaSlice<f32>,
+    // Attention
+    q_raw: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    k_raw: CudaSlice<f32>,
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    attn_out: CudaSlice<f32>,
+    attn_proj: CudaSlice<f32>,
+    q_row: CudaSlice<f32>,
+    attn_row: CudaSlice<f32>,
+    // RoPE + Paged KV metadata
+    cos: CudaSlice<f32>,
+    sin: CudaSlice<f32>,
+    slots: CudaSlice<u32>,
+    bt: CudaSlice<u32>,
+    seq_lens: CudaSlice<u32>,
+    // Sparse indexer
+    idx_q_raw: CudaSlice<f32>,
+    idx_q: CudaSlice<f32>,
+    idx_k_raw: CudaSlice<f32>,
+    idx_k: CudaSlice<f32>,
+    idx_w: CudaSlice<f32>,
+    idx_scores: CudaSlice<f32>,
+    idx_sel: CudaSlice<u32>,
+    dsa_part: CudaSlice<f32>,
+    // Dense / shared FFN
+    dn_g: CudaSlice<f32>,
+    dn_u: CudaSlice<f32>,
+    dn_m: CudaSlice<f32>,
+    // MoE
+    logits_r: CudaSlice<f32>,
+    ids: CudaSlice<u32>,
+    wts: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    pair_out: CudaSlice<f32>,
+    order: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    ntiles: CudaSlice<u32>,
+    i8_tiles: Option<CudaSlice<u32>>,
+    i8_up: Option<CudaSlice<f32>>,
+    ffn_out: CudaSlice<f32>,
+    // ActQ8 buffers
+    a_xn: CudaSlice<u8>,
+    a_attn: CudaSlice<u8>,
+    a_dn: CudaSlice<u8>,
+    a_mid: CudaSlice<u8>,
+    // Head
+    head: CudaSlice<f32>,
+    headn: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+}
+
+struct SeqState {
+    len: usize,
+    blocks: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scratch estimation (exact match to Self::scratch + ar_attn + ar_ffn + rounding slack)
+// ---------------------------------------------------------------------------------------------
+
+/// Exact upper bound on bytes allocated by `MiniMaxM3Backend::scratch` plus `ar_attn` and `ar_ffn`
+/// per rank, so zero-env-var `Resident` ↔ `Tiered` sizing never OOMs post-load.
+pub fn estimate_minimax_m3_scratch_bytes(
+    c: &MiniMaxM3Config,
+    local_q_heads: usize,
+    local_kv_heads: usize,
+    max_n_ff: usize,
+    max_dense_or_sh: usize,
+    r: usize,
+    max_context: usize,
+    block_size: usize,
+) -> u64 {
+    let n = c.hidden;
+    let hd = c.head_dim;
+    let q_dim = local_q_heads * hd;
+    let kv_dim = local_kv_heads * hd;
+    let half = c.rope_dim / 2;
+    let has_idx = c.n_indexer_layers() > 0;
+    let idx_h = if has_idx { c.idx_heads } else { 1 };
+    let idx_d = if has_idx { c.idx_dim } else { 1 };
+    let idx_tk = if has_idx { c.idx_top_k.max(1) } else { 1 };
+    let score_cap = if has_idx { max_context } else { 1 };
+    let max_blocks = max_context.div_ceil(block_size.max(1)).max(1);
+    let tk = c.top_k.max(1);
+    let ne = c.n_experts.max(1);
+    let max_tiles = r * tk / 64 + ne + 1;
+    let f = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+    let u = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+    let act = |elems: usize| -> u64 { (elems.div_ceil(32) * 40 + 64) as u64 };
+
+    let mut total = 0u64;
+    total += u(r); // ids_in
+    total += f(r * n) * 2; // x, xn
+    total += f(r * q_dim) * 2; // q_raw, q
+    total += f(r * kv_dim) * 3; // k_raw, k, v
+    total += f(r * q_dim); // attn_out
+    total += f(r * n); // attn_proj
+    total += f(q_dim) * 2; // q_row, attn_row
+    total += f(r * half) * 2; // cos, sin
+    total += u(r); // slots
+    total += u(max_blocks); // bt
+    total += u(1); // seq_lens
+    total += f(r * idx_h * idx_d) * 2; // idx_q_raw, idx_q
+    total += f(r * idx_d) * 2; // idx_k_raw, idx_k
+    total += f(r * idx_h); // idx_w
+    total += f(r * score_cap); // idx_scores
+    total += u(r * idx_tk); // idx_sel
+    total += f(16); // dsa_part
+    total += f(r * max_dense_or_sh) * 3; // dn_g, dn_u, dn_m
+    total += f(r * ne); // logits_r
+    total += u(r * tk) * 3; // ids, wts, order
+    total += f(r * tk * max_n_ff); // mid
+    total += f(r * tk * n); // pair_out
+    total += u(3 * max_tiles); // tiles
+    total += u(1); // ntiles
+    total += u((ne + (r * tk).div_ceil(16) + 1) * 4); // i8_tiles
+    total += f(r * tk * max_n_ff); // i8_up
+    total += f(r * n); // ffn_out
+    total += act(r * n); // a_xn
+    total += act(r * q_dim); // a_attn
+    total += act(r * max_dense_or_sh); // a_dn
+    total += act(r * tk * max_n_ff); // a_mid
+    total += f(r * n) * 2; // head, headn
+    total += f(r * c.vocab); // logits
+    total += f(r * n) * 2; // ar_attn, ar_ffn
+                           // CUDA allocation rounding slack across device slices.
+    total += 128u64 << 20;
+    total
+}
+
+fn alloc_f(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<f32>> {
+    Ok(s.alloc_zeros::<f32>(n.max(1))?)
+}
+fn alloc_u(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u32>> {
+    Ok(s.alloc_zeros::<u32>(n.max(1))?)
+}
+fn alloc_b(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u8>> {
+    Ok(s.alloc_zeros::<u8>(n.max(1))?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Load options & Backend struct
+// ---------------------------------------------------------------------------------------------
+
+pub struct MiniMaxM3LoadOpts {
+    pub ordinals: Vec<usize>,
+    pub cc: ComputeCap,
+    pub kv_cache_dtype: String,
+    pub kv_block_size: usize,
+    pub kv_bytes_budget: u64,
+    pub max_context: usize,
+    pub max_rows: usize,
+}
+
+pub struct MiniMaxM3Backend {
+    cfg: MiniMaxM3Config,
+    tp: TpGroup,
+    devs: Vec<DevW>,
+    kv_pools: Vec<PagedKvPool>,
+    idx_pools: Vec<Vec<Option<CudaSlice<u8>>>>,
+    scs: Vec<Scratch>,
+    ar_attn: Vec<CudaSlice<f32>>,
+    ar_ffn: Vec<CudaSlice<f32>>,
+    seqs: HashMap<SeqId, SeqState>,
+    free_blocks: Vec<u32>,
+    num_kv_blocks: usize,
+    block_size: usize,
+    max_context: usize,
+    max_rows: usize,
+    score_cap: usize,
+    prof: bool,
+}
+
+impl MiniMaxM3Backend {
+    pub fn load(path: impl AsRef<Path>, opts: MiniMaxM3LoadOpts) -> Result<Self> {
+        let g = Arc::new(Gguf::open(path.as_ref())?);
+        let cfg = MiniMaxM3Config::from_gguf(&g)?;
+        Self::load_with_gguf(g, cfg, opts)
+    }
+
+    pub fn load_with_gguf(g: Arc<Gguf>, mut cfg: MiniMaxM3Config, opts: MiniMaxM3LoadOpts) -> Result<Self> {
+        if let Some(nl) = std::env::var("TLLM_MINIMAX_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            let nl = nl.clamp(1, cfg.n_layers);
+            cfg.n_layers = nl;
+            cfg.kv_heads.truncate(nl);
+            cfg.indexer_types.truncate(nl);
+            cfg.ffn_dense_len.truncate(nl);
+            cfg.expert_ff_len.truncate(nl);
+            cfg.is_moe_layer.truncate(nl);
+        }
+        let w = opts.ordinals.len();
+        ensure!(w >= 1, "minimax-m3 needs at least one GPU");
+        let has_any_moe = cfg.is_moe_layer.iter().any(|&m| m);
+        if has_any_moe {
+            ensure!(w <= cfg.n_experts, "minimax-m3: {w} GPUs > {} experts", cfg.n_experts);
+        }
+        let block_size = opts.kv_block_size.max(16);
+        let kv_dtype = KvDtype::resolve(&opts.kv_cache_dtype, opts.cc)?;
+        let max_context = opts.max_context.min(cfg.max_context).max(256);
+
+        // Head-shard attention across TP ranks when every layer's Q and KV heads divide `w`.
+        let attn_sharded =
+            w > 1 && cfg.n_heads.is_multiple_of(w) && cfg.kv_heads.iter().all(|&kvh| kvh.is_multiple_of(w));
+
+        let score_cap = if cfg.n_indexer_layers() > 0 { max_context } else { 1 };
+        let max_rows = if cfg.n_indexer_layers() > 0 {
+            opts.max_rows.clamp(1, ((256usize << 20) / 4 / score_cap).max(1))
+        } else {
+            opts.max_rows.max(1)
+        };
+
+        let tp = TpGroup::new(&opts.ordinals)?;
+        let t0 = std::time::Instant::now();
+        let n = cfg.hidden;
+        let per_e = if has_any_moe { cfg.n_experts.div_ceil(w) } else { 1 };
+
+        // Compute KV pool block count once across all ranks (identical block ids on every rank).
+        let local_kv_max = if attn_sharded { cfg.max_kv_heads() / w } else { cfg.max_kv_heads() };
+        let local_q_max = if attn_sharded { cfg.n_heads / w } else { cfg.n_heads };
+        let kv_bpe = kv_dtype.bytes_per_elem();
+        let n_idx_meta = cfg.n_indexer_layers();
+        let per_block_bytes: u64 = cfg
+            .kv_heads
+            .iter()
+            .map(|&kvh| {
+                let lk = if attn_sharded { kvh / w } else { kvh };
+                (2 * block_size * lk * cfg.head_dim * kv_bpe) as u64
+            })
+            .sum::<u64>()
+            + (n_idx_meta * block_size * cfg.idx_dim) as u64;
+        let min_blocks = max_context.div_ceil(block_size).max(1);
+        let budget_blocks = if opts.kv_bytes_budget > 0 && per_block_bytes > 0 {
+            (opts.kv_bytes_budget / per_block_bytes) as usize
+        } else {
+            min_blocks
+        };
+        let num_kv_blocks = budget_blocks.max(min_blocks);
+        let kv_pool_est_bytes = ((num_kv_blocks + 1) as u64).saturating_mul(per_block_bytes);
+
+        type RankLoadOut = (DevW, PagedKvPool, Vec<Option<CudaSlice<u8>>>, usize, usize, usize);
+        let (ctxs, streams) = (&tp.ctxs, &tp.streams);
+        let cfg_ref = &cfg;
+        let g_ref = &g;
+        let load_rank = |gi: usize| -> Result<RankLoadOut> {
+            bind_ctx(&ctxs[gi], gi)?;
+            let s = streams[gi].clone();
+            let mk = MmKernels::load(&s, opts.cc)?;
+            let canon = CanonicalLinear::load(s.context()).unwrap_or_else(|e| {
+                tracing::warn!("minimax-m3: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+                None
+            });
+            let i8moe = if has_any_moe && W4MarlinKernels::i8tc_enabled() && cfg_ref.n_experts <= 512 {
+                I8MoeKernels::load(s.context()).unwrap_or_else(|e| {
+                    tracing::warn!("minimax-m3: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                    None
+                })
+            } else {
+                None
+            };
+            let (e_lo, e_hi) = if has_any_moe {
+                let lo = (gi * per_e).min(cfg_ref.n_experts - 1);
+                let hi = ((gi + 1) * per_e).min(cfg_ref.n_experts);
+                ensure!(lo < hi, "minimax-m3: GPU {gi} would hold no experts");
+                (lo, hi)
+            } else {
+                (0, 0)
+            };
+
+            let token_embd = load_w(g_ref, &s, "token_embd.weight")?;
+            let mut lm =
+                if g_ref.has_tensor("output.weight") { Some(load_w(g_ref, &s, "output.weight")?) } else { None };
+            let output_norm = load_vec(g_ref, &s, "output_norm.weight")?;
+
+            let mut layers = Vec::with_capacity(cfg_ref.n_layers);
+            let mut warned_missing_idx = false;
+            for il in 0..cfg_ref.n_layers {
+                let p = format!("blk.{il}");
+                let kvh_full = cfg_ref.kv_heads[il];
+                let (local_q_heads, local_kv_heads, q_row_start, kv_row_start, q_col_start) = if attn_sharded {
+                    let lq = cfg_ref.n_heads / w;
+                    let lkv = kvh_full / w;
+                    (lq, lkv, gi * lq * cfg_ref.head_dim, gi * lkv * cfg_ref.head_dim, gi * lq * cfg_ref.head_dim)
+                } else {
+                    (cfg_ref.n_heads, kvh_full, 0, 0, 0)
+                };
+                let (wq, wk, wv, wo) = if attn_sharded {
+                    (
+                        QuantWeight::load_2d_col_shard(
+                            g_ref,
+                            &s,
+                            &format!("{p}.attn_q.weight"),
+                            IsqMode::None,
+                            q_row_start,
+                            local_q_heads * cfg_ref.head_dim,
+                        )?,
+                        QuantWeight::load_2d_col_shard(
+                            g_ref,
+                            &s,
+                            &format!("{p}.attn_k.weight"),
+                            IsqMode::None,
+                            kv_row_start,
+                            local_kv_heads * cfg_ref.head_dim,
+                        )?,
+                        QuantWeight::load_2d_col_shard(
+                            g_ref,
+                            &s,
+                            &format!("{p}.attn_v.weight"),
+                            IsqMode::None,
+                            kv_row_start,
+                            local_kv_heads * cfg_ref.head_dim,
+                        )?,
+                        QuantWeight::load_2d_row_shard(
+                            g_ref,
+                            &s,
+                            &format!("{p}.attn_output.weight"),
+                            IsqMode::None,
+                            q_col_start,
+                            local_q_heads * cfg_ref.head_dim,
+                        )?,
+                    )
+                } else {
+                    (
+                        load_w(g_ref, &s, &format!("{p}.attn_q.weight"))?,
+                        load_w(g_ref, &s, &format!("{p}.attn_k.weight"))?,
+                        load_w(g_ref, &s, &format!("{p}.attn_v.weight"))?,
+                        load_w(g_ref, &s, &format!("{p}.attn_output.weight"))?,
+                    )
+                };
+                let q_norm = load_opt_f32_vec(g_ref, &s, &format!("{p}.attn_q_norm.weight"))?;
+                let k_norm = load_opt_f32_vec(g_ref, &s, &format!("{p}.attn_k_norm.weight"))?;
+
+                let indexer = if cfg_ref.has_indexer(il) {
+                    let q_cands = [
+                        format!("{p}.indexer.attn_q.weight"),
+                        format!("{p}.indexer.attn_q_b.weight"),
+                        format!("{p}.attn_indexer_q.weight"),
+                    ];
+                    let k_cands = [format!("{p}.indexer.attn_k.weight"), format!("{p}.attn_indexer_k.weight")];
+                    let q_refs: Vec<&str> = q_cands.iter().map(String::as_str).collect();
+                    let k_refs: Vec<&str> = k_cands.iter().map(String::as_str).collect();
+                    match (first_tensor_name(g_ref, &q_refs), first_tensor_name(g_ref, &k_refs)) {
+                        (Some(qn), Some(kn)) => {
+                            let qn_cands =
+                                [format!("{p}.indexer.q_norm.weight"), format!("{p}.attn_indexer_q_norm.weight")];
+                            let kn_cands =
+                                [format!("{p}.indexer.k_norm.weight"), format!("{p}.attn_indexer_k_norm.weight")];
+                            let pr_cands = [
+                                format!("{p}.indexer.proj.weight"),
+                                format!("{p}.indexer.wk_proj.weight"),
+                                format!("{p}.attn_indexer_proj.weight"),
+                            ];
+                            let qn_refs: Vec<&str> = qn_cands.iter().map(String::as_str).collect();
+                            let kn_refs: Vec<&str> = kn_cands.iter().map(String::as_str).collect();
+                            let pr_refs: Vec<&str> = pr_cands.iter().map(String::as_str).collect();
+                            let wq_i = load_w(g_ref, &s, qn)?;
+                            let wk_i = load_w(g_ref, &s, kn)?;
+                            let idx_qn = match first_tensor_name(g_ref, &qn_refs) {
+                                Some(t) => Some(load_vec(g_ref, &s, t)?),
+                                None => None,
+                            };
+                            let idx_kn = match first_tensor_name(g_ref, &kn_refs) {
+                                Some(t) => Some(load_vec(g_ref, &s, t)?),
+                                None => None,
+                            };
+                            let proj = match first_tensor_name(g_ref, &pr_refs) {
+                                Some(t) => Some(load_w(g_ref, &s, t)?),
+                                None => None,
+                            };
+                            Some(IndexerW { wq: wq_i, wk: wk_i, q_norm: idx_qn, k_norm: idx_kn, proj })
+                        }
+                        _ => {
+                            if !warned_missing_idx && gi == 0 {
+                                warned_missing_idx = true;
+                                tracing::warn!(
+                                    layer = il,
+                                    "minimax-m3: attention.indexer.types[{il}]=true but indexer tensors are missing; \
+                                     falling back to dense paged attention"
+                                );
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let attn_norm = load_vec(g_ref, &s, &format!("{p}.attn_norm.weight"))?;
+                let ffn_norm = load_vec(g_ref, &s, &format!("{p}.ffn_norm.weight"))?;
+
+                let ffn = if cfg_ref.is_moe(il) {
+                    let router = QuantWeight::load_2d_bf16(g_ref, &s, &format!("{p}.ffn_gate_inp.weight"))?;
+                    let bias_cands = [format!("{p}.exp_probs_b.bias"), format!("{p}.ffn_gate_inp.bias")];
+                    let bias_refs: Vec<&str> = bias_cands.iter().map(String::as_str).collect();
+                    let bias = match first_tensor_name(g_ref, &bias_refs) {
+                        Some(bn) => Some(load_vec(g_ref, &s, bn)?),
+                        None => None,
+                    };
+                    let n_ff = g_ref.tensor(&format!("{p}.ffn_down_exps.weight"))?.dims[0] as usize;
+                    let sh_g_name = format!("{p}.ffn_gate_shexp.weight");
+                    let shared = if g_ref.has_tensor(&sh_g_name) {
+                        let gate = load_w(g_ref, &s, &sh_g_name)?;
+                        let n_sh = gate.n_out;
+                        Some(SharedExpertW {
+                            gate,
+                            up: load_w(g_ref, &s, &format!("{p}.ffn_up_shexp.weight"))?,
+                            down: load_w(g_ref, &s, &format!("{p}.ffn_down_shexp.weight"))?,
+                            n_ff: n_sh,
+                        })
+                    } else {
+                        None
+                    };
+                    FfnW::Moe(Box::new(MoeW { router, bias, experts: MoeExperts::Pending, shared, n_ff }))
+                } else {
+                    let gate = load_w(g_ref, &s, &format!("{p}.ffn_gate.weight"))?;
+                    let n_ff = gate.n_out;
+                    FfnW::Dense {
+                        gate,
+                        up: load_w(g_ref, &s, &format!("{p}.ffn_up.weight"))?,
+                        down: load_w(g_ref, &s, &format!("{p}.ffn_down.weight"))?,
+                        n_ff,
+                    }
+                };
+
+                layers.push(LayerW {
+                    attn_norm,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    q_norm,
+                    k_norm,
+                    local_q_heads,
+                    local_kv_heads,
+                    indexer,
+                    ffn_norm,
+                    ffn,
+                });
+            }
+
+            // Canonical repack for dense weights + LM head when VRAM headroom permits.
+            if let Some(c) = &canon {
+                let mut net_extra = 0usize;
+                let mut peak_one = 0usize;
+                let mut account = |w: &QuantWeight| {
+                    if w.n_out < 64 {
+                        return;
+                    }
+                    let est = canon_repack_bytes(w);
+                    if est > 0 {
+                        net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                        peak_one = peak_one.max(est);
+                    }
+                };
+                if let Some(w) = lm.as_ref() {
+                    account(w);
+                }
+                for lw in &layers {
+                    account(&lw.wq);
+                    account(&lw.wk);
+                    account(&lw.wv);
+                    account(&lw.wo);
+                    if let Some(ix) = lw.indexer.as_ref() {
+                        account(&ix.wq);
+                        account(&ix.wk);
+                        if let Some(p) = ix.proj.as_ref() {
+                            account(p);
+                        }
+                    }
+                    match &lw.ffn {
+                        FfnW::Dense { gate, up, down, .. } => {
+                            account(gate);
+                            account(up);
+                            account(down);
+                        }
+                        FfnW::Moe(mw) => {
+                            if let Some(sh) = mw.shared.as_ref() {
+                                account(&sh.gate);
+                                account(&sh.up);
+                                account(&sh.down);
+                            }
+                        }
+                    }
+                }
+                let extra = net_extra.saturating_add(peak_one);
+                let fits = peak_one > 0
+                    && s.context().mem_get_info().is_ok_and(|(free, _)| {
+                        (free as u64) > (extra as u64).saturating_add(kv_pool_est_bytes).saturating_add(3u64 << 30)
+                    });
+                if fits {
+                    let mut n_rep = 0usize;
+                    let t0_r = std::time::Instant::now();
+                    let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                        if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                            return Ok(());
+                        }
+                        if c.repack(&s, w)? {
+                            n_rep += 1;
+                        }
+                        Ok(())
+                    };
+                    if let Some(w) = lm.as_mut() {
+                        try_rep(w)?;
+                    }
+                    for lw in &mut layers {
+                        try_rep(&mut lw.wq)?;
+                        try_rep(&mut lw.wk)?;
+                        try_rep(&mut lw.wv)?;
+                        try_rep(&mut lw.wo)?;
+                        if let Some(ix) = lw.indexer.as_mut() {
+                            try_rep(&mut ix.wq)?;
+                            try_rep(&mut ix.wk)?;
+                            if let Some(p) = ix.proj.as_mut() {
+                                try_rep(p)?;
+                            }
+                        }
+                        match &mut lw.ffn {
+                            FfnW::Dense { gate, up, down, .. } => {
+                                try_rep(gate)?;
+                                try_rep(up)?;
+                                try_rep(down)?;
+                            }
+                            FfnW::Moe(mw) => {
+                                if let Some(sh) = mw.shared.as_mut() {
+                                    try_rep(&mut sh.gate)?;
+                                    try_rep(&mut sh.up)?;
+                                    try_rep(&mut sh.down)?;
+                                }
+                            }
+                        }
+                    }
+                    if n_rep > 0 {
+                        s.synchronize()?;
+                        tracing::info!(
+                            rank = gi,
+                            repacked = n_rep,
+                            ms = format_args!("{:.1}", t0_r.elapsed().as_secs_f64() * 1e3),
+                            "minimax-m3: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                        );
+                    }
+                }
+            }
+
+            // Compute exact scratch + KV pool reservation BEFORE expert placement (zero post-load OOM).
+            let max_n_ff = layers
+                .iter()
+                .filter_map(|lw| match &lw.ffn {
+                    FfnW::Moe(mw) => Some(mw.n_ff),
+                    FfnW::Dense { .. } => None,
+                })
+                .max()
+                .unwrap_or(1);
+            let max_dense_or_sh = layers
+                .iter()
+                .map(|lw| match &lw.ffn {
+                    FfnW::Dense { n_ff, .. } => *n_ff,
+                    FfnW::Moe(mw) => mw.shared.as_ref().map_or(0, |sh| sh.n_ff),
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let scratch_est_bytes = estimate_minimax_m3_scratch_bytes(
+                cfg_ref,
+                local_q_max,
+                local_kv_max,
+                max_n_ff,
+                max_dense_or_sh,
+                max_rows,
+                max_context,
+                block_size,
+            );
+
+            // Allocate paged KV cache + sparse FP8 indexer pools.
+            let kv_dims: Vec<usize> = layers.iter().map(|lw| lw.local_kv_heads * cfg_ref.head_dim).collect();
+            let kv_pool = PagedKvPool::allocate(&s, num_kv_blocks, block_size, kv_dims, kv_dtype)?;
+            let mut idx_pools = Vec::with_capacity(cfg_ref.n_layers);
+            for lw in &layers {
+                if lw.indexer.is_some() {
+                    let bytes = (num_kv_blocks + 1) * block_size * cfg_ref.idx_dim;
+                    idx_pools.push(Some(s.alloc_zeros::<u8>(bytes)?));
+                } else {
+                    idx_pools.push(None);
+                }
+            }
+
+            // ---- routed experts: UnifiedMoeLayer::Resident (single copy) or Tiered ----
+            let mut n_res_unified = 0usize;
+            let mut n_tiered = 0usize;
+            let mut n_res_raw = 0usize;
+            if has_any_moe {
+                let n_local = e_hi - e_lo;
+                let free = s.context().mem_get_info()?.0 as u64;
+                let reserve =
+                    std::env::var("TLLM_MINIMAX_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2048)
+                        << 20;
+                let tiered_reserve = std::env::var("TLLM_MINIMAX_TIERED_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(512)
+                    << 20;
+                let tiered_slots_override =
+                    std::env::var("TLLM_MINIMAX_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
+                let effective_reserve =
+                    reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
+                let mut budget =
+                    match std::env::var("TLLM_MINIMAX_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+                        Some(mb) => mb << 20,
+                        None => free.saturating_sub(effective_reserve),
+                    };
+
+                let mut peak_per_raw = 0usize;
+                let mut layer_i8_need = vec![0u64; cfg_ref.n_layers];
+                let mut layer_i8_slot_bytes = vec![0u64; cfg_ref.n_layers];
+                for il in 0..cfg_ref.n_layers {
+                    if !cfg_ref.is_moe(il) {
+                        continue;
+                    }
+                    let p = format!("blk.{il}");
+                    let g_t = g_ref.tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+                    let u_t = g_ref.tensor(&format!("{p}.ffn_up_exps.weight"))?;
+                    let d_t = g_ref.tensor(&format!("{p}.ffn_down_exps.weight"))?;
+                    let n_ff = d_t.dims[0] as usize;
+                    peak_per_raw = peak_per_raw
+                        .max(g_t.ty.bytes_for((n * n_ff) as u64))
+                        .max(u_t.ty.bytes_for((n * n_ff) as u64))
+                        .max(d_t.ty.bytes_for((n_ff * n) as u64));
+                    let can_i8 = canon.is_some()
+                        && i8moe.is_some()
+                        && cfg_ref.n_experts <= 512
+                        && supports_i8_moe(g_t.ty, n)
+                        && supports_i8_moe(u_t.ty, n)
+                        && supports_i8_moe(d_t.ty, n_ff);
+                    if can_i8 {
+                        let bg = i8_expert_bytes(g_t.ty, n, n_ff, n_local);
+                        let bu = i8_expert_bytes(u_t.ty, n, n_ff, n_local);
+                        let bd = i8_expert_bytes(d_t.ty, n_ff, n, n_local);
+                        layer_i8_need[il] =
+                            (bg + bu + bd + 3 * 3 * cfg_ref.n_experts * std::mem::size_of::<u64>()) as u64;
+                        layer_i8_slot_bytes[il] = (W4MarlinKernels::i8tc_bytes(g_t.ty, n, n_ff)
+                            + W4MarlinKernels::i8tc_bytes(u_t.ty, n, n_ff)
+                            + W4MarlinKernels::i8tc_bytes(d_t.ty, n_ff, n))
+                            as u64;
+                    }
+                }
+                let total_i8_need: u64 = layer_i8_need.iter().sum();
+                let min_tiered_slots = cfg_ref.top_k.clamp(1, n_local) as u64;
+                let mut repack_tmp =
+                    if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
+                        Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
+                    } else {
+                        None
+                    };
+                let t0_exp = std::time::Instant::now();
+                let mut tiered_logged = false;
+                for il in 0..cfg_ref.n_layers {
+                    if !cfg_ref.is_moe(il) {
+                        continue;
+                    }
+                    let p = format!("blk.{il}");
+                    let g_name = format!("{p}.ffn_gate_exps.weight");
+                    let u_name = format!("{p}.ffn_up_exps.weight");
+                    let d_name = format!("{p}.ffn_down_exps.weight");
+                    let need_i8 = layer_i8_need[il];
+                    let experts = if need_i8 > 0 {
+                        let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
+                        let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
+                        let rem_min_tiered = if total_i8_need > budget {
+                            layer_i8_slot_bytes[il + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+                        } else {
+                            0
+                        };
+                        if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
+                            budget -= need_i8;
+                            let u_gate = load_resident_i8_matrix(g_ref, &s, &can.k, &g_name, e_lo, e_hi, tmp)?;
+                            let u_up = load_resident_i8_matrix(g_ref, &s, &can.k, &u_name, e_lo, e_hi, tmp)?;
+                            let u_down = load_resident_i8_matrix(g_ref, &s, &can.k, &d_name, e_lo, e_hi, tmp)?;
+                            let tracker = SlotTracker::new(cfg_ref.n_experts, 0, TieredSlotPolicy::default());
+                            let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                            n_res_unified += 1;
+                            MoeExperts::ResidentUnified(um)
+                        } else {
+                            // Once a layer enters Tiered, zero budget so smaller tail layers (e.g. Q1_0)
+                            // never steal from the shared tiered slot pool budget.
+                            budget = 0;
+                            let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0).count();
+                            let g_t = g_ref.tensor(&g_name)?;
+                            let u_t = g_ref.tensor(&u_name)?;
+                            let d_t = g_ref.tensor(&d_name)?;
+                            let n_ff = d_t.dims[0] as usize;
+                            let slot_bytes = (W4MarlinKernels::i8tc_bytes(g_t.ty, n, n_ff)
+                                + W4MarlinKernels::i8tc_bytes(u_t.ty, n, n_ff)
+                                + W4MarlinKernels::i8tc_bytes(d_t.ty, n_ff, n))
+                                as u64;
+                            let ptr_table_bytes =
+                                (3 * cfg_ref.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                            let headroom = tiered_reserve
+                                .saturating_add(scratch_est_bytes)
+                                .saturating_add(ptr_table_bytes)
+                                .saturating_add(slot_bytes);
+                            let cur_free = s.context().mem_get_info()?.0 as u64;
+                            ensure!(
+                                cur_free > headroom.saturating_add(slot_bytes),
+                                "minimax-m3: rank {gi} layer {il} tiered experts need >= {:.1} MiB for 1 VRAM slot \
+                                 + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
+                                slot_bytes as f64 / (1u64 << 20) as f64,
+                                headroom as f64 / (1u64 << 20) as f64,
+                                cur_free as f64 / (1u64 << 20) as f64
+                            );
+                            let pool_budget = cur_free.saturating_sub(headroom).saturating_sub(slot_bytes);
+                            let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                            let n_slots = match tiered_slots_override {
+                                Some(ov) => ov.clamp(1, n_local),
+                                None => ((per_layer_budget / slot_bytes.max(1)).saturating_sub(1) as usize)
+                                    .clamp(1, n_local),
+                            };
+                            if !tiered_logged {
+                                tiered_logged = true;
+                                tracing::info!(
+                                    rank = gi,
+                                    first_layer = il,
+                                    rem_tiered,
+                                    n_slots,
+                                    top_k = cfg_ref.top_k,
+                                    slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                    free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                    headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                                    "minimax-m3: using UnifiedMoeLayer::Tiered (sharded pinned host RAM + VRAM slots)"
+                                );
+                            }
+                            let (u_gate, gate_ty) = load_tiered_i8_matrix(
+                                g_ref,
+                                s.context(),
+                                &s,
+                                &can.k,
+                                &g_name,
+                                e_lo,
+                                e_hi,
+                                n_slots,
+                                tmp,
+                            )?;
+                            let (u_up, up_ty) = load_tiered_i8_matrix(
+                                g_ref,
+                                s.context(),
+                                &s,
+                                &can.k,
+                                &u_name,
+                                e_lo,
+                                e_hi,
+                                n_slots,
+                                tmp,
+                            )?;
+                            let (u_down, down_ty) = load_tiered_i8_matrix(
+                                g_ref,
+                                s.context(),
+                                &s,
+                                &can.k,
+                                &d_name,
+                                e_lo,
+                                e_hi,
+                                n_slots,
+                                tmp,
+                            )?;
+                            let tracker = SlotTracker::new(cfg_ref.n_experts, n_slots, TieredSlotPolicy::default());
+                            let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                            n_tiered += 1;
+                            MoeExperts::Tiered { layer: Box::new(RefCell::new(um)), gate_ty, up_ty, down_ty }
+                        }
+                    } else {
+                        let need_raw = (expert_slice_bytes(g_ref, &g_name, e_lo, e_hi)?
+                            + expert_slice_bytes(g_ref, &u_name, e_lo, e_hi)?
+                            + expert_slice_bytes(g_ref, &d_name, e_lo, e_hi)?
+                            + 3 * cfg_ref.n_experts * std::mem::size_of::<u64>())
+                            as u64;
+                        budget = budget.saturating_sub(need_raw);
+                        n_res_raw += 1;
+                        MoeExperts::ResidentRaw {
+                            gate: load_experts(g_ref, &s, &g_name, e_lo, e_hi)?,
+                            up: load_experts(g_ref, &s, &u_name, e_lo, e_hi)?,
+                            down: load_experts(g_ref, &s, &d_name, e_lo, e_hi)?,
+                        }
+                    };
+                    if let FfnW::Moe(mw) = &mut layers[il].ffn {
+                        mw.experts = experts;
+                    }
+                }
+                drop(repack_tmp);
+                if n_res_unified > 0 || n_tiered > 0 {
+                    tracing::info!(
+                        rank = gi,
+                        resident_unified = n_res_unified,
+                        tiered = n_tiered,
+                        raw_fallback = n_res_raw,
+                        ms = format_args!("{:.1}", t0_exp.elapsed().as_secs_f64() * 1e3),
+                        "minimax-m3: UnifiedMoeLayer expert setup complete"
+                    );
+                }
+            }
+
+            Ok((
+                DevW {
+                    ctx: ctxs[gi].clone(),
+                    s,
+                    mk,
+                    canon,
+                    i8moe,
+                    token_embd,
+                    lm,
+                    output_norm,
+                    layers,
+                    e_lo,
+                    e_hi,
+                    attn_sharded,
+                },
+                kv_pool,
+                idx_pools,
+                n_res_unified,
+                n_tiered,
+                n_res_raw,
+            ))
+        };
+
+        let load_rank_ref = &load_rank;
+        let rank_results: Vec<Result<RankLoadOut>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..w).map(|gi| sc.spawn(move || load_rank_ref(gi))).collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(gi, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("minimax-m3: rank {gi} load thread panicked"),
+                })
+                .collect()
+        });
+
+        let mut devs = Vec::with_capacity(w);
+        let mut kv_pools = Vec::with_capacity(w);
+        let mut idx_pools = Vec::with_capacity(w);
+        let (mut total_ru, mut total_ti, mut total_rr) = (0usize, 0usize, 0usize);
+        for res in rank_results {
+            let (dev, kvp, ip, ru, ti, rr) = res?;
+            total_ru += ru;
+            total_ti += ti;
+            total_rr += rr;
+            devs.push(dev);
+            kv_pools.push(kvp);
+            idx_pools.push(ip);
+        }
+
+        let mut scs = Vec::with_capacity(w);
+        let mut ar_attn = Vec::with_capacity(w);
+        let mut ar_ffn = Vec::with_capacity(w);
+        for (gi, d) in devs.iter().enumerate() {
+            bind_ctx(&d.ctx, gi)?;
+            scs.push(Self::scratch(&d.s, &cfg, &d.layers, max_rows, max_context, block_size)?);
+            ar_attn.push(alloc_f(&d.s, max_rows * n)?);
+            ar_ffn.push(alloc_f(&d.s, max_rows * n)?);
+        }
+        for d in &devs {
+            d.s.synchronize()?;
+        }
+
+        let free_blocks: Vec<u32> = (0..num_kv_blocks as u32).rev().collect();
+        tracing::info!(
+            "minimax-m3: loaded on {w} GPU(s) in {:.1}s ({} layers: {} dense + {} MoE, {} MSA indexer layers, \
+             attn_sharded={attn_sharded}, kv_dtype={kv_dtype:?}, kv_blocks={num_kv_blocks}x{block_size}, \
+             MoE: {total_ru} resident-unified, {total_ti} tiered, {total_rr} raw-fallback)",
+            t0.elapsed().as_secs_f32(),
+            cfg.n_layers,
+            cfg.n_dense_layers(),
+            cfg.n_moe_layers(),
+            idx_pools[0].iter().filter(|p| p.is_some()).count(),
+        );
+
+        Ok(Self {
+            cfg,
+            tp,
+            devs,
+            kv_pools,
+            idx_pools,
+            scs,
+            ar_attn,
+            ar_ffn,
+            seqs: HashMap::new(),
+            free_blocks,
+            num_kv_blocks,
+            block_size,
+            max_context,
+            max_rows,
+            score_cap,
+            prof: std::env::var_os("TLLM_MINIMAX_PROF").is_some(),
+        })
+    }
+
+    fn scratch(
+        s: &Arc<CudaStream>,
+        c: &MiniMaxM3Config,
+        layers: &[LayerW],
+        r: usize,
+        max_context: usize,
+        block_size: usize,
+    ) -> Result<Scratch> {
+        let n = c.hidden;
+        let hd = c.head_dim;
+        let local_q = layers.iter().map(|l| l.local_q_heads).max().unwrap_or(1);
+        let local_kv = layers.iter().map(|l| l.local_kv_heads).max().unwrap_or(1);
+        let q_dim = local_q * hd;
+        let kv_dim = local_kv * hd;
+        let half = c.rope_dim / 2;
+        let has_idx = layers.iter().any(|l| l.indexer.is_some());
+        let idx_h = if has_idx { c.idx_heads } else { 1 };
+        let idx_d = if has_idx { c.idx_dim } else { 1 };
+        let idx_tk = if has_idx { c.idx_top_k.max(1) } else { 1 };
+        let score_cap = if has_idx { max_context } else { 1 };
+        let max_blocks = max_context.div_ceil(block_size.max(1)).max(1);
+        let max_n_ff = layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                FfnW::Moe(mw) => Some(mw.n_ff),
+                FfnW::Dense { .. } => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let max_dense_or_sh = layers
+            .iter()
+            .map(|l| match &l.ffn {
+                FfnW::Dense { n_ff, .. } => *n_ff,
+                FfnW::Moe(mw) => mw.shared.as_ref().map_or(0, |sh| sh.n_ff),
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let tk = c.top_k.max(1);
+        let ne = c.n_experts.max(1);
+        let max_tiles = r * tk / 64 + ne + 1;
+        let has_i8_moe = layers.iter().any(|l| {
+            matches!(&l.ffn, FfnW::Moe(mw) if matches!(mw.experts, MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }))
+        });
+        let i8_tiles = if has_i8_moe { Some(alloc_u(s, (ne + (r * tk).div_ceil(16) + 1) * 4)?) } else { None };
+        let i8_up = if has_i8_moe { Some(alloc_f(s, r * tk * max_n_ff)?) } else { None };
+        let act = |elems: usize| alloc_b(s, elems.div_ceil(32) * 40 + 64);
+
+        Ok(Scratch {
+            ids_in: alloc_u(s, r)?,
+            x: alloc_f(s, r * n)?,
+            xn: alloc_f(s, r * n)?,
+            q_raw: alloc_f(s, r * q_dim)?,
+            q: alloc_f(s, r * q_dim)?,
+            k_raw: alloc_f(s, r * kv_dim)?,
+            k: alloc_f(s, r * kv_dim)?,
+            v: alloc_f(s, r * kv_dim)?,
+            attn_out: alloc_f(s, r * q_dim)?,
+            attn_proj: alloc_f(s, r * n)?,
+            q_row: alloc_f(s, q_dim)?,
+            attn_row: alloc_f(s, q_dim)?,
+            cos: alloc_f(s, r * half)?,
+            sin: alloc_f(s, r * half)?,
+            slots: alloc_u(s, r)?,
+            bt: alloc_u(s, max_blocks)?,
+            seq_lens: alloc_u(s, 1)?,
+            idx_q_raw: alloc_f(s, r * idx_h * idx_d)?,
+            idx_q: alloc_f(s, r * idx_h * idx_d)?,
+            idx_k_raw: alloc_f(s, r * idx_d)?,
+            idx_k: alloc_f(s, r * idx_d)?,
+            idx_w: alloc_f(s, r * idx_h)?,
+            idx_scores: alloc_f(s, r * score_cap)?,
+            idx_sel: alloc_u(s, r * idx_tk)?,
+            dsa_part: alloc_f(s, 16)?,
+            dn_g: alloc_f(s, r * max_dense_or_sh)?,
+            dn_u: alloc_f(s, r * max_dense_or_sh)?,
+            dn_m: alloc_f(s, r * max_dense_or_sh)?,
+            logits_r: alloc_f(s, r * ne)?,
+            ids: alloc_u(s, r * tk)?,
+            wts: alloc_f(s, r * tk)?,
+            mid: alloc_f(s, r * tk * max_n_ff)?,
+            pair_out: alloc_f(s, r * tk * n)?,
+            order: alloc_u(s, r * tk)?,
+            tiles: alloc_u(s, 3 * max_tiles)?,
+            ntiles: alloc_u(s, 1)?,
+            i8_tiles,
+            i8_up,
+            ffn_out: alloc_f(s, r * n)?,
+            a_xn: act(r * n)?,
+            a_attn: act(r * q_dim)?,
+            a_dn: act(r * max_dense_or_sh)?,
+            a_mid: act(r * tk * max_n_ff)?,
+            head: alloc_f(s, r * n)?,
+            headn: alloc_f(s, r * n)?,
+            logits: alloc_f(s, r * c.vocab)?,
+        })
+    }
+
+    /// Ensure `seq` has enough physical KV blocks for `target_len` tokens and return its table snapshot.
+    fn ensure_seq_blocks(&mut self, seq: SeqId, target_len: usize) -> Result<Vec<u32>> {
+        let need_blocks = target_len.div_ceil(self.block_size);
+        let st = self.seqs.entry(seq).or_insert_with(|| SeqState { len: 0, blocks: Vec::new() });
+        while st.blocks.len() < need_blocks {
+            let blk = self.free_blocks.pop().with_context(|| {
+                format!("minimax-m3: out of KV cache blocks (need {need_blocks}, pool has {})", self.num_kv_blocks)
+            })?;
+            st.blocks.push(blk);
+        }
+        Ok(st.blocks.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-rank forward helpers
+// ---------------------------------------------------------------------------------------------
+
+struct RankCtx<'a> {
+    c: &'a MiniMaxM3Config,
+    d: &'a DevW,
+    k: &'a Kernels,
+    block_size: usize,
+    score_cap: usize,
+}
+
+impl RankCtx<'_> {
+    fn s(&self) -> &Arc<CudaStream> {
+        &self.d.s
+    }
+
+    fn pre(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize, rows: usize) -> Result<bool> {
+        if rows == 1 && n.is_multiple_of(32) {
+            self.k.quantize_act_q8(a, x, (n / 32) as u32)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn mm(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: &CudaSlice<u8>,
+        ok: bool,
+        rows: usize,
+    ) -> Result<()> {
+        let a = if ok && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(can) = &self.d.canon {
+            if can.try_matmul(self.k, w, y, x, a, rows as u32)? {
+                return Ok(());
+            }
+        }
+        w.matmul(self.k, y, x, a, rows as u32)
+    }
+
+    fn swiglu(
+        &self,
+        out: &mut CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        n: usize,
+        limit: f32,
+    ) -> Result<()> {
+        let n32 = n as u32;
+        let mut lb = self.s().launch_builder(&self.d.mk.swiglu);
+        lb.arg(out).arg(gate).arg(up).arg(&n32).arg(&limit);
+        // SAFETY: buffers hold >= `n` floats.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    fn swiglu_inplace(&self, out_gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>, n: usize, limit: f32) -> Result<()> {
+        let g_ptr = out_gate.device_ptr(self.s()).0;
+        let n32 = n as u32;
+        let mut lb = self.s().launch_builder(&self.d.mk.swiglu);
+        lb.arg(out_gate).arg(&g_ptr).arg(up).arg(&n32).arg(&limit);
+        // SAFETY: `ling_swiglu_f32` is strictly elementwise, so aliasing `out` and `gate` is race-free.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    /// MSA attention sublayer: reads `sc.xn`, writes projected output `[rows, hidden]` to `out_opt`
+    /// (or directly into `sc.attn_proj` when `out_opt` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        sc: &mut Scratch,
+        kv_pool: &mut PagedKvPool,
+        idx_pool: Option<&mut CudaSlice<u8>>,
+        il: usize,
+        rows: usize,
+        start: usize,
+        out_opt: Option<&mut CudaSlice<f32>>,
+    ) -> Result<()> {
+        let c = self.c;
+        let l = &self.d.layers[il];
+        let (hd, lq, lkv) = (c.head_dim, l.local_q_heads, l.local_kv_heads);
+        let q_dim = lq * hd;
+        let _kv_dim = lkv * hd;
+        let ok_xn = self.pre(&mut sc.a_xn, &sc.xn, c.hidden, rows)?;
+
+        // Q / K / V projections + optional per-head QK-norm
+        if let Some(qn) = &l.q_norm {
+            self.mm(&l.wq, &mut sc.q_raw, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+            self.k.rms_norm(&mut sc.q, &sc.q_raw, qn, c.eps, (rows * lq) as u32, hd as u32)?;
+        } else {
+            self.mm(&l.wq, &mut sc.q, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+        }
+        if let Some(kn) = &l.k_norm {
+            self.mm(&l.wk, &mut sc.k_raw, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+            self.k.rms_norm(&mut sc.k, &sc.k_raw, kn, c.eps, (rows * lkv) as u32, hd as u32)?;
+        } else {
+            self.mm(&l.wk, &mut sc.k, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+        }
+        self.mm(&l.wv, &mut sc.v, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+
+        // RoPE on Q and K
+        self.k.rope_partial(
+            &mut sc.q,
+            &sc.cos,
+            &sc.sin,
+            rows as u32,
+            lq as u32,
+            hd as u32,
+            c.rope_dim as u32,
+            c.rope_neox,
+        )?;
+        self.k.rope_partial(
+            &mut sc.k,
+            &sc.cos,
+            &sc.sin,
+            rows as u32,
+            lkv as u32,
+            hd as u32,
+            c.rope_dim as u32,
+            c.rope_neox,
+        )?;
+
+        // Write K/V into paged pool
+        kv_pool.write_layer(self.k, il, &sc.k, &sc.v, &sc.slots, rows as u32)?;
+
+        let bs = self.block_size as u32;
+        let kv_code = kv_pool.dtype.code();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let max_blocks_seq = (start + rows).div_ceil(self.block_size) as u32;
+
+        // Optional sparse indexer (write keys always, score/select when seq_len > idx_top_k)
+        let used_sparse = if let (Some(ix), Some(ipool)) = (&l.indexer, idx_pool) {
+            let (ih, idim, topk) = (c.idx_heads, c.idx_dim, c.idx_top_k);
+            if ix.wq.n_in == c.hidden {
+                self.mm(&ix.wq, &mut sc.idx_q_raw, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+            } else if ix.wq.n_in == q_dim {
+                let ok_q = self.pre(&mut sc.a_attn, &sc.q, q_dim, rows)?;
+                self.mm(&ix.wq, &mut sc.idx_q_raw, &sc.q, &sc.a_attn, ok_q, rows)?;
+            } else {
+                bail!(
+                    "minimax-m3: layer {il} indexer.q n_in={} matches neither hidden={} nor q_dim={q_dim}",
+                    ix.wq.n_in,
+                    c.hidden
+                );
+            }
+            if let Some(iqn) = &ix.q_norm {
+                self.k.rms_norm(&mut sc.idx_q, &sc.idx_q_raw, iqn, c.eps, (rows * ih) as u32, idim as u32)?;
+            } else {
+                self.s().memcpy_dtod(
+                    &sc.idx_q_raw.slice(0..rows * ih * idim),
+                    &mut sc.idx_q.slice_mut(0..rows * ih * idim),
+                )?;
+            }
+            self.mm(&ix.wk, &mut sc.idx_k_raw, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+            if let Some(ikn) = &ix.k_norm {
+                self.k.rms_norm(&mut sc.idx_k, &sc.idx_k_raw, ikn, c.eps, rows as u32, idim as u32)?;
+            } else {
+                self.s().memcpy_dtod(&sc.idx_k_raw.slice(0..rows * idim), &mut sc.idx_k.slice_mut(0..rows * idim))?;
+            }
+            if c.rope_dim <= idim {
+                self.k.rope_partial(
+                    &mut sc.idx_q,
+                    &sc.cos,
+                    &sc.sin,
+                    rows as u32,
+                    ih as u32,
+                    idim as u32,
+                    c.rope_dim as u32,
+                    c.rope_neox,
+                )?;
+                self.k.rope_partial(
+                    &mut sc.idx_k,
+                    &sc.cos,
+                    &sc.sin,
+                    rows as u32,
+                    1,
+                    idim as u32,
+                    c.rope_dim as u32,
+                    c.rope_neox,
+                )?;
+            }
+            self.k.dsa_index_write_fp8(ipool, &sc.idx_k, &sc.slots, rows as u32, idim as u32)?;
+
+            if let Some(pw) = &ix.proj {
+                self.mm(pw, &mut sc.idx_w, &sc.xn, &sc.a_xn, ok_xn, rows)?;
+            } else {
+                let ones = vec![1.0f32; rows * ih];
+                self.s().memcpy_htod(&ones, &mut sc.idx_w.slice_mut(0..rows * ih))?;
+            }
+
+            if start + rows <= topk {
+                // Entire chunk fits inside top_k: dense paged attention is mathematically exact.
+                false
+            } else {
+                let w_scale = 1.0 / ((idim * ih) as f32).sqrt();
+                if rows == 1 {
+                    let seq_len = (start + 1) as u32;
+                    self.k.dsa_index_multihead_score_fp8_row(
+                        &mut sc.idx_scores,
+                        &sc.idx_q,
+                        &sc.idx_w,
+                        ipool,
+                        &sc.bt,
+                        seq_len,
+                        bs,
+                        ih as u32,
+                        idim as u32,
+                        w_scale,
+                        0,
+                        0,
+                    )?;
+                    self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, seq_len, topk as u32)?;
+                    self.k.paged_attn_dsa_sparse(
+                        &mut sc.attn_out,
+                        &sc.q,
+                        &kv_pool.k_pools[il],
+                        &kv_pool.v_pools[il],
+                        &sc.bt,
+                        &sc.idx_sel,
+                        topk as u32,
+                        bs,
+                        lq as u32,
+                        lkv as u32,
+                        hd as u32,
+                        scale,
+                        0.0,
+                        kv_code,
+                    )?;
+                } else if start + 1 > topk
+                    && Kernels::dsa_rows_supported(ih as u32, idim as u32, lq as u32, lkv as u32, hd as u32)
+                {
+                    self.k.dsa_index_score_rows_fp8(
+                        &mut sc.idx_scores,
+                        &sc.idx_q,
+                        &sc.idx_w,
+                        ipool,
+                        &sc.bt,
+                        rows as u32,
+                        self.score_cap as u32,
+                        (start + 1) as u32,
+                        0,
+                        bs,
+                        ih as u32,
+                        idim as u32,
+                        w_scale,
+                    )?;
+                    self.k.dsa_topk_select_rows(
+                        &mut sc.idx_sel,
+                        &sc.idx_scores,
+                        rows as u32,
+                        self.score_cap as u32,
+                        (start + 1) as u32,
+                        topk as u32,
+                        topk as u32,
+                        0,
+                        None,
+                    )?;
+                    self.k.paged_attn_dsa_sparse_rows(
+                        &mut sc.attn_out,
+                        &mut sc.dsa_part,
+                        &sc.q,
+                        &kv_pool.k_pools[il],
+                        &kv_pool.v_pools[il],
+                        &sc.bt,
+                        &sc.idx_sel,
+                        topk as u32,
+                        topk as u32,
+                        rows as u32,
+                        0,
+                        1,
+                        bs,
+                        lq as u32,
+                        lkv as u32,
+                        hd as u32,
+                        scale,
+                        0.0,
+                        kv_code,
+                        0,
+                        None,
+                    )?;
+                } else {
+                    // Straddling chunk (some rows <= top_k, some > top_k) or non-batched shape: exact per-row loop.
+                    for r in 0..rows {
+                        let seq_len = (start + r + 1) as u32;
+                        self.s().memcpy_dtod(&sc.q.slice(r * q_dim..(r + 1) * q_dim), &mut sc.q_row)?;
+                        if seq_len as usize <= topk {
+                            self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens)?;
+                            self.k.paged_attn_decode(
+                                &mut sc.attn_row,
+                                &sc.q_row,
+                                &kv_pool.k_pools[il],
+                                &kv_pool.v_pools[il],
+                                &sc.bt,
+                                &sc.seq_lens,
+                                1,
+                                max_blocks_seq,
+                                bs,
+                                lq as u32,
+                                lkv as u32,
+                                hd as u32,
+                                scale,
+                                0,
+                                0.0,
+                                kv_code,
+                            )?;
+                        } else {
+                            self.k.dsa_index_multihead_score_fp8_row(
+                                &mut sc.idx_scores,
+                                &sc.idx_q,
+                                &sc.idx_w,
+                                ipool,
+                                &sc.bt,
+                                seq_len,
+                                bs,
+                                ih as u32,
+                                idim as u32,
+                                w_scale,
+                                0,
+                                r as u32,
+                            )?;
+                            self.k.dsa_topk_select(&mut sc.idx_sel, &sc.idx_scores, seq_len, topk as u32)?;
+                            self.k.paged_attn_dsa_sparse(
+                                &mut sc.attn_row,
+                                &sc.q_row,
+                                &kv_pool.k_pools[il],
+                                &kv_pool.v_pools[il],
+                                &sc.bt,
+                                &sc.idx_sel,
+                                topk as u32,
+                                bs,
+                                lq as u32,
+                                lkv as u32,
+                                hd as u32,
+                                scale,
+                                0.0,
+                                kv_code,
+                            )?;
+                        }
+                        self.s().memcpy_dtod(&sc.attn_row, &mut sc.attn_out.slice_mut(r * q_dim..(r + 1) * q_dim))?;
+                    }
+                }
+                true
+            }
+        } else {
+            false
+        };
+
+        if !used_sparse {
+            if rows == 1 {
+                let seq_len = (start + 1) as u32;
+                self.s().memcpy_htod(&[seq_len], &mut sc.seq_lens)?;
+                self.k.paged_attn_decode(
+                    &mut sc.attn_out,
+                    &sc.q,
+                    &kv_pool.k_pools[il],
+                    &kv_pool.v_pools[il],
+                    &sc.bt,
+                    &sc.seq_lens,
+                    1,
+                    max_blocks_seq,
+                    bs,
+                    lq as u32,
+                    lkv as u32,
+                    hd as u32,
+                    scale,
+                    0,
+                    0.0,
+                    kv_code,
+                )?;
+            } else {
+                self.k.paged_attn_prefill(
+                    &mut sc.attn_out,
+                    &sc.q,
+                    &kv_pool.k_pools[il],
+                    &kv_pool.v_pools[il],
+                    &sc.bt,
+                    start as u32,
+                    rows as u32,
+                    bs,
+                    lq as u32,
+                    lkv as u32,
+                    hd as u32,
+                    scale,
+                    0,
+                    0.0,
+                    kv_code,
+                )?;
+            }
+        }
+
+        let ok_ao = self.pre(&mut sc.a_attn, &sc.attn_out, q_dim, rows)?;
+        let out = out_opt.unwrap_or(&mut sc.attn_proj);
+        self.mm(&l.wo, out, &sc.attn_out, &sc.a_attn, ok_ao, rows)
+    }
+
+    fn q8_experts(&self, n_ff: usize, gate: &Experts, up: &Experts, down: &Experts) -> bool {
+        self.c.hidden.is_multiple_of(256)
+            && n_ff.is_multiple_of(256)
+            && [gate.ty, up.ty, down.ty]
+                .iter()
+                .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
+    }
+
+    fn run_unified_resident_moe(
+        &self,
+        sc: &mut Scratch,
+        n_ff: usize,
+        um: &UnifiedMoeLayer,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        limit: f32,
+    ) -> Result<()> {
+        let c = self.c;
+        let i8m = self.d.i8moe.as_ref().context("minimax-m3: resident unified MoE requires I8MoeKernels")?;
+        let i8_tiles = sc.i8_tiles.as_mut().context("minimax-m3: missing i8_tiles scratch")?;
+        let i8_up = sc.i8_up.as_mut().context("minimax-m3: missing i8_up scratch")?;
+        let gate = um.gate.as_ref().context("minimax-m3: unified MoE missing gate matrix")?;
+        let n_pairs = rows * c.top_k;
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.xn, (rows * c.hidden / 32) as u32)?;
+        let max_tiles = if rows == 1 {
+            0
+        } else {
+            i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+        };
+        gate.launch(
+            i8m,
+            self.s(),
+            rows,
+            &mut sc.mid,
+            &sc.a_xn,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        um.up.launch(
+            i8m,
+            self.s(),
+            rows,
+            i8_up,
+            &sc.a_xn,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        um.down.launch(
+            i8m,
+            self.s(),
+            rows,
+            out,
+            &sc.a_mid,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            Some(&sc.wts),
+            c.top_k,
+            max_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn run_unified_tiered_moe(
+        &self,
+        sc: &mut Scratch,
+        n_ff: usize,
+        unified: &RefCell<UnifiedMoeLayer>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        limit: f32,
+    ) -> Result<()> {
+        let c = self.c;
+        let i8m = self.d.i8moe.as_ref().context("minimax-m3: tiered MoE requires I8MoeKernels")?;
+        let n_pairs = rows * c.top_k;
+        let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.xn, (rows * c.hidden / 32) as u32)?;
+        self.s().synchronize()?;
+        let ids_u32 = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+        let active_eids: Vec<usize> =
+            ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
+        let mut wts_host: Option<Vec<f32>> = None;
+        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        if active_eids.is_empty() {
+            return Ok(());
+        }
+
+        let mut um = unified.borrow_mut();
+        let mut first_wave = true;
+        um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
+            let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
+            first_wave = false;
+            let i8_tiles = sc.i8_tiles.as_mut().context("minimax-m3: missing i8_tiles scratch")?;
+            let i8_up = sc.i8_up.as_mut().context("minimax-m3: missing i8_up scratch")?;
+            let gate = um_ref.gate.as_ref().context("minimax-m3: tiered MoE missing gate matrix")?;
+            if rows == 1 {
+                if !multi_wave {
+                    gate.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        &mut sc.mid,
+                        &sc.a_xn,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        None,
+                        c.top_k,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    um_ref.up.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        i8_up,
+                        &sc.a_xn,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        None,
+                        c.top_k,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+                    um_ref.down.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        out,
+                        &sc.a_mid,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        Some(&sc.wts),
+                        c.top_k,
+                        0,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    if wts_host.is_none() {
+                        wts_host = Some(self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?);
+                    }
+                    let w_all = wts_host.as_deref().unwrap_or(&[]);
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let mut wave_ids = Vec::with_capacity(n_pairs);
+                    let mut wave_wts = Vec::with_capacity(n_pairs);
+                    for (p, &eid) in ids_u32.iter().enumerate() {
+                        let e = eid as usize;
+                        if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                            wave_ids.push(eid);
+                            wave_wts.push(w_all[p]);
+                        }
+                    }
+                    if !wave_ids.is_empty() {
+                        let wave_k = wave_ids.len();
+                        let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
+                        let wave_wts_dev = self.s().clone_htod(&wave_wts)?;
+                        gate.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            &mut sc.mid,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        um_ref.up.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            i8_up,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
+                        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (wave_k * n_ff / 32) as u32)?;
+                        um_ref.down.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            out,
+                            &sc.a_mid,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            Some(&wave_wts_dev),
+                            wave_k,
+                            0,
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+            } else {
+                let max_tiles = if !multi_wave {
+                    i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+                } else {
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let wave_ids: Vec<u32> = ids_u32
+                        .iter()
+                        .map(|&eid| {
+                            let e = eid as usize;
+                            if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                                eid
+                            } else {
+                                u32::MAX
+                            }
+                        })
+                        .collect();
+                    let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
+                    i8m.sort_pairs(
+                        self.s(),
+                        &mut sc.order,
+                        i8_tiles,
+                        &mut sc.ntiles,
+                        &wave_ids_dev,
+                        c.n_experts,
+                        n_pairs,
+                    )?
+                };
+                gate.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    &mut sc.mid,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                um_ref.up.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    i8_up,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+                um_ref.down.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    out,
+                    &sc.a_mid,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    Some(&sc.wts),
+                    c.top_k,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
+            if multi_wave {
+                self.s().synchronize()?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn moe(
+        &self,
+        sc: &mut Scratch,
+        mw: &MoeW,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        rank0: bool,
+        world: usize,
+    ) -> Result<()> {
+        let c = self.c;
+        let (d, nff, tk, ne) = (c.hidden as u32, mw.n_ff as u32, c.top_k as u32, c.n_experts as u32);
+        let limit = c.swiglu_clamp.max(0.0);
+        mw.router.matmul(self.k, &mut sc.logits_r, &sc.xn, None, rows as u32)?;
+        self.k.moe_route_topk(
+            &mut sc.ids,
+            &mut sc.wts,
+            &sc.logits_r,
+            mw.bias.as_ref(),
+            rows as u32,
+            ne,
+            tk,
+            c.use_sigmoid,
+            c.norm_weights,
+            false,
+            c.weights_scale,
+        )?;
+        match &mw.experts {
+            MoeExperts::Pending => bail!("minimax-m3: MoE layer experts not initialized"),
+            MoeExperts::ResidentUnified(um) => {
+                self.run_unified_resident_moe(sc, mw.n_ff, um, out, rows, limit)?;
+            }
+            MoeExperts::Tiered { layer: unified, .. } => {
+                self.run_unified_tiered_moe(sc, mw.n_ff, unified, out, rows, limit)?;
+            }
+            MoeExperts::ResidentRaw { gate, up, down } => {
+                // In multi-GPU EP, raw fallback tables alias foreign experts to a local slot;
+                // zero foreign routing weights before combine so each rank sums only its own slice.
+                if world > 1 {
+                    let n_pairs = rows * c.top_k;
+                    self.s().synchronize()?;
+                    let ids_h = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+                    let mut wts_h = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                    for (p, &eid) in ids_h.iter().enumerate() {
+                        let e = eid as usize;
+                        if e < self.d.e_lo || e >= self.d.e_hi {
+                            wts_h[p] = 0.0;
+                        }
+                    }
+                    self.s().memcpy_htod(&wts_h, &mut sc.wts.slice_mut(0..n_pairs))?;
+                }
+                let grouped =
+                    self.d.mk.moe_gemm.as_ref().filter(|_| {
+                        rows >= GROUPED_MIN_ROWS && c.hidden.is_multiple_of(64) && mw.n_ff.is_multiple_of(64)
+                    });
+                if let Some(gemm) = grouped {
+                    let npairs = (rows * c.top_k) as u32;
+                    let max_tiles = npairs / 64 + ne + 1;
+                    {
+                        let mut lb = self.s().launch_builder(&self.d.mk.moe_sched);
+                        lb.arg(&mut sc.order).arg(&mut sc.tiles).arg(&mut sc.ntiles).arg(&sc.ids).arg(&npairs).arg(&ne);
+                        // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
+                        unsafe { lb.launch(cfg1((1, 1), 512)) }?;
+                    }
+                    {
+                        let (tyg, tyu, mode) = (gate.ty as u32, up.ty as u32, 0u32);
+                        let mut lb = self.s().launch_builder(gemm);
+                        lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&gate.ptrs);
+                        lb.arg(&up.ptrs).arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&limit);
+                        // SAFETY: tile table built above; `mid` holds `npairs * n_ff`.
+                        unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
+                    }
+                    {
+                        let (ty, mode, lim) = (down.ty as u32, 1u32, 0.0f32);
+                        let mut lb = self.s().launch_builder(gemm);
+                        lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles);
+                        lb.arg(&down.ptrs).arg(&down.ptrs).arg(&nff).arg(&d).arg(&tk).arg(&ty).arg(&ty).arg(&mode);
+                        lb.arg(&lim);
+                        // SAFETY: `pair_out` holds `npairs * hidden`.
+                        unsafe { lb.launch(cfg1((d.div_ceil(64), max_tiles), 128)) }?;
+                    }
+                } else if self.q8_experts(mw.n_ff, gate, up, down) {
+                    self.k.quantize_act_q8(&mut sc.a_xn, &sc.xn, (rows * c.hidden / 32) as u32)?;
+                    {
+                        let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                        let mut lb = self.s().launch_builder(&self.d.mk.moe_up_q8);
+                        lb.arg(&mut sc.mid).arg(&sc.a_xn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                        // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
+                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    }
+                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (rows * c.top_k * mw.n_ff / 32) as u32)?;
+                    let ty = down.ty as u32;
+                    let mut lb = self.s().launch_builder(&self.d.mk.moe_down_q8);
+                    lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&down.ptrs).arg(&nff).arg(&d).arg(&ty);
+                    // SAFETY: `pair_out` holds `rows * top_k * hidden`.
+                    unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                } else {
+                    {
+                        let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                        let mut lb = self.s().launch_builder(&self.d.mk.moe_up);
+                        lb.arg(&mut sc.mid).arg(&sc.xn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                        lb.arg(&d).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                        // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
+                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    }
+                    let ty = down.ty as u32;
+                    let mut lb = self.s().launch_builder(&self.d.mk.moe_down);
+                    lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&down.ptrs).arg(&nff).arg(&d).arg(&ty);
+                    // SAFETY: `pair_out` holds `rows * top_k * hidden`.
+                    unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                }
+                let mut lb = self.s().launch_builder(&self.d.mk.moe_combine);
+                lb.arg(&mut *out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                // SAFETY: one thread per (row, channel).
+                unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
+            }
+        }
+        if rank0 {
+            if let Some(sh) = &mw.shared {
+                let ok = self.pre(&mut sc.a_xn, &sc.xn, c.hidden, rows)?;
+                self.mm(&sh.gate, &mut sc.dn_g, &sc.xn, &sc.a_xn, ok, rows)?;
+                self.mm(&sh.up, &mut sc.dn_u, &sc.xn, &sc.a_xn, ok, rows)?;
+                self.swiglu(&mut sc.dn_m, &sc.dn_g, &sc.dn_u, rows * sh.n_ff, limit)?;
+                let ok2 = self.pre(&mut sc.a_dn, &sc.dn_m, sh.n_ff, rows)?;
+                self.mm(&sh.down, &mut sc.ffn_out, &sc.dn_m, &sc.a_dn, ok2, rows)?;
+                self.k.add_assign(out, &sc.ffn_out, (rows * c.hidden) as u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dense_ffn(
+        &self,
+        sc: &mut Scratch,
+        gate: &QuantWeight,
+        up: &QuantWeight,
+        down: &QuantWeight,
+        n_ff: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let limit = self.c.swiglu_clamp.max(0.0);
+        let ok = self.pre(&mut sc.a_xn, &sc.xn, self.c.hidden, rows)?;
+        self.mm(gate, &mut sc.dn_g, &sc.xn, &sc.a_xn, ok, rows)?;
+        self.mm(up, &mut sc.dn_u, &sc.xn, &sc.a_xn, ok, rows)?;
+        self.swiglu(&mut sc.dn_m, &sc.dn_g, &sc.dn_u, rows * n_ff, limit)?;
+        let ok2 = self.pre(&mut sc.a_dn, &sc.dn_m, n_ff, rows)?;
+        self.mm(down, &mut sc.ffn_out, &sc.dn_m, &sc.a_dn, ok2, rows)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forward execution
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    None,
+    Last,
+    All,
+}
+
+impl MiniMaxM3Backend {
+    fn build_rope_host(&self, start: usize, rows: usize) -> (Vec<f32>, Vec<f32>) {
+        if self.cfg.rope_neox {
+            rope_neox_tables_range(start, rows, self.cfg.rope_dim, self.cfg.rope_theta, None)
+        } else {
+            let (mut c, mut s) = rope_tables(start + rows, self.cfg.rope_dim, self.cfg.rope_theta);
+            let half = self.cfg.rope_dim / 2;
+            c.drain(0..start * half);
+            s.drain(0..start * half);
+            (c, s)
+        }
+    }
+
+    fn run_chunk(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        start: usize,
+        chunk_off: usize,
+        overrides: &[(usize, Arc<Vec<f32>>)],
+        want: Rows,
+    ) -> Result<Vec<Vec<f32>>> {
+        let rows = tokens.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "minimax-m3: chunk of {rows} rows (max {})", self.max_rows);
+        for &t in tokens {
+            ensure!((t as usize) < self.cfg.vocab, "minimax-m3: token {t} >= vocab {}", self.cfg.vocab);
+        }
+        ensure!(
+            start + rows <= self.max_context,
+            "minimax-m3: context {} exceeds max_context {}",
+            start + rows,
+            self.max_context
+        );
+        let block_table = self.ensure_seq_blocks(seq, start + rows)?;
+        let slots = self.kv_pools[0].build_slots(&block_table, start, rows)?;
+        let (cos, sin) = self.build_rope_host(start, rows);
+        let res = self.run_inner(tokens, start, chunk_off, &block_table, &slots, &cos, &sin, overrides, want)?;
+        if let Some(st) = self.seqs.get_mut(&seq) {
+            st.len = start + rows;
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+        chunk_off: usize,
+        block_table: &[u32],
+        slots: &[u32],
+        cos: &[f32],
+        sin: &[f32],
+        overrides: &[(usize, Arc<Vec<f32>>)],
+        want: Rows,
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = tokens.len();
+        let n = c.hidden;
+        let half = c.rope_dim / 2;
+        let t0 = std::time::Instant::now();
+        let prof = self.prof;
+
+        // Upload per-step inputs + embedding lookup on every rank.
+        for gi in 0..w {
+            bind_ctx(&self.devs[gi].ctx, gi)?;
+            let d = &self.devs[gi];
+            let k = &self.tp.kernels[gi];
+            let sc = &mut self.scs[gi];
+            let s = &d.s;
+            s.memcpy_htod(tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            s.memcpy_htod(slots, &mut sc.slots.slice_mut(0..rows))?;
+            s.memcpy_htod(block_table, &mut sc.bt.slice_mut(0..block_table.len()))?;
+            s.memcpy_htod(cos, &mut sc.cos.slice_mut(0..rows * half))?;
+            s.memcpy_htod(sin, &mut sc.sin.slice_mut(0..rows * half))?;
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+            for (off, flat) in overrides {
+                for si in 0..flat.len() / n.max(1) {
+                    let r = off + si;
+                    if r >= chunk_off && r < chunk_off + rows {
+                        let lr = r - chunk_off;
+                        s.memcpy_htod(&flat[si * n..(si + 1) * n], &mut sc.x.slice_mut(lr * n..(lr + 1) * n))?;
+                    }
+                }
+            }
+        }
+
+        let attn_sharded = self.devs[0].attn_sharded;
+        for il in 0..c.n_layers {
+            // ---- Attention sublayer (MSA) ----
+            for gi in 0..w {
+                bind_ctx(&self.devs[gi].ctx, gi)?;
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].attn_norm, c.eps, rows as u32, n as u32)?;
+                let ipool = self.idx_pools[gi][il].as_mut();
+                let attn_dst = if attn_sharded { Some(&mut self.ar_attn[gi]) } else { None };
+                rc.attention(sc, &mut self.kv_pools[gi], ipool, il, rows, start, attn_dst)?;
+                if !attn_sharded {
+                    k.add_assign(&mut sc.x, &sc.attn_proj, (rows * n) as u32)?;
+                }
+            }
+            if attn_sharded {
+                self.tp.all_reduce_sum(&mut self.ar_attn, (rows * n) as u32)?;
+                for gi in 0..w {
+                    bind_ctx(&self.devs[gi].ctx, gi)?;
+                    let k = &self.tp.kernels[gi];
+                    k.add_assign(&mut self.scs[gi].x, &self.ar_attn[gi], (rows * n) as u32)?;
+                }
+            }
+
+            // ---- FFN / MoE sublayer ----
+            let is_moe = c.is_moe(il);
+            for gi in 0..w {
+                bind_ctx(&self.devs[gi].ctx, gi)?;
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].ffn_norm, c.eps, rows as u32, n as u32)?;
+                match &d.layers[il].ffn {
+                    FfnW::Dense { gate, up, down, n_ff } => {
+                        rc.dense_ffn(sc, gate, up, down, *n_ff, rows)?;
+                        k.add_assign(&mut sc.x, &sc.ffn_out, (rows * n) as u32)?;
+                    }
+                    FfnW::Moe(mw) => {
+                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w)?;
+                    }
+                }
+            }
+            if is_moe {
+                self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+                for gi in 0..w {
+                    bind_ctx(&self.devs[gi].ctx, gi)?;
+                    let k = &self.tp.kernels[gi];
+                    k.add_assign(&mut self.scs[gi].x, &self.ar_ffn[gi], (rows * n) as u32)?;
+                }
+            }
+        }
+
+        if want == Rows::None {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+        let (rows_sel, row0) = if want == Rows::All { (rows, 0) } else { (1, rows - 1) };
+        bind_ctx(&self.devs[0].ctx, 0)?;
+        let d = &self.devs[0];
+        let k = &self.tp.kernels[0];
+        let sc = &mut self.scs[0];
+        d.s.memcpy_dtod(&sc.x.slice(row0 * n..(row0 + rows_sel) * n), &mut sc.head.slice_mut(0..rows_sel * n))?;
+        k.rms_norm(&mut sc.headn, &sc.head, &d.output_norm, c.eps, rows_sel as u32, n as u32)?;
+        let lm = d.lm.as_ref().unwrap_or(&d.token_embd);
+        let mut lm_done = false;
+        if let Some(can) = &d.canon {
+            lm_done = can.try_matmul(k, lm, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
+        }
+        if !lm_done {
+            lm.matmul(k, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
+        }
+        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows_sel * c.vocab))?;
+        d.s.synchronize()?;
+        if prof {
+            eprintln!("[minimax-m3] step of {rows} rows: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
+        if let Some(st) = self.seqs.get_mut(&it.seq) {
+            if start > st.len {
+                bail!("minimax-m3: sequence {} has {} cached positions, asked to continue at {start}", it.seq, st.len);
+            }
+            st.len = st.len.min(start);
+        } else if start != 0 {
+            bail!("minimax-m3: sequence {} starts at {start} without cached positions", it.seq);
+        }
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let end = (off + self.max_rows).min(tokens.len());
+            let last = end == tokens.len();
+            let w = match want {
+                Rows::All => Rows::All,
+                Rows::Last if last => Rows::Last,
+                _ => Rows::None,
+            };
+            let rows = self.run_chunk(it.seq, &tokens[off..end], start + off, off, &it.embed_overrides, w)?;
+            out.extend(rows);
+            off = end;
+        }
+        Ok(out)
+    }
+}
+
+impl Backend for MiniMaxM3Backend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            num_kv_blocks: self.num_kv_blocks,
+            block_size: self.block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.max_context,
+        }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let mut res = Vec::new();
+        for it in items {
+            ensure!(!it.tokens.is_empty(), "minimax-m3: empty chunk");
+            let want = if it.need_logits { Rows::Last } else { Rows::None };
+            let mut rows = self.run_item(it, &it.tokens, it.start_pos, want)?;
+            if it.need_logits {
+                res.push(rows.pop().context("minimax-m3: no logits row")?);
+            }
+        }
+        Ok(res)
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        self.run_item(&it, tokens, start_pos, Rows::All)
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("MiniMax-M3 is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+        if let Some(st) = self.seqs.get_mut(&seq) {
+            st.len = st.len.min(new_computed_len);
+            let keep = new_computed_len.div_ceil(self.block_size);
+            while st.blocks.len() > keep {
+                if let Some(blk) = st.blocks.pop() {
+                    self.free_blocks.push(blk);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, seq: SeqId) {
+        if let Some(st) = self.seqs.remove(&seq) {
+            self.free_blocks.extend(st.blocks);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tllm_gguf::write::Builder;
+
+    fn build_minimax_m3_meta_gguf() -> Gguf {
+        let a = "minimax-m3";
+        let n_layers = 60usize;
+        let idx_types: Vec<Value> = (0..n_layers).map(|i| Value::Bool(i % 2 == 0)).collect();
+        let bytes = Builder::new()
+            .kv("general.architecture", Value::String(a.into()))
+            .kv(&format!("{a}.block_count"), Value::U32(n_layers as u32))
+            .kv(&format!("{a}.context_length"), Value::U32(1_048_576))
+            .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+            .kv(&format!("{a}.attention.head_count"), Value::U32(64))
+            .kv(&format!("{a}.attention.head_count_kv"), Value::U32(8))
+            .kv(&format!("{a}.attention.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
+            .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+            .kv(&format!("{a}.attention.indexer.head_count"), Value::U32(4))
+            .kv(&format!("{a}.attention.indexer.types"), Value::Array(idx_types))
+            .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
+            .kv(&format!("{a}.feed_forward_length"), Value::U32(16384))
+            .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(2048))
+            .kv(&format!("{a}.expert_shared_feed_forward_length"), Value::U32(2048))
+            .kv(&format!("{a}.expert_count"), Value::U32(128))
+            .kv(&format!("{a}.expert_used_count"), Value::U32(4))
+            .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+            .kv(&format!("{a}.vocab_size"), Value::U32(200_000))
+            .tensor("token_embd.weight", &[4096, 1], GgmlType::BF16, vec![0; 4096 * 2])
+            .build();
+        // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test synthetic GGUF fixture
+        let path = std::env::temp_dir().join(format!("tllm-minimax-m3-test-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        g
+    }
+
+    #[test]
+    fn minimax_m3_config_parses_60l_msa_3_dense_57_moe_and_scratch() {
+        let g = build_minimax_m3_meta_gguf();
+        let c = MiniMaxM3Config::from_gguf(&g).unwrap();
+        assert_eq!(c.n_layers, 60);
+        assert_eq!(c.hidden, 4096);
+        assert_eq!(c.vocab, 200_000);
+        assert_eq!(c.max_context, 1_048_576);
+        assert_eq!((c.n_heads, c.max_kv_heads(), c.head_dim), (64, 8, 128));
+        assert_eq!((c.idx_top_k, c.idx_dim, c.idx_heads), (2048, 128, 4));
+        assert_eq!(c.n_indexer_layers(), 30);
+        assert!(c.has_indexer(0) && !c.has_indexer(1));
+        assert_eq!(c.n_leading_dense, 3);
+        assert_eq!(c.n_dense_layers(), 3);
+        assert_eq!(c.n_moe_layers(), 57);
+        assert!(!c.is_moe(0) && !c.is_moe(2) && c.is_moe(3) && c.is_moe(59));
+        assert_eq!((c.n_experts, c.top_k, c.n_shared), (128, 4, 1));
+        assert_eq!(c.max_dense_ff(), 16384);
+        assert_eq!(c.max_expert_ff(), 2048);
+
+        // Scratch estimate sanity for single-GPU (64Q/8KV) and TP4 (16Q/2KV) at 32k ctx, max_rows=512.
+        let s1 = estimate_minimax_m3_scratch_bytes(&c, 64, 8, 2048, 16384, 512, 32_768, 64);
+        let s4 = estimate_minimax_m3_scratch_bytes(&c, 16, 2, 2048, 16384, 512, 32_768, 64);
+        assert!(s1 > s4, "sharded attention scratch ({s4}) must be smaller than unsharded ({s1})");
+        assert!(s1 > 128u64 << 20);
+        assert!(s1 < 2u64 << 30, "unexpectedly large scratch estimate: {s1} B");
+    }
+
+    #[test]
+    fn minimax_m3_config_accepts_all_arch_aliases() {
+        for alias in ["minimax-m3", "minimax_m3", "minimax_m3_flash", "minimax-m3-flash"] {
+            let bytes = Builder::new()
+                .kv("general.architecture", Value::String(alias.into()))
+                .kv(&format!("{alias}.block_count"), Value::U32(60))
+                .kv(&format!("{alias}.embedding_length"), Value::U32(256))
+                .kv(&format!("{alias}.attention.head_count"), Value::U32(8))
+                .kv(&format!("{alias}.attention.head_count_kv"), Value::U32(2))
+                .kv(&format!("{alias}.attention.key_length"), Value::U32(32))
+                .kv(&format!("{alias}.attention.indexer.top_k"), Value::U32(128))
+                .kv(&format!("{alias}.attention.indexer.key_length"), Value::U32(32))
+                .kv(
+                    &format!("{alias}.attention.indexer.types"),
+                    Value::Array((0..60).map(|_| Value::Bool(true)).collect()),
+                )
+                .kv(&format!("{alias}.leading_dense_block_count"), Value::U32(3))
+                .kv(&format!("{alias}.feed_forward_length"), Value::U32(512))
+                .kv(&format!("{alias}.expert_feed_forward_length"), Value::U32(256))
+                .kv(&format!("{alias}.expert_count"), Value::U32(128))
+                .kv(&format!("{alias}.expert_used_count"), Value::U32(4))
+                .kv(&format!("{alias}.expert_shared_count"), Value::U32(1))
+                .kv(&format!("{alias}.vocab_size"), Value::U32(128))
+                .build();
+            // noopengrep: mh.opengrep.rust.lang.security.temp-dir.temp-dir — unit test synthetic GGUF fixture
+            let path = std::env::temp_dir().join(format!("tllm-mm3-alias-{alias}-{}.gguf", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let g = Gguf::open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let c = MiniMaxM3Config::from_gguf(&g).unwrap();
+            assert_eq!(c.n_layers, 60);
+            assert_eq!(c.n_indexer_layers(), 60);
+            assert_eq!((c.n_dense_layers(), c.n_moe_layers()), (3, 57));
+        }
+    }
+}

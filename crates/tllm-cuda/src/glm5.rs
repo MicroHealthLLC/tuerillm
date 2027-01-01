@@ -1,0 +1,3166 @@
+//! GLM-5.3-Flash (`glm5-next` / `glm5_next`) CUDA backend.
+//!
+//! Architecture summary (`crates/tllm-core/src/arch.rs`, `docs/UNIFIED_W4_W8_ARCHITECTURE.md`):
+//! - 320B total / 18B active, **45 trunk transformer layers** (+ optional `nextn_predict_layers` MTP
+//!   block excluded from the main stack):
+//!   - 34 **KDA** (Kimi-Delta-Attention) linear-attention layers reusing `ling_kda_*` kernels.
+//!   - 11 **DSA** sparse **MLA** layers (every 4th layer: indices 3, 7, ..., 43, derived dynamically
+//!     from `attention.recurrent_layers` or `attention.head_count_kv`) reusing [`crate::mla`] over a
+//!     paged latent KV pool plus the Lightning Indexer (`indexer.attn_q_b`, `indexer.attn_k`,
+//!     `indexer.proj`, `dsv4_idx_score_f32`, `dsv4_topk_f32`).
+//!   - 3 leading dense SwiGLU FFN layers + 42 MoE layers (**288 routed experts, top-8 + 1 shared**).
+//!   - 4-stream Sinkhorn hyper-connections (`dsv4_rms_nw_f32`, `dsv4_hc_split_f32`, `dsv4_hc_pre_f32`,
+//!     `dsv4_hc_post_f32`, `dsv4_embed_expand_f32`).
+//! - Weight & compute paths:
+//!   - Dense projections: native GGUF (`QuantWeight`), canonical `TLLM-INT8`/`W4`/`Compact-U8`/`W8`
+//!     via [`CanonicalLinear`], and block-FP8 (`GgmlType::FP8E4M3`) via [`Fp8Kernels`] when present.
+//!   - Routed MoE experts: [`UnifiedMoeLayer`] (`Resident` single-copy direct-from-GGUF repack when
+//!     all layers fit in VRAM, else `Tiered` with zero-copy sharded `PinnedPlane::zeros((hi - lo) * b)`
+//!     host backing + bounded VRAM slot pool), launching zero-sort `launch_m1` at `M=1` and `BM=16`
+//!     `launch_grouped` at `M>=2`, with raw GGUF `Experts` fallback when `I8MoeKernels` or the quant
+//!     format is unsupported.
+//!   - Single-GPU and multi-GPU EP/TP over [`TpGroup`] with `std::thread::scope` parallel rank
+//!     loading and `cuCtxSetCurrent` per worker thread. No env vars are required for automatic
+//!     `Resident` ↔ `Tiered` placement.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use cudarc::driver::sys as cu;
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
+use tllm_core::gpu::ComputeCap;
+use tllm_core::kv::SeqId;
+use tllm_gguf::{GgmlType, Gguf, Value};
+
+use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
+use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
+use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
+use crate::tp::TpGroup;
+use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+/// Parsed configuration for GLM-5.x (`glm5-next` / `glm5_next`).
+#[derive(Debug, Clone)]
+pub struct Glm5Config {
+    pub hidden: usize,
+    /// Trunk layers (excluding `nextn_predict_layers` MTP blocks).
+    pub n_layers: usize,
+    pub n_nextn: usize,
+    pub vocab: usize,
+    pub max_context: usize,
+    pub eps: f32,
+    /// Hyper-connection stream count (must be 4 for `dsv4_hc_*` kernels).
+    pub hc: usize,
+    pub sinkhorn: usize,
+    pub hc_eps: f32,
+    /// KDA linear-attention parameters.
+    pub n_heads: usize,
+    pub kda_dim: usize,
+    pub d_conv: usize,
+    pub lower_bound: f32,
+    /// Absorbed-MLA parameters.
+    pub mla: MlaDims,
+    pub q_lora: usize,
+    pub rope_theta: f64,
+    /// Lightning Indexer parameters (0 disables indexing when absent).
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_top_k: usize,
+    /// FFN / MoE parameters.
+    pub n_dense: usize,
+    pub n_ff_dense: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub n_shared: usize,
+    pub n_groups: usize,
+    pub groups_used: usize,
+    /// 2 = sigmoid (GLM-5 default), 4 = sqrt-softplus (`dsv4_route_f32`).
+    pub gating_func: u64,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub n_ff_exp: usize,
+    pub n_ff_shared: usize,
+    /// Per-layer mixer kind: `true` = KDA linear attention, `false` = DSA MLA attention.
+    pub recurrent: Vec<bool>,
+    pub clamp_exp: Vec<f32>,
+    pub clamp_shared: Vec<f32>,
+}
+
+impl Glm5Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g.architecture().unwrap_or("");
+        ensure!(
+            matches!(arch.to_ascii_lowercase().as_str(), "glm5-next" | "glm5_next"),
+            "not a GLM-5 GGUF (architecture {arch:?})"
+        );
+        let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
+        let f = |k: &str| g.arch_key(k).and_then(Value::as_f64);
+        let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
+
+        let block_count = need("block_count")? as usize;
+        let n_nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
+        ensure!(
+            block_count > n_nextn,
+            "{arch}.block_count ({block_count}) must exceed nextn_predict_layers ({n_nextn})"
+        );
+        let n_layers = block_count - n_nextn;
+
+        let arr_f = |k: &str| -> Vec<f32> {
+            match g.arch_key(k) {
+                Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect(),
+                Some(v) => vec![v.as_f64().unwrap_or(0.0) as f32; block_count],
+                _ => vec![],
+            }
+        };
+
+        let n_heads = match g.arch_key("attention.head_count") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as usize;
+        ensure!(n_heads > 0, "missing {arch}.attention.head_count");
+
+        // Determine KDA vs DSA MLA per layer dynamically:
+        // 1) `attention.recurrent_layers` bool array if present (matches `tllm-core::arch`),
+        // 2) `attention.head_count_kv` array (`0` = KDA, `> 0` = DSA MLA),
+        // 3) fallback 3:1 pattern (every 4th layer: indices 3, 7, ..., 43 is MLA).
+        let recurrent: Vec<bool> = match g.arch_key("attention.recurrent_layers") {
+            Some(Value::Array(a)) if a.len() >= n_layers => {
+                a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
+            }
+            _ => match g.arch_key("attention.head_count_kv") {
+                Some(Value::Array(a)) if a.len() >= n_layers => {
+                    a.iter().take(n_layers).map(|v| v.as_u64().unwrap_or(0) == 0).collect()
+                }
+                _ => (0..n_layers).map(|i| (i + 1) % 4 != 0).collect(),
+            },
+        };
+
+        let hc = u("hyper_connection.count").unwrap_or(4) as usize;
+        ensure!(hc == 4, "glm5: only 4 hyper-connection streams are supported (got {hc})");
+        let sinkhorn = u("hyper_connection.sinkhorn_iterations").unwrap_or(20) as usize;
+        let hc_eps = f("hyper_connection.epsilon").unwrap_or(1e-6) as f32;
+
+        let kv_lora = u("attention.kv_lora_rank").unwrap_or(512) as usize;
+        let qk_rope = u("rope.dimension_count").unwrap_or(64) as usize;
+        let qk_head = u("attention.key_length_mla").unwrap_or((128 + qk_rope) as u64) as usize;
+        ensure!(qk_head > qk_rope, "glm5: key_length_mla ({qk_head}) must exceed rope.dimension_count ({qk_rope})");
+        let v_dim = u("attention.value_length_mla").unwrap_or(128) as usize;
+        let q_lora = u("attention.q_lora_rank").unwrap_or(0) as usize;
+
+        let kda_dim = u("kda.head_dim").unwrap_or(128) as usize;
+        let d_conv = u("ssm.conv_kernel").unwrap_or(4) as usize;
+        let lower_bound = f("kda.gate_lower_bound").unwrap_or(-5.0) as f32;
+        ensure!(lower_bound < 0.0, "glm5: kda.gate_lower_bound must be negative");
+
+        let idx_dim = u("attention.indexer.key_length").unwrap_or(0) as usize;
+        let idx_heads = u("attention.indexer.head_count").unwrap_or(if idx_dim > 0 { 32 } else { 0 }) as usize;
+        let idx_top_k = u("attention.indexer.top_k").unwrap_or(0) as usize;
+
+        let n_ff_dense = u("feed_forward_length").unwrap_or(12288) as usize;
+        let n_ff_exp = need("expert_feed_forward_length")? as usize;
+        let n_shared = u("expert_shared_count").unwrap_or(1) as usize;
+        let n_ff_shared = u("expert_shared_feed_forward_length").map(|v| v as usize).unwrap_or(n_ff_exp);
+        let n_experts = need("expert_count")? as usize;
+        let top_k = match g.arch_key("expert_used_count") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as usize;
+        ensure!(top_k > 0 && top_k <= n_experts, "glm5: invalid expert_used_count {top_k} for {n_experts} experts");
+        let n_groups = u("expert_group_count").unwrap_or(1).max(1) as usize;
+        let groups_used = u("expert_group_used_count").unwrap_or(n_groups as u64).max(1).min(n_groups as u64) as usize;
+        ensure!(
+            n_experts.is_multiple_of(n_groups),
+            "glm5: expert_count ({n_experts}) must be divisible by expert_group_count ({n_groups})"
+        );
+
+        let mut clamp_exp = arr_f("swiglu_clamp_exp");
+        let mut clamp_shared = arr_f("swiglu_clamp_shexp");
+        clamp_exp.resize(block_count, 0.0);
+        clamp_shared.resize(block_count, 0.0);
+
+        let vocab = u("vocab_size")
+            .or_else(|| g.tensor("token_embd.weight").ok().and_then(|t| t.dims.get(1).copied()))
+            .context("glm5: missing vocab_size and token_embd.weight")? as usize;
+
+        let cfg = Self {
+            hidden: need("embedding_length")? as usize,
+            n_layers,
+            n_nextn,
+            vocab,
+            max_context: u("context_length").unwrap_or(131_072) as usize,
+            eps: f("attention.layer_norm_rms_epsilon").or_else(|| f("attention.layer_norm_epsilon")).unwrap_or(1e-6)
+                as f32,
+            hc,
+            sinkhorn,
+            hc_eps,
+            n_heads,
+            kda_dim,
+            d_conv,
+            lower_bound,
+            mla: MlaDims { n_heads, kv_lora, qk_nope: qk_head - qk_rope, qk_rope, v_dim },
+            q_lora,
+            rope_theta: f("rope.freq_base").unwrap_or(1e6),
+            idx_heads,
+            idx_dim,
+            idx_top_k,
+            n_dense: u("leading_dense_block_count").unwrap_or(0) as usize,
+            n_ff_dense,
+            n_experts,
+            top_k,
+            n_shared,
+            n_groups,
+            groups_used,
+            gating_func: u("expert_gating_func").unwrap_or(2),
+            norm_weights: g.arch_key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true),
+            weights_scale: f("expert_weights_scale").unwrap_or(1.0) as f32,
+            n_ff_exp,
+            n_ff_shared,
+            recurrent,
+            clamp_exp,
+            clamp_shared,
+        };
+        if cfg.n_kda_layers() > 0 {
+            ensure!(cfg.kda_dim == 128, "glm5: KDA kernels are specialised to head_dim 128 (got {})", cfg.kda_dim);
+            ensure!(cfg.d_conv >= 2 && cfg.d_conv <= 8, "glm5: KDA conv kernel {} out of range 2..=8", cfg.d_conv);
+        }
+        if cfg.n_mla_layers() > 0 {
+            ensure!(
+                cfg.mla.kernel_supported(),
+                "glm5: absorbed-MLA kernels require kv_lora=512, qk_rope=64, qk_nope=128, v_dim=128"
+            );
+        }
+        ensure!(
+            cfg.n_experts <= 512 && cfg.top_k <= 32,
+            "glm5: unsupported router shape ({}, {})",
+            cfg.n_experts,
+            cfg.top_k
+        );
+        Ok(cfg)
+    }
+
+    #[inline]
+    pub fn d_inner(&self) -> usize {
+        self.n_heads * self.kda_dim
+    }
+
+    #[inline]
+    pub fn n_kda_layers(&self) -> usize {
+        self.recurrent.iter().filter(|&&r| r).count()
+    }
+
+    #[inline]
+    pub fn n_mla_layers(&self) -> usize {
+        self.recurrent.iter().filter(|&&r| !r).count()
+    }
+
+    #[inline]
+    pub fn n_dense_layers(&self) -> usize {
+        self.n_dense.min(self.n_layers)
+    }
+
+    #[inline]
+    pub fn n_moe_layers(&self) -> usize {
+        self.n_layers.saturating_sub(self.n_dense)
+    }
+
+    #[inline]
+    pub fn kda_index(&self, il: usize) -> Option<usize> {
+        self.recurrent.get(il).copied().filter(|&r| r).map(|_| self.recurrent[..il].iter().filter(|&&r| r).count())
+    }
+
+    #[inline]
+    pub fn mla_index(&self, il: usize) -> Option<usize> {
+        self.recurrent.get(il).copied().filter(|&r| !r).map(|_| self.recurrent[..il].iter().filter(|&&r| !r).count())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------------------------
+
+struct Glm5Kernels {
+    // Hyper-connections (reused from `dsv4_k.rs`)
+    rms_nw: CudaFunction,
+    hc_split: CudaFunction,
+    hc_pre: CudaFunction,
+    hc_post: CudaFunction,
+    embed_expand: CudaFunction,
+    // Lightning Indexer + RoPE (reused from `dsv4_k.rs`)
+    rope: CudaFunction,
+    cache_store: CudaFunction,
+    idx_score: CudaFunction,
+    topk: CudaFunction,
+    // sqrt-softplus MoE router (reused from `dsv4_k.rs` when `gating_func == 4`)
+    route_sqrt_sp: CudaFunction,
+    // Kimi-Delta-Attention (reused from `ling_k.rs`)
+    kda_conv: CudaFunction,
+    kda_prep: CudaFunction,
+    kda_scan: CudaFunction,
+    kda_post: CudaFunction,
+    // Absorbed MLA (reused from `crate::mla`)
+    mla: MlaKernels,
+    // Raw MoE fallback + SwiGLU (reused from `ling_k.rs`)
+    moe_up: CudaFunction,
+    moe_down: CudaFunction,
+    moe_up_q8: CudaFunction,
+    moe_down_q8: CudaFunction,
+    moe_sched: CudaFunction,
+    moe_combine: CudaFunction,
+    moe_gemm: Option<CudaFunction>,
+    swiglu: CudaFunction,
+}
+
+impl Glm5Kernels {
+    fn load(s: &Arc<CudaStream>, cc: ComputeCap) -> Result<Self> {
+        let src = match std::env::var("TLLM_GLM5_PTX") {
+            Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TLLM_GLM5_PTX {p}"))?,
+            Err(_) if cc.major >= 8 => KERNELS_PTX_SM80.to_string(),
+            Err(_) => KERNELS_PTX.to_string(),
+        };
+        let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load GLM-5 PTX")?;
+        let f = |n: &str| {
+            module.load_function(n).with_context(|| {
+                format!(
+                    "kernel `{n}` missing from the embedded PTX: regenerate it with `crates/tllm-kernels/build-ptx.sh`"
+                )
+            })
+        };
+        Ok(Self {
+            rms_nw: f("dsv4_rms_nw_f32")?,
+            hc_split: f("dsv4_hc_split_f32")?,
+            hc_pre: f("dsv4_hc_pre_f32")?,
+            hc_post: f("dsv4_hc_post_f32")?,
+            embed_expand: f("dsv4_embed_expand_f32")?,
+            rope: f("dsv4_rope_f32")?,
+            cache_store: f("dsv4_cache_store_f32")?,
+            idx_score: f("dsv4_idx_score_f32")?,
+            topk: f("dsv4_topk_f32")?,
+            route_sqrt_sp: f("dsv4_route_f32")?,
+            kda_conv: f("ling_kda_conv_f32")?,
+            kda_prep: f("ling_kda_prep_f32")?,
+            kda_scan: f("ling_kda_scan_f32")?,
+            kda_post: f("ling_kda_post_f32")?,
+            mla: MlaKernels::load(&module)?,
+            moe_up: f("ling_moe_up_f32")?,
+            moe_down: f("ling_moe_down_f32")?,
+            moe_up_q8: f("ling_moe_up_q8_f32")?,
+            moe_down_q8: f("ling_moe_down_q8_f32")?,
+            moe_sched: f("ling_moe_sched_f32")?,
+            moe_combine: f("ling_moe_combine_f32")?,
+            moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
+            swiglu: f("ling_swiglu_f32")?,
+        })
+    }
+}
+
+fn cfg1(grid: (u32, u32), block: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 }
+}
+
+const GROUPED_MIN_ROWS: usize = 12;
+
+// ---------------------------------------------------------------------------------------------
+// RoPE & Routing Helpers
+// ---------------------------------------------------------------------------------------------
+
+fn rope_freqs(n_dims: usize, base: f64) -> Vec<f64> {
+    let half = n_dims / 2;
+    (0..half).map(|i| base.powf(-(2.0 * i as f64) / n_dims as f64)).collect()
+}
+
+fn cs_rows(freqs: &[f64], pos: &[usize]) -> (Vec<f32>, Vec<f32>) {
+    let mut c = Vec::with_capacity(pos.len() * freqs.len());
+    let mut s = Vec::with_capacity(pos.len() * freqs.len());
+    for &p in pos {
+        for &f in freqs {
+            let a = p as f64 * f;
+            c.push(a.cos() as f32);
+            s.push(a.sin() as f32);
+        }
+    }
+    (c, s)
+}
+
+/// Exact group-limited sigmoid MoE routing for arbitrary `n_experts` (including 288) with bias-corrected
+/// selection, optional weight renormalization, scale, and EP `[e_lo, e_hi)` foreign-weight zeroing.
+///
+/// NOTE: `ling_route_f32` in `ling_k.rs` assumes `n_experts` is a power-of-two multiple of 32
+/// (`32 * NJ`) without bounds-checking `e < n_exp`, so it must NOT be called for `n_experts = 288`.
+#[allow(clippy::too_many_arguments)]
+fn route_sigmoid_host(
+    logits: &[f32],
+    bias: &[f32],
+    rows: usize,
+    n_experts: usize,
+    top_k: usize,
+    n_groups: usize,
+    groups_used: usize,
+    norm_weights: bool,
+    weights_scale: f32,
+    e_lo: usize,
+    e_hi: usize,
+    out_ids: &mut Vec<u32>,
+    out_wts: &mut Vec<f32>,
+) {
+    out_ids.clear();
+    out_wts.clear();
+    out_ids.reserve(rows * top_k);
+    out_wts.reserve(rows * top_k);
+    let per_group = (n_experts / n_groups.max(1)).max(1);
+    let mut probs = vec![0.0f32; n_experts];
+    let mut ranks = vec![0.0f32; n_experts];
+    let mut group_ok = vec![true; n_groups.max(1)];
+    let mut g_scores = vec![0.0f32; n_groups.max(1)];
+
+    for r in 0..rows {
+        let row_lg = &logits[r * n_experts..(r + 1) * n_experts];
+        for e in 0..n_experts {
+            let x = row_lg[e];
+            let p = 1.0 / (1.0 + (-x).exp());
+            probs[e] = p;
+            ranks[e] = p + bias.get(e).copied().unwrap_or(0.0);
+        }
+
+        if n_groups > 1 && groups_used < n_groups {
+            for g in 0..n_groups {
+                let g0 = g * per_group;
+                let g1 = ((g + 1) * per_group).min(n_experts);
+                let mut b1 = f32::NEG_INFINITY;
+                let mut b2 = f32::NEG_INFINITY;
+                for &rv in &ranks[g0..g1] {
+                    if rv > b1 {
+                        b2 = b1;
+                        b1 = rv;
+                    } else if rv > b2 {
+                        b2 = rv;
+                    }
+                }
+                g_scores[g] = b1 + if b2.is_finite() { b2 } else { 0.0 };
+                group_ok[g] = false;
+            }
+            for _ in 0..groups_used {
+                let mut bg = 0usize;
+                let mut bs = f32::NEG_INFINITY;
+                for g in 0..n_groups {
+                    if !group_ok[g] && g_scores[g] > bs {
+                        bs = g_scores[g];
+                        bg = g;
+                    }
+                }
+                group_ok[bg] = true;
+            }
+        } else {
+            group_ok.fill(true);
+        }
+
+        let start_idx = out_wts.len();
+        let mut w_sum = 0.0f32;
+        for _ in 0..top_k {
+            let mut best_e = 0usize;
+            let mut best_r = f32::NEG_INFINITY;
+            for e in 0..n_experts {
+                let g = (e / per_group).min(group_ok.len() - 1);
+                if group_ok[g] && ranks[e] > best_r {
+                    best_r = ranks[e];
+                    best_e = e;
+                }
+            }
+            let w = probs[best_e];
+            ranks[best_e] = f32::NEG_INFINITY;
+            out_ids.push(best_e as u32);
+            out_wts.push(w);
+            w_sum += w;
+        }
+        let inv = if norm_weights { 1.0 / w_sum.max(1e-12) } else { 1.0 };
+        for k in 0..top_k {
+            let e = out_ids[start_idx + k] as usize;
+            let mut w = out_wts[start_idx + k] * inv;
+            if weights_scale != 0.0 {
+                w *= weights_scale;
+            }
+            if e < e_lo || e >= e_hi {
+                w = 0.0;
+            }
+            out_wts[start_idx + k] = w;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Weights & Unified MoE Helpers
+// ---------------------------------------------------------------------------------------------
+
+struct Experts {
+    #[allow(dead_code)]
+    dev: CudaSlice<u8>,
+    ptrs: CudaSlice<u64>,
+    ty: GgmlType,
+}
+
+/// True when `TLLM-INT8` MoE kernels (`launch_m1` / `launch_grouped`) support `(ty, n_in)`.
+fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
+    crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && crate::w4_marlin::W4MarlinKernels::supports_i8_moe(ty, n_in)
+}
+
+fn i8_expert_bytes(ty: GgmlType, n_in: usize, n_out: usize, n_local: usize) -> usize {
+    if !supports_i8_moe(ty, n_in) {
+        return 0;
+    }
+    crate::w4_marlin::W4MarlinKernels::i8tc_bytes(ty, n_in, n_out).saturating_mul(n_local)
+}
+
+fn expert_slice_bytes(g: &Gguf, name: &str, lo: usize, hi: usize) -> Result<usize> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    Ok(t.ty.bytes_for((n_in * n_out) as u64).saturating_mul(hi - lo))
+}
+
+fn load_resident_i8_matrix(
+    g: &Gguf,
+    s: &Arc<CudaStream>,
+    w4k: &crate::w4_marlin::W4MarlinKernels,
+    name: &str,
+    lo: usize,
+    hi: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<UnifiedI8Matrix> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    ensure!(
+        n_exp <= 512 && supports_i8_moe(t.ty, n_in),
+        "{name}: resident TLLM-INT8 unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut weights = Vec::with_capacity(hi - lo);
+    let mut global_indices = Vec::with_capacity(hi - lo);
+    for e in lo..hi {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        kind = w.kind;
+        weights.push(w);
+        global_indices.push(e);
+    }
+    s.synchronize()?;
+    UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_tiered_i8_matrix(
+    g: &Gguf,
+    ctx: &Arc<cudarc::driver::CudaContext>,
+    s: &Arc<CudaStream>,
+    w4k: &crate::w4_marlin::W4MarlinKernels,
+    name: &str,
+    lo: usize,
+    hi: usize,
+    n_slots: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<(UnifiedI8Matrix, GgmlType)> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    ensure!(
+        n_exp <= 512 && supports_i8_moe(t.ty, n_in),
+        "{name}: tiered TLLM-INT8 unsupported for ({:?}, n_in={n_in}, n_exp={n_exp})",
+        t.ty
+    );
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
+
+    let n_local = hi - lo;
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut b0 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut p0: Option<PinnedPlane> = None;
+    let mut p1: Option<PinnedPlane> = None;
+    let mut p2: Option<PinnedPlane> = None;
+
+    for e in lo..hi {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        if e == lo {
+            kind = w.kind;
+            b0 = w.p0.len();
+            b1 = w.p1.len();
+            b2 = w.p2.as_ref().map_or(0, CudaSlice::len);
+            p0 = Some(PinnedPlane::zeros(n_local * b0));
+            p1 = Some(PinnedPlane::zeros(n_local * b1));
+            p2 = (b2 > 0).then(|| PinnedPlane::zeros(n_local * b2));
+        } else {
+            ensure!(
+                w.p0.len() == b0 && w.p1.len() == b1 && w.p2.as_ref().map_or(0, CudaSlice::len) == b2,
+                "{name}: expert {e} repacked plane size mismatch"
+            );
+        }
+        let local_e = e - lo;
+        s.memcpy_dtoh(&w.p0, p0.as_mut().context("missing p0 plane")?.slice_mut(local_e * b0, b0))?;
+        s.memcpy_dtoh(&w.p1, p1.as_mut().context("missing p1 plane")?.slice_mut(local_e * b1, b1))?;
+        if let (Some(wp2), Some(dst2)) = (w.p2.as_ref(), p2.as_mut()) {
+            s.memcpy_dtoh(wp2, dst2.slice_mut(local_e * b2, b2))?;
+        }
+    }
+    s.synchronize()?;
+    let mat = UnifiedI8Matrix::from_tiered_pinned_sharded(
+        ctx,
+        s,
+        kind,
+        n_in,
+        n_out,
+        n_exp,
+        lo,
+        hi,
+        n_slots,
+        p0.context("missing p0 plane")?,
+        p1.context("missing p1 plane")?,
+        p2,
+        b0,
+        b1,
+        b2,
+    )?;
+    Ok((mat, t.ty))
+}
+
+fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str, lo: usize, hi: usize) -> Result<Experts> {
+    let t = g.tensor(name)?;
+    ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
+    let dev = upload_padded(s, &raw[lo * per..hi * per])?;
+    let base = dev.device_ptr(s).0;
+    let table: Vec<u64> =
+        (0..n_exp).map(|e| if (lo..hi).contains(&e) { base + ((e - lo) * per) as u64 } else { base }).collect();
+    Ok(Experts { dev, ptrs: s.clone_htod(&table)?, ty: t.ty })
+}
+
+fn load_w(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<QuantWeight> {
+    QuantWeight::load_2d(g, s, name, IsqMode::None).with_context(|| format!("loading {name}"))
+}
+
+fn load_vec(g: &Gguf, s: &Arc<CudaStream>, name: &str) -> Result<CudaSlice<f32>> {
+    Ok(load_f32_vec(g, s, name)?.0)
+}
+
+fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = g.tensor(name)?;
+    let n: usize = t.dims.iter().product::<u64>() as usize;
+    let mut out = vec![0.0f32; n];
+    tllm_core::ops::dequant_gguf_row(t.ty, g.tensor_bytes(t)?, &mut out)
+        .with_context(|| format!("dequantizing {name} ({:?})", t.ty))?;
+    Ok(out)
+}
+
+fn canon_repack_bytes(w: &QuantWeight) -> usize {
+    if !w.n_in.is_multiple_of(32) {
+        return 0;
+    }
+    if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+    {
+        return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
+    }
+    if w.ty == GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
+        return w.bytes.len();
+    }
+    if w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && std::env::var("TLLM_CU8_Q4K").map_or(true, |v| v != "0") {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + (w.n_in / 256) * (np / 64) * 16 * 16;
+    }
+    if crate::w4_marlin::W4MarlinKernels::supports_direct_repack(w.ty) {
+        let np = w.n_out.div_ceil(64) * 64;
+        return (w.n_in / 16) * (np / 64) * 32 * 16
+            + (w.n_in / 32) * (np / 64) * 8 * 16
+            + w.n_in.div_ceil(256) * (np / 64) * 16 * 16;
+    }
+    0
+}
+
+struct HcDev {
+    fn_w: QuantWeight,
+    /// `base[24] | scale[3]`
+    hcw: CudaSlice<f32>,
+}
+
+struct KdaW {
+    q: QuantWeight,
+    k: QuantWeight,
+    v: QuantWeight,
+    f_a: QuantWeight,
+    g_a: QuantWeight,
+    beta: QuantWeight,
+    out: QuantWeight,
+    conv: CudaSlice<f32>,
+    a: CudaSlice<f32>,
+    dt_b: CudaSlice<f32>,
+    o_norm: CudaSlice<f32>,
+}
+
+enum QProj {
+    Plain(QuantWeight),
+    Lora { a: QuantWeight, norm: CudaSlice<f32>, b: QuantWeight },
+}
+
+struct IndexerW {
+    q_b: QuantWeight,
+    k: QuantWeight,
+    k_norm: Option<CudaSlice<f32>>,
+    proj: QuantWeight,
+}
+
+struct MlaW {
+    q: QProj,
+    kv_a: QuantWeight,
+    /// Optional sigmoid head gate (`attn_gate.weight`); when absent a constant +20 gate is used (`sigmoid ≈ 1`).
+    gate: Option<QuantWeight>,
+    out: QuantWeight,
+    proj: MlaProj,
+    indexer: Option<IndexerW>,
+}
+
+enum MixerW {
+    Kda(KdaW),
+    Mla(MlaW),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum MoeExperts {
+    Pending,
+    ResidentUnified(UnifiedMoeLayer),
+    Tiered {
+        layer: Box<std::cell::RefCell<UnifiedMoeLayer>>,
+        #[allow(dead_code)]
+        gate_ty: GgmlType,
+        #[allow(dead_code)]
+        up_ty: GgmlType,
+        #[allow(dead_code)]
+        down_ty: GgmlType,
+    },
+    ResidentRaw {
+        gate: Experts,
+        up: Experts,
+        down: Experts,
+    },
+}
+
+struct SharedW {
+    gate: QuantWeight,
+    up: QuantWeight,
+    down: QuantWeight,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum FfnW {
+    Dense {
+        gate: QuantWeight,
+        up: QuantWeight,
+        down: QuantWeight,
+    },
+    Moe {
+        router: QuantWeight,
+        bias: CudaSlice<f32>,
+        experts: MoeExperts,
+        shared: Option<SharedW>,
+        n_ff: usize,
+        n_ff_shared: usize,
+    },
+}
+
+struct LayerW {
+    attn_norm: CudaSlice<f32>,
+    hc_attn: HcDev,
+    mixer: MixerW,
+    ffn_norm: CudaSlice<f32>,
+    hc_ffn: HcDev,
+    ffn: FfnW,
+}
+
+fn for_each_dense_mut(
+    layers: &mut [LayerW],
+    lm: Option<&mut QuantWeight>,
+    mut f: impl FnMut(&mut QuantWeight) -> Result<()>,
+) -> Result<()> {
+    if let Some(w) = lm {
+        f(w)?;
+    }
+    for l in layers {
+        match &mut l.mixer {
+            MixerW::Kda(k) => {
+                f(&mut k.q)?;
+                f(&mut k.k)?;
+                f(&mut k.v)?;
+                f(&mut k.f_a)?;
+                f(&mut k.g_a)?;
+                f(&mut k.beta)?;
+                f(&mut k.out)?;
+            }
+            MixerW::Mla(m) => {
+                match &mut m.q {
+                    QProj::Plain(w) => f(w)?,
+                    QProj::Lora { a, b, .. } => {
+                        f(a)?;
+                        f(b)?;
+                    }
+                }
+                f(&mut m.kv_a)?;
+                if let Some(g) = m.gate.as_mut() {
+                    f(g)?;
+                }
+                f(&mut m.out)?;
+                if let Some(ix) = m.indexer.as_mut() {
+                    f(&mut ix.q_b)?;
+                    f(&mut ix.k)?;
+                    f(&mut ix.proj)?;
+                }
+            }
+        }
+        match &mut l.ffn {
+            FfnW::Dense { gate, up, down } => {
+                f(gate)?;
+                f(up)?;
+                f(down)?;
+            }
+            FfnW::Moe { shared, .. } => {
+                if let Some(sh) = shared.as_mut() {
+                    f(&mut sh.gate)?;
+                    f(&mut sh.up)?;
+                    f(&mut sh.down)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device State & Scratch
+// ---------------------------------------------------------------------------------------------
+
+struct DevW {
+    s: Arc<CudaStream>,
+    gk: Glm5Kernels,
+    canon: Option<crate::w4_marlin::CanonicalLinear>,
+    i8moe: Option<crate::w4_marlin::I8MoeKernels>,
+    fp8: Option<crate::w4_marlin::Fp8Kernels>,
+    fp8_weights: HashMap<u64, CudaSlice<u8>>,
+    fp8_scratch: std::cell::RefCell<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
+    token_embd: QuantWeight,
+    lm: Option<QuantWeight>,
+    output_norm: CudaSlice<f32>,
+    /// Constant `+20.0` gate buffer used when an MLA layer omits `attn_gate.weight` (`sigmoid(20) ≈ 1`).
+    ones_gate: CudaSlice<f32>,
+    layers: Vec<LayerW>,
+    e_lo: usize,
+    e_hi: usize,
+}
+
+struct Scratch {
+    ids_in: CudaSlice<u32>,
+    x: CudaSlice<f32>,
+    res: [CudaSlice<f32>; 2],
+    flat: CudaSlice<f32>,
+    mixraw: CudaSlice<f32>,
+    mix_a: CudaSlice<f32>,
+    mix_f: [CudaSlice<f32>; 2],
+    cur: CudaSlice<f32>,
+    curn: CudaSlice<f32>,
+    // KDA
+    kq: CudaSlice<f32>,
+    kk: CudaSlice<f32>,
+    kv: CudaSlice<f32>,
+    kf: CudaSlice<f32>,
+    kg: CudaSlice<f32>,
+    beta: CudaSlice<f32>,
+    conv_out: CudaSlice<f32>,
+    kdec: CudaSlice<f32>,
+    scan_out: CudaSlice<f32>,
+    seg_row0: CudaSlice<u32>,
+    seg_len: CudaSlice<u32>,
+    st_conv: CudaSlice<u64>,
+    st_s: CudaSlice<u64>,
+    // MLA
+    qa: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    kva: CudaSlice<f32>,
+    gate: CudaSlice<f32>,
+    qv: CudaSlice<f32>,
+    ctx: CudaSlice<f32>,
+    vbo: CudaSlice<f32>,
+    rope: CudaSlice<f32>,
+    row_seg: CudaSlice<u32>,
+    row_pos: CudaSlice<u32>,
+    tables: CudaSlice<u32>,
+    // Lightning Indexer
+    idx_q: CudaSlice<f32>,
+    idx_k: CudaSlice<f32>,
+    idx_w: CudaSlice<f32>,
+    idx_cos: CudaSlice<f32>,
+    idx_sin: CudaSlice<f32>,
+    idx_scores: CudaSlice<f32>,
+    idx_sel: CudaSlice<u32>,
+    idx_cnt: CudaSlice<u32>,
+    // Dense FFN / Shared / MoE
+    mix_out: CudaSlice<f32>,
+    dense_g: CudaSlice<f32>,
+    dense_u: CudaSlice<f32>,
+    dense_m: CudaSlice<f32>,
+    logits_r: CudaSlice<f32>,
+    ids: CudaSlice<u32>,
+    wts: CudaSlice<f32>,
+    mid: CudaSlice<f32>,
+    pair_out: CudaSlice<f32>,
+    order: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    ntiles: CudaSlice<u32>,
+    i8_tiles: Option<CudaSlice<u32>>,
+    i8_up: Option<CudaSlice<f32>>,
+    // Pre-quantized ActQ8 scratch
+    a_xn: CudaSlice<u8>,
+    a_di: CudaSlice<u8>,
+    a_qa: CudaSlice<u8>,
+    a_mid: CudaSlice<u8>,
+    a_dense: CudaSlice<u8>,
+    // Output head
+    head: CudaSlice<f32>,
+    headn: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+}
+
+struct KdaSeqState {
+    /// `[3 * (d_conv - 1) * d_inner]` f32 causal conv history.
+    conv: CudaSlice<f32>,
+    /// `[n_heads * 128 * 128]` f32 delta-rule state.
+    s: CudaSlice<f32>,
+}
+
+struct SeqState {
+    /// Per device, per KDA layer.
+    kda: Vec<Vec<KdaSeqState>>,
+    /// Per device, per MLA layer: `[cap * idx_dim]` f32 indexer K cache (only when `idx_dim > 0`).
+    idx_k: Vec<Vec<CudaSlice<f32>>>,
+    /// Shared paged MLA block table across all MLA layers.
+    block_table: Vec<u32>,
+    idx_cap: usize,
+    len: usize,
+}
+
+/// Options for loading [`Glm5Backend`].
+pub struct Glm5LoadOpts {
+    pub ordinals: Vec<usize>,
+    pub cc: ComputeCap,
+    pub max_context: usize,
+    pub max_rows: usize,
+    pub block_size: usize,
+}
+
+/// CUDA backend for GLM-5.3-Flash (`glm5-next` / `glm5_next`).
+pub struct Glm5Backend {
+    cfg: Glm5Config,
+    tp: TpGroup,
+    devs: Vec<DevW>,
+    mla_pools: Vec<Vec<MlaPool>>,
+    scs: Vec<Scratch>,
+    ar_ffn: Vec<CudaSlice<f32>>,
+    alloc: BlockAllocator,
+    seqs: HashMap<SeqId, SeqState>,
+    idx_freqs: Vec<f64>,
+    max_rows: usize,
+    max_context: usize,
+    block_size: usize,
+    table_stride: usize,
+    score_cap: usize,
+    prof: bool,
+}
+
+fn alloc_f(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<f32>> {
+    Ok(s.alloc_zeros::<f32>(n.max(1))?)
+}
+fn alloc_u(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u32>> {
+    Ok(s.alloc_zeros::<u32>(n.max(1))?)
+}
+fn alloc_u64(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u64>> {
+    Ok(s.alloc_zeros::<u64>(n.max(1))?)
+}
+fn alloc_b(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u8>> {
+    Ok(s.alloc_zeros::<u8>(n.max(1))?)
+}
+
+/// Exact byte upper bound for [`Glm5Backend::scratch`] + `ar_ffn` + allocation slack so zero-env-var
+/// automatic `Resident` ↔ `Tiered` placement never OOMs right after layer load.
+fn estimate_glm5_scratch_bytes(
+    c: &Glm5Config,
+    max_qa: usize,
+    max_n_ff: usize,
+    max_n_dense_or_sh: usize,
+    r: usize,
+    score_cap: usize,
+    table_stride: usize,
+) -> u64 {
+    let n = c.hidden;
+    let hc = c.hc;
+    let di = c.d_inner();
+    let mla = &c.mla;
+    let tk = c.top_k;
+    let max_tiles = r * tk / 64 + c.n_experts + 1;
+    let idx_h = c.idx_heads.max(1);
+    let idx_d = c.idx_dim.max(1);
+    let idx_tk = c.idx_top_k.max(1);
+    let half = mla.qk_rope / 2;
+    let act = |elems: usize| -> u64 { (elems.div_ceil(32) * 40 + 64) as u64 };
+    let f = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+    let u = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+    let u64b = |elems: usize| -> u64 { (elems.max(1) * 8) as u64 };
+
+    let mut total = 0u64;
+    total += u(r); // ids_in
+    total += f(r * n); // x
+    total += f(r * hc * n) * 2; // res[2]
+    total += f(r * hc * n); // flat
+    total += f(r * 24) * 4; // mixraw, mix_a, mix_f[2]
+    total += f(r * n) * 2; // cur, curn
+                           // KDA
+    total += f(r * di) * 7; // kq, kk, kv, kf, kg, kdec, scan_out
+    total += f(r * c.n_heads); // beta
+    total += f(r * 3 * di); // conv_out
+    total += u(1) * 2; // seg_row0, seg_len
+    total += u64b(c.n_kda_layers().max(1)) * 2; // st_conv, st_s
+                                                // MLA
+    total += f(r * max_qa.max(1)); // qa
+    total += f(r * mla.n_heads * mla.q_head()); // q
+    total += f(r * mla.row()); // kva
+    total += f(r * mla.n_heads); // gate
+    total += f(r * mla.n_heads * mla.row()); // qv
+    total += f(r * mla.n_heads * mla.kv_lora); // ctx
+    total += f(r * mla.n_heads * mla.v_dim); // vbo
+    total += f(r * mla.qk_rope); // rope
+    total += u(r) * 2; // row_seg, row_pos
+    total += u(table_stride.max(1)); // tables
+                                     // Lightning Indexer
+    total += f(r * idx_h * idx_d); // idx_q
+    total += f(r * idx_d); // idx_k
+    total += f(r * idx_h); // idx_w
+    total += f(r * half.max(1)) * 2; // idx_cos, idx_sin
+    total += f(r * score_cap.max(1)); // idx_scores
+    total += u(r * idx_tk); // idx_sel
+    total += u(r); // idx_cnt
+                   // FFN / MoE
+    total += f(r * n); // mix_out
+    total += f(r * max_n_dense_or_sh.max(1)) * 3; // dense_g, dense_u, dense_m
+    total += f(r * c.n_experts); // logits_r
+    total += u(r * tk) * 3; // ids, wts, order
+    total += f(r * tk * max_n_ff.max(1)); // mid
+    total += f(r * tk * n); // pair_out
+    total += u(3 * max_tiles); // tiles
+    total += u(1); // ntiles
+    total += u((c.n_experts + (r * tk).div_ceil(16) + 1) * 4); // i8_tiles
+    total += f(r * tk * max_n_ff.max(1)); // i8_up
+                                          // ActQ8 scratch
+    total += act(r * n); // a_xn
+    total += act(r * di.max(mla.n_heads * mla.v_dim)); // a_di
+    total += act(r * max_qa.max(1)); // a_qa
+    total += act(r * tk * max_n_ff.max(1)); // a_mid
+    total += act(r * max_n_dense_or_sh.max(1)); // a_dense
+                                                // Output head + AR
+    total += f(r * n) * 2; // head, headn
+    total += f(r * c.vocab); // logits
+    total += f(r * n); // ar_ffn
+                       // CUDA allocation rounding slack across device slices.
+    total += 128u64 << 20;
+    total
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------------
+
+impl Glm5Backend {
+    pub fn config(&self) -> &Glm5Config {
+        &self.cfg
+    }
+
+    pub fn load(path: impl AsRef<std::path::Path>, opts: Glm5LoadOpts) -> Result<Self> {
+        let g = Arc::new(Gguf::open(path.as_ref())?);
+        let cfg = Glm5Config::from_gguf(&g)?;
+        let w = opts.ordinals.len();
+        ensure!(w >= 1, "glm5 needs at least one GPU");
+        ensure!(w <= cfg.n_experts, "glm5: {w} GPUs exceeds {} experts", cfg.n_experts);
+
+        let block_size = opts.block_size.max(16);
+        let max_context = opts.max_context.min(cfg.max_context).max(block_size);
+        let table_stride = max_context.div_ceil(block_size);
+        let score_cap = if cfg.idx_dim > 0 { max_context + 2 } else { 1 };
+        let max_rows = if cfg.idx_dim > 0 {
+            opts.max_rows.clamp(1, ((256usize << 20) / 4 / score_cap).max(1))
+        } else {
+            opts.max_rows.max(1)
+        };
+        let n_kv_blocks = std::env::var("TLLM_GLM5_KV_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| table_stride.max(64));
+
+        let tp = TpGroup::new(&opts.ordinals)?;
+        let t0 = std::time::Instant::now();
+        let n = cfg.hidden;
+        let per_e = cfg.n_experts.div_ceil(w);
+        let (ctxs, streams) = (&tp.ctxs, &tp.streams);
+
+        let load_rank = |gi: usize| -> Result<(DevW, Vec<MlaPool>, usize, usize, usize)> {
+            // SAFETY: bind this worker thread to its own GPU context before any CUDA or pinned-RAM calls.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
+            let rc = unsafe { cu::cuCtxSetCurrent(ctxs[gi].cu_ctx()) };
+            ensure!(rc == cu::CUresult::CUDA_SUCCESS, "glm5: cuCtxSetCurrent failed for rank {gi}: {rc:?}");
+            let s = streams[gi].clone();
+            let gk = Glm5Kernels::load(&s, opts.cc)?;
+            let canon = crate::w4_marlin::CanonicalLinear::load(s.context()).unwrap_or_else(|e| {
+                tracing::warn!("glm5: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
+                None
+            });
+            let i8moe = if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && cfg.n_experts <= 512 {
+                crate::w4_marlin::I8MoeKernels::load(s.context()).unwrap_or_else(|e| {
+                    tracing::warn!("glm5: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                    None
+                })
+            } else {
+                None
+            };
+            let (e_lo, e_hi) = ((gi * per_e).min(cfg.n_experts - 1), ((gi + 1) * per_e).min(cfg.n_experts));
+            ensure!(e_lo < e_hi, "glm5: GPU {gi} would hold no experts");
+
+            let token_embd = load_w(&g, &s, "token_embd.weight")?;
+            let mut lm = if g.has_tensor("output.weight") { Some(load_w(&g, &s, "output.weight")?) } else { None };
+            let output_norm = load_vec(&g, &s, "output_norm.weight")?;
+            let ones_gate_host = vec![20.0f32; max_rows * cfg.mla.n_heads];
+            let ones_gate = s.clone_htod(&ones_gate_host)?;
+
+            let mut layers = Vec::with_capacity(cfg.n_layers);
+            let mut max_qa = 0usize;
+            let mut max_n_ff = 0usize;
+            let mut max_n_dense_or_sh = 0usize;
+
+            for il in 0..cfg.n_layers {
+                let p = format!("blk.{il}");
+                let hc_of = |kind: &str| -> Result<HcDev> {
+                    let fn_w = load_w(&g, &s, &format!("{p}.hc_{kind}_fn.weight"))?;
+                    ensure!(
+                        fn_w.n_in == cfg.hc * n && fn_w.n_out == (2 + cfg.hc) * cfg.hc,
+                        "glm5: layer {il} bad hc_{kind}_fn shape ([{}, {}])",
+                        fn_w.n_in,
+                        fn_w.n_out
+                    );
+                    let (_, base) = load_f32_vec(&g, &s, &format!("{p}.hc_{kind}_base.weight"))?;
+                    let (_, scale) = load_f32_vec(&g, &s, &format!("{p}.hc_{kind}_scale.weight"))?;
+                    ensure!(base.len() == 24 && scale.len() == 3, "glm5: layer {il} bad hc_{kind} base/scale");
+                    let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
+                    Ok(HcDev { fn_w, hcw: s.clone_htod(&all)? })
+                };
+
+                let mixer = if cfg.recurrent[il] {
+                    let mut conv = host_f32(&g, &format!("{p}.ssm_conv1d_q.weight"))?;
+                    conv.extend(host_f32(&g, &format!("{p}.ssm_conv1d_k.weight"))?);
+                    conv.extend(host_f32(&g, &format!("{p}.ssm_conv1d_v.weight"))?);
+                    ensure!(conv.len() == 3 * cfg.d_inner() * cfg.d_conv, "glm5: layer {il} bad KDA conv shape");
+                    MixerW::Kda(KdaW {
+                        q: load_w(&g, &s, &format!("{p}.attn_q.weight"))?,
+                        k: load_w(&g, &s, &format!("{p}.attn_k.weight"))?,
+                        v: load_w(&g, &s, &format!("{p}.attn_v.weight"))?,
+                        f_a: load_w(&g, &s, &format!("{p}.ssm_f_a.weight"))?,
+                        g_a: load_w(&g, &s, &format!("{p}.ssm_g_a.weight"))?,
+                        beta: load_w(&g, &s, &format!("{p}.ssm_beta.weight"))?,
+                        out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
+                        conv: s.clone_htod(&conv)?,
+                        a: load_vec(&g, &s, &format!("{p}.ssm_a"))?,
+                        dt_b: load_vec(&g, &s, &format!("{p}.ssm_dt.bias"))?,
+                        o_norm: load_vec(&g, &s, &format!("{p}.ssm_norm.weight"))?,
+                    })
+                } else {
+                    let m = &cfg.mla;
+                    let kb = host_f32(&g, &format!("{p}.attn_k_b.weight"))?;
+                    let vb = host_f32(&g, &format!("{p}.attn_v_b.weight"))?;
+                    ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "glm5: layer {il} bad attn_k_b shape");
+                    ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "glm5: layer {il} bad attn_v_b shape");
+                    let q = if cfg.q_lora > 0 {
+                        let a = load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?;
+                        max_qa = max_qa.max(a.n_out);
+                        QProj::Lora {
+                            a,
+                            norm: load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
+                            b: load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?,
+                        }
+                    } else {
+                        QProj::Plain(load_w(&g, &s, &format!("{p}.attn_q.weight"))?)
+                    };
+                    let gate_name = format!("{p}.attn_gate.weight");
+                    let gate = if g.has_tensor(&gate_name) { Some(load_w(&g, &s, &gate_name)?) } else { None };
+                    let idx_qb = format!("{p}.indexer.attn_q_b.weight");
+                    let idx_k = format!("{p}.indexer.attn_k.weight");
+                    let idx_proj = format!("{p}.indexer.proj.weight");
+                    let indexer = if cfg.idx_dim > 0
+                        && g.has_tensor(&idx_qb)
+                        && g.has_tensor(&idx_k)
+                        && g.has_tensor(&idx_proj)
+                    {
+                        let kn_name = format!("{p}.indexer.k_norm.weight");
+                        let k_norm = if g.has_tensor(&kn_name) { Some(load_vec(&g, &s, &kn_name)?) } else { None };
+                        Some(IndexerW {
+                            q_b: load_w(&g, &s, &idx_qb)?,
+                            k: load_w(&g, &s, &idx_k)?,
+                            k_norm,
+                            proj: load_w(&g, &s, &idx_proj)?,
+                        })
+                    } else {
+                        None
+                    };
+                    MixerW::Mla(MlaW {
+                        q,
+                        kv_a: load_w(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?,
+                        gate,
+                        out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
+                        proj: MlaProj {
+                            k_b: s.clone_htod(&kb)?,
+                            v_b: s.clone_htod(&vb)?,
+                            kv_norm: load_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
+                        },
+                        indexer,
+                    })
+                };
+
+                let ffn = if il < cfg.n_dense {
+                    let gate = load_w(&g, &s, &format!("{p}.ffn_gate.weight"))?;
+                    max_n_dense_or_sh = max_n_dense_or_sh.max(gate.n_out);
+                    FfnW::Dense {
+                        gate,
+                        up: load_w(&g, &s, &format!("{p}.ffn_up.weight"))?,
+                        down: load_w(&g, &s, &format!("{p}.ffn_down.weight"))?,
+                    }
+                } else {
+                    let n_ff = g.tensor(&format!("{p}.ffn_down_exps.weight"))?.dims[0] as usize;
+                    max_n_ff = max_n_ff.max(n_ff);
+                    let sh_g_name = format!("{p}.ffn_gate_shexp.weight");
+                    let (shared, n_ff_shared) = if cfg.n_shared > 0 && g.has_tensor(&sh_g_name) {
+                        let sg = load_w(&g, &s, &sh_g_name)?;
+                        let ns = sg.n_out;
+                        max_n_dense_or_sh = max_n_dense_or_sh.max(ns);
+                        (
+                            Some(SharedW {
+                                gate: sg,
+                                up: load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?,
+                                down: load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?,
+                            }),
+                            ns,
+                        )
+                    } else {
+                        (None, 0)
+                    };
+                    let bias_name = format!("{p}.exp_probs_b.bias");
+                    let bias = if g.has_tensor(&bias_name) {
+                        load_vec(&g, &s, &bias_name)?
+                    } else {
+                        alloc_f(&s, cfg.n_experts)?
+                    };
+                    FfnW::Moe {
+                        router: load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?,
+                        bias,
+                        experts: MoeExperts::Pending,
+                        shared,
+                        n_ff,
+                        n_ff_shared,
+                    }
+                };
+
+                layers.push(LayerW {
+                    attn_norm: load_vec(&g, &s, &format!("{p}.attn_norm.weight"))?,
+                    hc_attn: hc_of("attn")?,
+                    mixer,
+                    ffn_norm: load_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?,
+                    hc_ffn: hc_of("ffn")?,
+                    ffn,
+                });
+            }
+
+            // Allocate paged MLA latent KV pools (1 per MLA layer).
+            let mut mla_pools = Vec::with_capacity(cfg.n_mla_layers());
+            for _ in 0..cfg.n_mla_layers() {
+                mla_pools.push(MlaPool::new(&s, n_kv_blocks, block_size, cfg.mla.row())?);
+            }
+
+            // ---- Canonical dense repack (TLLM-INT8 / W4 / Compact-U8 / W8) ----
+            if let Some(c) = &canon {
+                let mut net_extra = 0usize;
+                let mut peak_one = 0usize;
+                let _ = for_each_dense_mut(&mut layers, lm.as_mut(), |qw| {
+                    if qw.n_out >= 64 && qw.ty != GgmlType::FP8E4M3 {
+                        let est = canon_repack_bytes(qw);
+                        if est > 0 {
+                            net_extra = net_extra.saturating_add(est.saturating_sub(qw.bytes.len()));
+                            peak_one = peak_one.max(est);
+                        }
+                    }
+                    Ok(())
+                });
+                let extra = net_extra.saturating_add(peak_one);
+                let fits = peak_one > 0
+                    && s.context()
+                        .mem_get_info()
+                        .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(2u64 << 30));
+                if fits {
+                    let mut n_rep = 0usize;
+                    let tr = std::time::Instant::now();
+                    for_each_dense_mut(&mut layers, lm.as_mut(), |qw| {
+                        if qw.n_out >= 64
+                            && qw.n_in.is_multiple_of(32)
+                            && qw.ty != GgmlType::FP8E4M3
+                            && c.repack(&s, qw)?
+                        {
+                            n_rep += 1;
+                        }
+                        Ok(())
+                    })?;
+                    if n_rep > 0 {
+                        s.synchronize()?;
+                        tracing::info!(
+                            rank = gi,
+                            repacked = n_rep,
+                            ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
+                            "glm5: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
+                        );
+                    }
+                }
+            }
+
+            // ---- Block-FP8 (`TLLM-FP8`) dense repack (only when FP8E4M3 tensors exist) ----
+            let mut fp8_n = 0usize;
+            let mut fp8_extra = 0u64;
+            let mut fp8_peak = 0u64;
+            let mut fp8_max_in = 0usize;
+            for_each_dense_mut(&mut layers, lm.as_mut(), |qw| {
+                if qw.ty == GgmlType::FP8E4M3 && crate::w4_marlin::Fp8Kernels::can_dispatch(qw.n_in, qw.n_out) {
+                    let packed = crate::w4_marlin::Fp8Kernels::packed_bytes(qw.n_in, qw.n_out) as u64;
+                    fp8_extra = fp8_extra.saturating_add(packed.saturating_sub(qw.bytes.len() as u64));
+                    fp8_peak = fp8_peak.max(packed);
+                    fp8_max_in = fp8_max_in.max(qw.n_in);
+                    fp8_n += 1;
+                }
+                Ok(())
+            })?;
+            let fp8 = if fp8_n > 0 {
+                match crate::w4_marlin::Fp8Kernels::load(s.context()) {
+                    Ok(Some(k)) => Some(k),
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::warn!("glm5: Fp8Kernels PTX failed to load ({e}); using fallback FP8 kernels");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut fp8_weights: HashMap<u64, CudaSlice<u8>> = HashMap::new();
+            let mut fp8_scratch = None;
+            if let Some(fp8k) = &fp8 {
+                let sc_bytes =
+                    (max_rows.saturating_mul(fp8_max_in) + max_rows.saturating_mul(std::mem::size_of::<f32>())) as u64;
+                let free = s.context().mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                let need = fp8_peak.saturating_add(fp8_extra).saturating_add(sc_bytes).saturating_add(256u64 << 20);
+                if free > need {
+                    let tr = std::time::Instant::now();
+                    let mut n_rep = 0usize;
+                    for_each_dense_mut(&mut layers, lm.as_mut(), |qw| {
+                        if qw.ty == GgmlType::FP8E4M3 && crate::w4_marlin::Fp8Kernels::can_dispatch(qw.n_in, qw.n_out) {
+                            let packed = crate::w4_marlin::Fp8Kernels::packed_bytes(qw.n_in, qw.n_out);
+                            let mut q = s.alloc_zeros::<u8>(packed)?;
+                            fp8k.repack_e4m3(&s, &mut q, &qw.bytes, qw.n_in, qw.n_out)?;
+                            s.synchronize()?;
+                            let stub = s.alloc_zeros::<u8>(16)?;
+                            let key = stub.device_ptr(&s).0;
+                            qw.bytes = stub;
+                            fp8_weights.insert(key, q);
+                            n_rep += 1;
+                        }
+                        Ok(())
+                    })?;
+                    if n_rep > 0 {
+                        fp8_scratch =
+                            Some((s.alloc_zeros::<u8>(max_rows * fp8_max_in)?, s.alloc_zeros::<f32>(max_rows)?));
+                        tracing::info!(
+                            rank = gi,
+                            repacked = n_rep,
+                            native_fp8_mma = fp8k.is_native_fp8_mma(),
+                            ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
+                            "glm5: TLLM-FP8 dense repack complete"
+                        );
+                    }
+                }
+            }
+
+            // ---- Routed MoE experts: automatic Resident ↔ Tiered (zero env vars required) ----
+            let n_local = e_hi - e_lo;
+            let free = s.context().mem_get_info()?.0 as u64;
+            let reserve =
+                std::env::var("TLLM_GLM5_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2048) << 20;
+            let tiered_reserve =
+                std::env::var("TLLM_GLM5_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512)
+                    << 20;
+            let tiered_slots_override =
+                std::env::var("TLLM_GLM5_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
+            let scratch_est_bytes = estimate_glm5_scratch_bytes(
+                &cfg,
+                max_qa,
+                max_n_ff,
+                max_n_dense_or_sh,
+                max_rows,
+                score_cap,
+                table_stride,
+            );
+            let effective_reserve =
+                reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
+            let mut budget = match std::env::var("TLLM_GLM5_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+                Some(mb) => mb << 20,
+                None => free.saturating_sub(effective_reserve),
+            };
+
+            let mut peak_per_raw = 0usize;
+            let mut layer_i8_need = vec![0u64; cfg.n_layers];
+            let mut layer_i8_slot_bytes = vec![0u64; cfg.n_layers];
+            for il in 0..cfg.n_layers {
+                if !matches!(layers[il].ffn, FfnW::Moe { .. }) {
+                    continue;
+                }
+                let p = format!("blk.{il}");
+                let g_t = g.tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+                let u_t = g.tensor(&format!("{p}.ffn_up_exps.weight"))?;
+                let d_t = g.tensor(&format!("{p}.ffn_down_exps.weight"))?;
+                let n_ff = d_t.dims[0] as usize;
+                peak_per_raw = peak_per_raw
+                    .max(g_t.ty.bytes_for((n * n_ff) as u64))
+                    .max(u_t.ty.bytes_for((n * n_ff) as u64))
+                    .max(d_t.ty.bytes_for((n_ff * n) as u64));
+                let can_i8 = canon.is_some()
+                    && i8moe.is_some()
+                    && cfg.n_experts <= 512
+                    && supports_i8_moe(g_t.ty, n)
+                    && supports_i8_moe(u_t.ty, n)
+                    && supports_i8_moe(d_t.ty, n_ff);
+                if can_i8 {
+                    let bg = i8_expert_bytes(g_t.ty, n, n_ff, n_local);
+                    let bu = i8_expert_bytes(u_t.ty, n, n_ff, n_local);
+                    let bd = i8_expert_bytes(d_t.ty, n_ff, n, n_local);
+                    layer_i8_need[il] = (bg + bu + bd + 3 * 3 * cfg.n_experts * std::mem::size_of::<u64>()) as u64;
+                    layer_i8_slot_bytes[il] = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, n, n_ff)
+                        + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, n, n_ff)
+                        + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, n_ff, n))
+                        as u64;
+                }
+            }
+            let total_i8_need: u64 = layer_i8_need.iter().sum();
+            let min_tiered_slots = cfg.top_k.clamp(1, n_local) as u64;
+            let mut repack_tmp =
+                if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
+                    Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
+                } else {
+                    None
+                };
+
+            let t0_exp = std::time::Instant::now();
+            let mut n_res_unified = 0usize;
+            let mut n_tiered = 0usize;
+            let mut n_res_raw = 0usize;
+            let mut tiered_logged = false;
+
+            for il in 0..cfg.n_layers {
+                if !matches!(layers[il].ffn, FfnW::Moe { .. }) {
+                    continue;
+                }
+                let p = format!("blk.{il}");
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let need_i8 = layer_i8_need[il];
+                let experts = if need_i8 > 0 {
+                    let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
+                    let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
+                    let rem_min_tiered = if total_i8_need > budget {
+                        layer_i8_slot_bytes[il + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+                    } else {
+                        0
+                    };
+                    if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
+                        budget -= need_i8;
+                        let u_gate = load_resident_i8_matrix(&g, &s, &can.k, &g_name, e_lo, e_hi, tmp)?;
+                        let u_up = load_resident_i8_matrix(&g, &s, &can.k, &u_name, e_lo, e_hi, tmp)?;
+                        let u_down = load_resident_i8_matrix(&g, &s, &can.k, &d_name, e_lo, e_hi, tmp)?;
+                        let tracker = SlotTracker::new(cfg.n_experts, 0, TieredSlotPolicy::default());
+                        let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                        n_res_unified += 1;
+                        MoeExperts::ResidentUnified(um)
+                    } else {
+                        // Once a layer enters Tiered, set budget = 0 so smaller tail layers cannot
+                        // steal from the tiered slot pool, and count ALL remaining `b > 0` layers.
+                        budget = 0;
+                        let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0).count();
+                        let g_t = g.tensor(&g_name)?;
+                        let u_t = g.tensor(&u_name)?;
+                        let d_t = g.tensor(&d_name)?;
+                        let n_ff = d_t.dims[0] as usize;
+                        let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, n, n_ff)
+                            + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, n, n_ff)
+                            + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(d_t.ty, n_ff, n))
+                            as u64;
+                        let ptr_table_bytes =
+                            (3 * cfg.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                        let headroom = tiered_reserve
+                            .saturating_add(scratch_est_bytes)
+                            .saturating_add(ptr_table_bytes)
+                            .saturating_add(slot_bytes);
+                        let cur_free = s.context().mem_get_info()?.0 as u64;
+                        ensure!(
+                            cur_free > headroom.saturating_add(slot_bytes),
+                            "glm5: rank {gi} layer {il} tiered experts need >= {:.1} MiB for 1 VRAM slot + \
+                             {:.1} MiB headroom, only {:.1} MiB free",
+                            slot_bytes as f64 / (1u64 << 20) as f64,
+                            headroom as f64 / (1u64 << 20) as f64,
+                            cur_free as f64 / (1u64 << 20) as f64
+                        );
+                        let pool_budget = cur_free.saturating_sub(headroom).saturating_sub(slot_bytes);
+                        let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                        let n_slots = match tiered_slots_override {
+                            Some(ov) => ov.clamp(1, n_local),
+                            None => {
+                                ((per_layer_budget / slot_bytes.max(1)).saturating_sub(1) as usize).clamp(1, n_local)
+                            }
+                        };
+                        if !tiered_logged {
+                            tiered_logged = true;
+                            tracing::info!(
+                                rank = gi,
+                                first_layer = il,
+                                rem_tiered,
+                                n_slots,
+                                top_k = cfg.top_k,
+                                slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                "glm5: automatic Tiered fallback (zero-copy sharded PinnedPlane + bounded VRAM slots)"
+                            );
+                        }
+                        let (u_gate, gate_ty) =
+                            load_tiered_i8_matrix(&g, s.context(), &s, &can.k, &g_name, e_lo, e_hi, n_slots, tmp)?;
+                        let (u_up, up_ty) =
+                            load_tiered_i8_matrix(&g, s.context(), &s, &can.k, &u_name, e_lo, e_hi, n_slots, tmp)?;
+                        let (u_down, down_ty) =
+                            load_tiered_i8_matrix(&g, s.context(), &s, &can.k, &d_name, e_lo, e_hi, n_slots, tmp)?;
+                        let tracker = SlotTracker::new(cfg.n_experts, n_slots, TieredSlotPolicy::default());
+                        let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                        n_tiered += 1;
+                        MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
+                    }
+                } else {
+                    let need_raw = (expert_slice_bytes(&g, &g_name, e_lo, e_hi)?
+                        + expert_slice_bytes(&g, &u_name, e_lo, e_hi)?
+                        + expert_slice_bytes(&g, &d_name, e_lo, e_hi)?
+                        + 3 * cfg.n_experts * std::mem::size_of::<u64>()) as u64;
+                    budget = budget.saturating_sub(need_raw);
+                    n_res_raw += 1;
+                    MoeExperts::ResidentRaw {
+                        gate: load_experts(&g, &s, &g_name, e_lo, e_hi)?,
+                        up: load_experts(&g, &s, &u_name, e_lo, e_hi)?,
+                        down: load_experts(&g, &s, &d_name, e_lo, e_hi)?,
+                    }
+                };
+                if let FfnW::Moe { experts: dst, .. } = &mut layers[il].ffn {
+                    *dst = experts;
+                }
+            }
+            drop(repack_tmp);
+            if n_res_unified > 0 || n_tiered > 0 {
+                tracing::info!(
+                    rank = gi,
+                    resident_unified = n_res_unified,
+                    tiered = n_tiered,
+                    raw_fallback = n_res_raw,
+                    ms = format_args!("{:.1}", t0_exp.elapsed().as_secs_f64() * 1e3),
+                    "glm5: UnifiedMoeLayer expert setup complete"
+                );
+            }
+            Ok((
+                DevW {
+                    s,
+                    gk,
+                    canon,
+                    i8moe,
+                    fp8,
+                    fp8_weights,
+                    fp8_scratch: std::cell::RefCell::new(fp8_scratch),
+                    token_embd,
+                    lm,
+                    output_norm,
+                    ones_gate,
+                    layers,
+                    e_lo,
+                    e_hi,
+                },
+                mla_pools,
+                n_res_unified,
+                n_tiered,
+                n_res_raw,
+            ))
+        };
+
+        type RankLoadOut = (DevW, Vec<MlaPool>, usize, usize, usize);
+        let load_rank_ref = &load_rank;
+        let rank_results: Vec<Result<RankLoadOut>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..w).map(|gi| sc.spawn(move || load_rank_ref(gi))).collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(gi, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("glm5: rank {gi} load thread panicked"),
+                })
+                .collect()
+        });
+
+        let mut devs = Vec::with_capacity(w);
+        let mut mla_pools = Vec::with_capacity(w);
+        let mut total_res_unified = 0usize;
+        let mut total_tiered = 0usize;
+        let mut total_res_raw = 0usize;
+        for res in rank_results {
+            let (dev, pools, ru, ti, rr) = res?;
+            total_res_unified += ru;
+            total_tiered += ti;
+            total_res_raw += rr;
+            devs.push(dev);
+            mla_pools.push(pools);
+        }
+
+        let mut scs = Vec::with_capacity(w);
+        let mut ar_ffn = Vec::with_capacity(w);
+        for d in &devs {
+            scs.push(Self::scratch(&d.s, &cfg, &d.layers, max_rows, score_cap, table_stride)?);
+            ar_ffn.push(alloc_f(&d.s, max_rows * n)?);
+        }
+        for d in &devs {
+            d.s.synchronize()?;
+        }
+
+        tracing::info!(
+            "glm5: loaded on {w} GPU(s) in {:.1}s ({}L [{} KDA + {} DSA MLA], {} dense + {} MoE, {} experts top-{}+{}; \
+             MoE: {total_res_unified} resident-unified, {total_tiered} tiered, {total_res_raw} raw-fallback)",
+            t0.elapsed().as_secs_f32(),
+            cfg.n_layers,
+            cfg.n_kda_layers(),
+            cfg.n_mla_layers(),
+            cfg.n_dense_layers(),
+            cfg.n_moe_layers(),
+            cfg.n_experts,
+            cfg.top_k,
+            cfg.n_shared,
+        );
+
+        let idx_freqs = rope_freqs(cfg.mla.qk_rope.min(cfg.idx_dim.max(cfg.mla.qk_rope)), cfg.rope_theta);
+        Ok(Self {
+            cfg,
+            tp,
+            devs,
+            mla_pools,
+            scs,
+            ar_ffn,
+            alloc: BlockAllocator::new(n_kv_blocks),
+            seqs: HashMap::new(),
+            idx_freqs,
+            max_rows,
+            max_context,
+            block_size,
+            table_stride,
+            score_cap,
+            prof: std::env::var_os("TLLM_GLM5_PROF").is_some(),
+        })
+    }
+
+    fn scratch(
+        s: &Arc<CudaStream>,
+        c: &Glm5Config,
+        layers: &[LayerW],
+        r: usize,
+        score_cap: usize,
+        table_stride: usize,
+    ) -> Result<Scratch> {
+        let n = c.hidden;
+        let hc = c.hc;
+        let di = c.d_inner();
+        let mla = &c.mla;
+        let tk = c.top_k;
+        let max_qa = layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                MixerW::Mla(m) => match &m.q {
+                    QProj::Lora { a, .. } => Some(a.n_out),
+                    QProj::Plain(_) => None,
+                },
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let max_n_ff = layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                FfnW::Moe { n_ff, .. } => Some(*n_ff),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let max_n_dense_or_sh = layers
+            .iter()
+            .map(|l| match &l.ffn {
+                FfnW::Dense { gate, .. } => gate.n_out,
+                FfnW::Moe { n_ff_shared, .. } => *n_ff_shared,
+            })
+            .max()
+            .unwrap_or(1);
+        let has_i8_moe = layers.iter().any(|l| {
+            matches!(l.ffn, FfnW::Moe { experts: MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }, .. })
+        });
+        let idx_h = c.idx_heads.max(1);
+        let idx_d = c.idx_dim.max(1);
+        let idx_tk = c.idx_top_k.max(1);
+        let half = mla.qk_rope / 2;
+        let max_tiles = r * tk / 64 + c.n_experts + 1;
+
+        let act = |elems: usize| alloc_b(s, elems.div_ceil(32) * 40 + 64);
+        let f = |elems: usize| alloc_f(s, elems);
+        let u = |elems: usize| alloc_u(s, elems);
+
+        Ok(Scratch {
+            ids_in: u(r)?,
+            x: f(r * n)?,
+            res: [f(r * hc * n)?, f(r * hc * n)?],
+            flat: f(r * hc * n)?,
+            mixraw: f(r * 24)?,
+            mix_a: f(r * 24)?,
+            mix_f: [f(r * 24)?, f(r * 24)?],
+            cur: f(r * n)?,
+            curn: f(r * n)?,
+            kq: f(r * di)?,
+            kk: f(r * di)?,
+            kv: f(r * di)?,
+            kf: f(r * di)?,
+            kg: f(r * di)?,
+            beta: f(r * c.n_heads)?,
+            conv_out: f(r * 3 * di)?,
+            kdec: f(r * di)?,
+            scan_out: f(r * di)?,
+            seg_row0: u(1)?,
+            seg_len: u(1)?,
+            st_conv: alloc_u64(s, c.n_kda_layers().max(1))?,
+            st_s: alloc_u64(s, c.n_kda_layers().max(1))?,
+            qa: f(r * max_qa)?,
+            q: f(r * mla.n_heads * mla.q_head())?,
+            kva: f(r * mla.row())?,
+            gate: f(r * mla.n_heads)?,
+            qv: f(r * mla.n_heads * mla.row())?,
+            ctx: f(r * mla.n_heads * mla.kv_lora)?,
+            vbo: f(r * mla.n_heads * mla.v_dim)?,
+            rope: f(r * mla.qk_rope)?,
+            row_seg: u(r)?,
+            row_pos: u(r)?,
+            tables: u(table_stride.max(1))?,
+            idx_q: f(r * idx_h * idx_d)?,
+            idx_k: f(r * idx_d)?,
+            idx_w: f(r * idx_h)?,
+            idx_cos: f(r * half.max(1))?,
+            idx_sin: f(r * half.max(1))?,
+            idx_scores: f(r * score_cap.max(1))?,
+            idx_sel: u(r * idx_tk)?,
+            idx_cnt: u(r)?,
+            mix_out: f(r * n)?,
+            dense_g: f(r * max_n_dense_or_sh)?,
+            dense_u: f(r * max_n_dense_or_sh)?,
+            dense_m: f(r * max_n_dense_or_sh)?,
+            logits_r: f(r * c.n_experts)?,
+            ids: u(r * tk)?,
+            wts: f(r * tk)?,
+            mid: f(r * tk * max_n_ff)?,
+            pair_out: f(r * tk * n)?,
+            order: u(r * tk)?,
+            tiles: u(3 * max_tiles)?,
+            ntiles: u(1)?,
+            i8_tiles: if has_i8_moe { Some(u((c.n_experts + (r * tk).div_ceil(16) + 1) * 4)?) } else { None },
+            i8_up: if has_i8_moe { Some(f(r * tk * max_n_ff)?) } else { None },
+            a_xn: act(r * n)?,
+            a_di: act(r * di.max(mla.n_heads * mla.v_dim))?,
+            a_qa: act(r * max_qa)?,
+            a_mid: act(r * tk * max_n_ff)?,
+            a_dense: act(r * max_n_dense_or_sh)?,
+            head: f(r * n)?,
+            headn: f(r * n)?,
+            logits: f(r * c.vocab)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution Context
+// ---------------------------------------------------------------------------------------------
+
+struct Ctx<'a> {
+    c: &'a Glm5Config,
+    d: &'a DevW,
+    k: &'a Kernels,
+    start: usize,
+    rows: usize,
+    table_stride: usize,
+    score_cap: usize,
+}
+
+impl Ctx<'_> {
+    #[inline]
+    fn s(&self) -> &Arc<CudaStream> {
+        &self.d.s
+    }
+
+    #[inline]
+    fn pre(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize, rows: usize) -> Result<bool> {
+        if rows == 1 && n.is_multiple_of(32) {
+            self.k.quantize_act_q8(a, x, (n / 32) as u32)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    fn mm(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        act: &CudaSlice<u8>,
+        ok: bool,
+        rows: usize,
+    ) -> Result<()> {
+        if w.ty == GgmlType::FP8E4M3 {
+            if let Some(fp8k) = &self.d.fp8 {
+                let key = w.bytes.device_ptr(self.s()).0;
+                if let Some(q) = self.d.fp8_weights.get(&key) {
+                    let mut sc_guard = self.d.fp8_scratch.borrow_mut();
+                    if let Some((act_fp8, act_scale)) = sc_guard.as_mut() {
+                        if fp8k.try_matmul_f32(self.s(), y, x, q, None, act_fp8, act_scale, rows, w.n_in, w.n_out)? {
+                            if w.out_scale != 1.0 {
+                                self.k.scale(y, w.out_scale, (rows * w.n_out) as u32)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let a = if ok && w.n_in.is_multiple_of(32) { Some(act) } else { None };
+        if let Some(c) = &self.d.canon {
+            if c.try_matmul(self.k, w, y, x, a, rows as u32)? {
+                return Ok(());
+            }
+        }
+        w.matmul(self.k, y, x, a, rows as u32)
+    }
+
+    fn rms_nw(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, dim: usize, rows: usize) -> Result<()> {
+        let (dim32, eps) = (dim as u32, self.c.eps);
+        let mut lb = self.s().launch_builder(&self.d.gk.rms_nw);
+        lb.arg(out).arg(x).arg(&dim32).arg(&eps);
+        // SAFETY: `rows` rows of `dim` floats in both buffers; one block per row.
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        Ok(())
+    }
+
+    fn hc_pre(
+        &self,
+        out: &mut CudaSlice<f32>,
+        res: &CudaSlice<f32>,
+        mix: Option<&CudaSlice<f32>>,
+        rows: usize,
+        row0: usize,
+    ) -> Result<()> {
+        let n = self.c.hidden as u32;
+        let row0 = row0 as u32;
+        let null = 0u64;
+        let mut lb = self.s().launch_builder(&self.d.gk.hc_pre);
+        lb.arg(out).arg(res);
+        match mix {
+            Some(m) => lb.arg(m),
+            None => lb.arg(&null),
+        };
+        lb.arg(&n).arg(&row0);
+        // SAFETY: `res` / `mix` hold rows `row0 .. row0 + rows`.
+        unsafe { lb.launch(cfg1((n.div_ceil(256), rows as u32), 256)) }?;
+        Ok(())
+    }
+
+    fn hc_mix(
+        &self,
+        flat: &mut CudaSlice<f32>,
+        mixraw: &mut CudaSlice<f32>,
+        mix: &mut CudaSlice<f32>,
+        hc: &HcDev,
+        res: &CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<()> {
+        let hc_dim = self.c.hc * self.c.hidden;
+        self.rms_nw(flat, res, hc_dim, rows)?;
+        hc.fn_w.matmul(self.k, mixraw, flat, None, rows as u32)?;
+        let (r, it, eps) = (rows as u32, self.c.sinkhorn as u32, self.c.hc_eps);
+        let mut lb = self.s().launch_builder(&self.d.gk.hc_split);
+        lb.arg(mix).arg(&*mixraw).arg(&hc.hcw).arg(&r).arg(&it).arg(&eps);
+        // SAFETY: one thread per row; buffers hold `rows * 24` floats.
+        unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
+        Ok(())
+    }
+
+    fn hc_post(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        residual: &CudaSlice<f32>,
+        mix: &CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<()> {
+        let n = self.c.hidden as u32;
+        let mut lb = self.s().launch_builder(&self.d.gk.hc_post);
+        lb.arg(out).arg(x).arg(residual).arg(mix).arg(&n);
+        // SAFETY: `out` / `residual` hold `rows * 4 * n`, `x` `rows * n`, `mix` `rows * 24` floats.
+        unsafe { lb.launch(cfg1((n.div_ceil(256), rows as u32), 256)) }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope(
+        &self,
+        x: &mut CudaSlice<f32>,
+        cos: &CudaSlice<f32>,
+        sin: &CudaSlice<f32>,
+        stride: usize,
+        off: usize,
+        nvec: usize,
+        rope_dim: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let half = (rope_dim / 2) as u32;
+        let total = (rows * nvec) as u32 * half;
+        if total == 0 {
+            return Ok(());
+        }
+        let (stride, off, nvec) = (stride as u32, off as u32, nvec as u32);
+        let mut lb = self.s().launch_builder(&self.d.gk.rope);
+        lb.arg(x).arg(cos).arg(sin).arg(&stride).arg(&off).arg(&nvec).arg(&half).arg(&total);
+        // SAFETY: one thread per rotated pair; `x` holds `rows * nvec` strided vectors, tables `rows * half`.
+        unsafe { lb.launch(cfg1((total.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    fn swiglu(
+        &self,
+        out: &mut CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        n: usize,
+        limit: f32,
+    ) -> Result<()> {
+        let n32 = n as u32;
+        let mut lb = self.s().launch_builder(&self.d.gk.swiglu);
+        lb.arg(out).arg(gate).arg(up).arg(&n32).arg(&limit);
+        // SAFETY: buffers hold `n` floats.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    fn swiglu_inplace(&self, out_gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>, n: usize, limit: f32) -> Result<()> {
+        let g_ptr = out_gate.device_ptr(self.s()).0;
+        let n32 = n as u32;
+        let mut lb = self.s().launch_builder(&self.d.gk.swiglu);
+        lb.arg(out_gate).arg(&g_ptr).arg(up).arg(&n32).arg(&limit);
+        // SAFETY: `ling_swiglu_f32` is strictly elementwise, so aliasing `out` and `gate` is race-free.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    fn run_kda(&self, sc: &mut Scratch, w: &KdaW, ki: usize, ok_xn: bool) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let di = c.d_inner();
+        self.mm(&w.q, &mut sc.kq, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&w.k, &mut sc.kk, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&w.v, &mut sc.kv, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&w.f_a, &mut sc.kf, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&w.g_a, &mut sc.kg, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&w.beta, &mut sc.beta, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        let (div, dc, nh) = (di as u32, c.d_conv as u32, c.n_heads as u32);
+        let st_conv = sc.st_conv.slice(ki..ki + 1);
+        let st_s = sc.st_s.slice(ki..ki + 1);
+        {
+            let mut lb = self.s().launch_builder(&self.d.gk.kda_conv);
+            lb.arg(&mut sc.conv_out).arg(&sc.kq).arg(&sc.kk).arg(&sc.kv).arg(&div).arg(&w.conv).arg(&st_conv);
+            lb.arg(&sc.seg_row0).arg(&sc.seg_len).arg(&div).arg(&dc);
+            // SAFETY: buffers sized for `rows`; one state pointer for this segment.
+            unsafe { lb.launch(cfg1(((3 * div).div_ceil(128), 1), 128)) }?;
+        }
+        {
+            let mut lb = self.s().launch_builder(&self.d.gk.kda_prep);
+            lb.arg(&mut sc.conv_out).arg(&mut sc.kdec).arg(&sc.kf).arg(&w.a).arg(&w.dt_b).arg(&div).arg(&div);
+            lb.arg(&c.lower_bound).arg(&c.eps);
+            // SAFETY: one block per (head, row).
+            unsafe { lb.launch(cfg1((nh, rows as u32), 128)) }?;
+        }
+        {
+            let mut lb = self.s().launch_builder(&self.d.gk.kda_scan);
+            lb.arg(&mut sc.scan_out).arg(&sc.conv_out).arg(&sc.kdec).arg(&sc.beta).arg(&st_s);
+            lb.arg(&sc.seg_row0).arg(&sc.seg_len).arg(&nh);
+            // SAFETY: 4 warps x 8 value rows per block.
+            unsafe { lb.launch(cfg1((nh * 4, 1), 128)) }?;
+        }
+        {
+            let mut lb = self.s().launch_builder(&self.d.gk.kda_post);
+            lb.arg(&mut sc.scan_out).arg(&sc.kg).arg(&w.o_norm).arg(&div).arg(&div).arg(&c.eps);
+            // SAFETY: one block per (head, row).
+            unsafe { lb.launch(cfg1((nh, rows as u32), 128)) }?;
+        }
+        let ok_di = self.pre(&mut sc.a_di, &sc.scan_out, di, rows)?;
+        self.mm(&w.out, &mut sc.mix_out, &sc.scan_out, &sc.a_di, ok_di, rows)
+    }
+
+    fn run_mla(
+        &self,
+        sc: &mut Scratch,
+        w: &MlaW,
+        pool: &mut MlaPool,
+        idx_cache: &mut CudaSlice<f32>,
+        ok_xn: bool,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let m = &c.mla;
+        match &w.q {
+            QProj::Plain(wq) => self.mm(wq, &mut sc.q, &sc.curn, &sc.a_xn, ok_xn, rows)?,
+            QProj::Lora { a, norm, b } => {
+                self.mm(a, &mut sc.qa, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                self.k.rms_norm_inplace(&mut sc.qa, norm, c.eps, rows as u32, c.q_lora as u32)?;
+                let ok_qa = self.pre(&mut sc.a_qa, &sc.qa, c.q_lora, rows)?;
+                self.mm(b, &mut sc.q, &sc.qa, &sc.a_qa, ok_qa, rows)?;
+            }
+        }
+        self.mm(&w.kv_a, &mut sc.kva, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        let gate_ref = if let Some(gw) = &w.gate {
+            self.mm(gw, &mut sc.gate, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            &sc.gate
+        } else {
+            &self.d.ones_gate
+        };
+
+        // Lightning Indexer (`indexer.attn_q_b`, `indexer.attn_k`, `indexer.proj`) using `dsv4_idx_score_f32`
+        // + `dsv4_topk_f32` when weights are present.
+        if let Some(ix) = &w.indexer {
+            let id = c.idx_dim;
+            let ih = c.idx_heads;
+            let rd = m.qk_rope.min(id);
+            let ok_qa = match &w.q {
+                QProj::Lora { .. } => self.pre(&mut sc.a_qa, &sc.qa, c.q_lora, rows)?,
+                QProj::Plain(_) => ok_xn,
+            };
+            let (q_in, q_act, q_ok) = match &w.q {
+                QProj::Lora { .. } => (&sc.qa, &sc.a_qa, ok_qa),
+                QProj::Plain(_) => (&sc.curn, &sc.a_xn, ok_xn),
+            };
+            self.mm(&ix.q_b, &mut sc.idx_q, q_in, q_act, q_ok, rows)?;
+            self.mm(&ix.k, &mut sc.idx_k, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            self.mm(&ix.proj, &mut sc.idx_w, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+            if let Some(kn) = &ix.k_norm {
+                self.k.rms_norm_inplace(&mut sc.idx_k, kn, c.eps, rows as u32, id as u32)?;
+            }
+            self.rope(&mut sc.idx_q, &sc.idx_cos, &sc.idx_sin, id, id - rd, ih, rd, rows)?;
+            self.rope(&mut sc.idx_k, &sc.idx_cos, &sc.idx_sin, id, id - rd, 1, rd, rows)?;
+            {
+                let (kvw, off, width, start) = (id as u32, 0u32, id as u32, self.start as u32);
+                let mut lb = self.s().launch_builder(&self.d.gk.cache_store);
+                lb.arg(&mut *idx_cache).arg(&sc.idx_k).arg(&kvw).arg(&off).arg(&width).arg(&start);
+                // SAFETY: `idx_cache` holds `>= start + rows` rows of `idx_dim` floats.
+                unsafe { lb.launch(cfg1((width.div_ceil(256), rows as u32), 256)) }?;
+            }
+            if c.idx_top_k > 0 {
+                let max_vis = self.start + rows;
+                let wscale = 1.0 / ((id * ih) as f32).sqrt();
+                let (scs, kvw, oik, ratio32) = (self.score_cap as u32, id as u32, 0u32, 1u32);
+                let (ih32, id32, start) = (ih as u32, id as u32, self.start as u32);
+                {
+                    let mut lb = self.s().launch_builder(&self.d.gk.idx_score);
+                    lb.arg(&mut sc.idx_scores).arg(&sc.idx_q).arg(&sc.idx_w).arg(&*idx_cache);
+                    lb.arg(&scs).arg(&kvw).arg(&oik).arg(&ratio32).arg(&ih32).arg(&id32).arg(&start).arg(&wscale);
+                    let block = 32 * ih32.div_ceil(32);
+                    // SAFETY: `idx_scores` holds `rows * score_cap`; `max_vis <= score_cap`.
+                    unsafe {
+                        lb.launch(LaunchConfig {
+                            grid_dim: ((max_vis as u32).div_ceil(8).max(1), rows as u32, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }?;
+                }
+                let tk32 = c.idx_top_k as u32;
+                let mut lb = self.s().launch_builder(&self.d.gk.topk);
+                lb.arg(&mut sc.idx_sel).arg(&mut sc.idx_cnt).arg(&sc.idx_scores).arg(&scs).arg(&tk32);
+                lb.arg(&start).arg(&ratio32).arg(&tk32);
+                // SAFETY: one block per row; `idx_sel` holds `rows * idx_top_k` indices.
+                unsafe { lb.launch(cfg1((rows as u32, 1), 1024)) }?;
+            }
+        }
+
+        // NOTE: Shared `mla_attn_f32` / `mla_attn2_f32` attends over the paged latent KV pool densely;
+        // sparse gather using `idx_sel`/`idx_cnt` requires a dedicated `mla_attn_sparse_f32` kernel.
+        let step = MlaStep {
+            rows,
+            rope: &sc.rope,
+            row_seg: &sc.row_seg,
+            row_pos: &sc.row_pos,
+            tables: &sc.tables,
+            table_stride: self.table_stride,
+        };
+        self.d.gk.mla.store(self.s(), m, pool, &step, &sc.kva, m.row(), &w.proj.kv_norm, c.eps)?;
+        let scale = 1.0 / (m.q_head() as f32).sqrt();
+        self.d.gk.mla.attend(self.s(), m, pool, &step, &w.proj, &sc.q, &mut sc.qv, &mut sc.ctx, scale)?;
+        self.d.gk.mla.expand_v(self.s(), m, rows, &w.proj, &sc.ctx, gate_ref, &mut sc.vbo)?;
+        let di = m.n_heads * m.v_dim;
+        let ok_di = self.pre(&mut sc.a_di, &sc.vbo, di, rows)?;
+        self.mm(&w.out, &mut sc.mix_out, &sc.vbo, &sc.a_di, ok_di, rows)
+    }
+
+    fn q8_experts(&self, n_ff: usize, gate: &Experts, up: &Experts, down: &Experts) -> bool {
+        self.c.hidden.is_multiple_of(256)
+            && n_ff.is_multiple_of(256)
+            && [gate.ty, up.ty, down.ty]
+                .iter()
+                .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
+    }
+
+    fn run_unified_resident_moe(
+        &self,
+        sc: &mut Scratch,
+        n_ff: usize,
+        um: &UnifiedMoeLayer,
+        out: &mut CudaSlice<f32>,
+        limit: f32,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let i8m = self.d.i8moe.as_ref().context("glm5 resident unified MoE requires I8MoeKernels")?;
+        let i8_tiles = sc.i8_tiles.as_mut().context("glm5 resident unified MoE missing i8_tiles scratch")?;
+        let i8_up = sc.i8_up.as_mut().context("glm5 resident unified MoE missing i8_up scratch")?;
+        let gate = um.gate.as_ref().context("glm5 unified MoE missing gate matrix")?;
+        let n_pairs = rows * c.top_k;
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        let max_tiles = if rows == 1 {
+            0
+        } else {
+            i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+        };
+        gate.launch(
+            i8m,
+            self.s(),
+            rows,
+            &mut sc.mid,
+            &sc.a_xn,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        um.up.launch(
+            i8m,
+            self.s(),
+            rows,
+            i8_up,
+            &sc.a_xn,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            max_tiles,
+            false,
+            false,
+        )?;
+        self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        um.down.launch(
+            i8m,
+            self.s(),
+            rows,
+            out,
+            &sc.a_mid,
+            &sc.ids,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            Some(&sc.wts),
+            c.top_k,
+            max_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn run_unified_tiered_moe(
+        &self,
+        sc: &mut Scratch,
+        n_ff: usize,
+        unified: &std::cell::RefCell<UnifiedMoeLayer>,
+        out: &mut CudaSlice<f32>,
+        limit: f32,
+        ids_host: Option<&[u32]>,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let i8m = self.d.i8moe.as_ref().context("glm5 tiered MoE requires I8MoeKernels")?;
+        let n_pairs = rows * c.top_k;
+        let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        let owned_ids;
+        let ids_u32: &[u32] = match ids_host {
+            Some(s) => s,
+            None => {
+                self.s().synchronize()?;
+                owned_ids = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+                &owned_ids
+            }
+        };
+        let active_eids: Vec<usize> =
+            ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
+        let mut wts_host: Option<Vec<f32>> = None;
+        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        if active_eids.is_empty() {
+            return Ok(());
+        }
+
+        let mut um = unified.borrow_mut();
+        let mut first_wave = true;
+        um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
+            let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
+            first_wave = false;
+            let i8_tiles = sc.i8_tiles.as_mut().context("glm5 tiered MoE missing i8_tiles scratch")?;
+            let i8_up = sc.i8_up.as_mut().context("glm5 tiered MoE missing i8_up scratch")?;
+            let gate = um_ref.gate.as_ref().context("glm5 tiered MoE missing gate matrix")?;
+            if rows == 1 {
+                if !multi_wave {
+                    gate.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        &mut sc.mid,
+                        &sc.a_xn,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        None,
+                        c.top_k,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    um_ref.up.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        i8_up,
+                        &sc.a_xn,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        None,
+                        c.top_k,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+                    um_ref.down.launch(
+                        i8m,
+                        self.s(),
+                        1,
+                        out,
+                        &sc.a_mid,
+                        &sc.ids,
+                        i8_tiles,
+                        &sc.ntiles,
+                        &sc.order,
+                        Some(&sc.wts),
+                        c.top_k,
+                        0,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    if wts_host.is_none() {
+                        wts_host = Some(self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?);
+                    }
+                    let w_all = wts_host.as_deref().unwrap_or(&[]);
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let mut wave_ids = Vec::with_capacity(n_pairs);
+                    let mut wave_wts = Vec::with_capacity(n_pairs);
+                    for (p, &eid) in ids_u32.iter().enumerate() {
+                        let e = eid as usize;
+                        if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                            wave_ids.push(eid);
+                            wave_wts.push(w_all[p]);
+                        }
+                    }
+                    if !wave_ids.is_empty() {
+                        let wave_k = wave_ids.len();
+                        let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
+                        let wave_wts_dev = self.s().clone_htod(&wave_wts)?;
+                        gate.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            &mut sc.mid,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        um_ref.up.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            i8_up,
+                            &sc.a_xn,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            None,
+                            wave_k,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
+                        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (wave_k * n_ff / 32) as u32)?;
+                        um_ref.down.launch(
+                            i8m,
+                            self.s(),
+                            1,
+                            out,
+                            &sc.a_mid,
+                            &wave_ids_dev,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            Some(&wave_wts_dev),
+                            wave_k,
+                            0,
+                            true,
+                            true,
+                        )?;
+                    }
+                }
+            } else {
+                let max_tiles = if !multi_wave {
+                    i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
+                } else {
+                    let mut in_wave = vec![false; c.n_experts];
+                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                        if e < c.n_experts {
+                            in_wave[e] = true;
+                        }
+                    }
+                    let wave_ids: Vec<u32> = ids_u32
+                        .iter()
+                        .map(|&eid| {
+                            let e = eid as usize;
+                            if (e_lo..e_hi).contains(&e) && in_wave[e] {
+                                eid
+                            } else {
+                                u32::MAX
+                            }
+                        })
+                        .collect();
+                    let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
+                    i8m.sort_pairs(
+                        self.s(),
+                        &mut sc.order,
+                        i8_tiles,
+                        &mut sc.ntiles,
+                        &wave_ids_dev,
+                        c.n_experts,
+                        n_pairs,
+                    )?
+                };
+                gate.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    &mut sc.mid,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                um_ref.up.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    i8_up,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    max_tiles,
+                    false,
+                    false,
+                )?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+                um_ref.down.launch(
+                    i8m,
+                    self.s(),
+                    rows,
+                    out,
+                    &sc.a_mid,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    Some(&sc.wts),
+                    c.top_k,
+                    max_tiles,
+                    true,
+                    true,
+                )?;
+            }
+            if multi_wave {
+                self.s().synchronize()?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ffn(
+        &self,
+        sc: &mut Scratch,
+        ffn: &FfnW,
+        il: usize,
+        out: &mut CudaSlice<f32>,
+        rank0: bool,
+        ok_xn: bool,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        match ffn {
+            FfnW::Dense { gate, up, down } => {
+                if rank0 {
+                    let n_ff = gate.n_out;
+                    let limit = c.clamp_exp.get(il).copied().unwrap_or(0.0);
+                    self.mm(gate, &mut sc.dense_g, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                    self.mm(up, &mut sc.dense_u, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                    self.swiglu(&mut sc.dense_m, &sc.dense_g, &sc.dense_u, rows * n_ff, limit)?;
+                    let ok_m = self.pre(&mut sc.a_dense, &sc.dense_m, n_ff, rows)?;
+                    self.mm(down, out, &sc.dense_m, &sc.a_dense, ok_m, rows)?;
+                } else {
+                    self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+                }
+                Ok(())
+            }
+            FfnW::Moe { router, bias, experts, shared, n_ff, n_ff_shared } => {
+                let (d, nff32, tk, ne) = (c.hidden as u32, *n_ff as u32, c.top_k as u32, c.n_experts as u32);
+                let limit = c.clamp_exp.get(il).copied().unwrap_or(0.0);
+                router.matmul(self.k, &mut sc.logits_r, &sc.curn, None, rows as u32)?;
+
+                let mut ids_host_opt: Option<Vec<u32>> = None;
+                if c.gating_func == 4 {
+                    let (norm, e_lo, e_hi) = (c.norm_weights as u32, self.d.e_lo as u32, self.d.e_hi as u32);
+                    let mut lb = self.s().launch_builder(&self.d.gk.route_sqrt_sp);
+                    lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(bias).arg(&ne).arg(&tk).arg(&norm);
+                    lb.arg(&c.weights_scale).arg(&e_lo).arg(&e_hi);
+                    // SAFETY: one warp per row; `ids` / `wts` hold `rows * top_k`.
+                    unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
+                } else {
+                    // Bounds-safe group-limited sigmoid routing (avoids `ling_route_f32` OOB at `n_exp=288`).
+                    self.s().synchronize()?;
+                    let lg_host = self.s().clone_dtoh(&sc.logits_r.slice(0..rows * c.n_experts))?;
+                    let b_host = self.s().clone_dtoh(&bias.slice(0..c.n_experts))?;
+                    let mut ids_h = Vec::new();
+                    let mut wts_h = Vec::new();
+                    route_sigmoid_host(
+                        &lg_host,
+                        &b_host,
+                        rows,
+                        c.n_experts,
+                        c.top_k,
+                        c.n_groups,
+                        c.groups_used,
+                        c.norm_weights,
+                        c.weights_scale,
+                        self.d.e_lo,
+                        self.d.e_hi,
+                        &mut ids_h,
+                        &mut wts_h,
+                    );
+                    self.s().memcpy_htod(&ids_h, &mut sc.ids.slice_mut(0..rows * c.top_k))?;
+                    self.s().memcpy_htod(&wts_h, &mut sc.wts.slice_mut(0..rows * c.top_k))?;
+                    ids_host_opt = Some(ids_h);
+                }
+
+                match experts {
+                    MoeExperts::Pending => bail!("glm5: MoE layer {il} experts not initialized"),
+                    MoeExperts::ResidentUnified(um) => {
+                        self.run_unified_resident_moe(sc, *n_ff, um, out, limit)?;
+                    }
+                    MoeExperts::Tiered { layer: unified, .. } => {
+                        self.run_unified_tiered_moe(sc, *n_ff, unified, out, limit, ids_host_opt.as_deref())?;
+                    }
+                    MoeExperts::ResidentRaw { gate, up, down } => {
+                        let grouped = self.d.gk.moe_gemm.as_ref().filter(|_| {
+                            rows >= GROUPED_MIN_ROWS && c.hidden.is_multiple_of(64) && n_ff.is_multiple_of(64)
+                        });
+                        if let Some(gemm) = grouped {
+                            let npairs = (rows * c.top_k) as u32;
+                            let max_tiles = npairs / 64 + ne + 1;
+                            {
+                                let mut lb = self.s().launch_builder(&self.d.gk.moe_sched);
+                                lb.arg(&mut sc.order).arg(&mut sc.tiles).arg(&mut sc.ntiles).arg(&sc.ids);
+                                lb.arg(&npairs).arg(&ne);
+                                // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
+                                unsafe { lb.launch(cfg1((1, 1), 512)) }?;
+                            }
+                            {
+                                let (tyg, tyu, mode) = (gate.ty as u32, up.ty as u32, 0u32);
+                                let mut lb = self.s().launch_builder(gemm);
+                                lb.arg(&mut sc.mid).arg(&sc.curn).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles);
+                                lb.arg(&gate.ptrs).arg(&up.ptrs).arg(&d).arg(&nff32).arg(&tk).arg(&tyg).arg(&tyu);
+                                lb.arg(&mode).arg(&limit);
+                                // SAFETY: tile table built above; `mid` holds `npairs * n_ff`.
+                                unsafe { lb.launch(cfg1((nff32.div_ceil(64), max_tiles), 128)) }?;
+                            }
+                            {
+                                let (ty, mode, lim) = (down.ty as u32, 1u32, 0.0f32);
+                                let mut lb = self.s().launch_builder(gemm);
+                                lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles);
+                                lb.arg(&down.ptrs).arg(&down.ptrs).arg(&nff32).arg(&d).arg(&tk).arg(&ty).arg(&ty);
+                                lb.arg(&mode).arg(&lim);
+                                // SAFETY: as above; `pair_out` holds `npairs * hidden`.
+                                unsafe { lb.launch(cfg1((d.div_ceil(64), max_tiles), 128)) }?;
+                            }
+                        } else if self.q8_experts(*n_ff, gate, up, down) {
+                            self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+                            {
+                                let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                                let mut lb = self.s().launch_builder(&self.d.gk.moe_up_q8);
+                                lb.arg(&mut sc.mid).arg(&sc.a_xn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                                lb.arg(&d).arg(&nff32).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                                // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
+                                unsafe { lb.launch(cfg1((nff32.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (rows * c.top_k * *n_ff / 32) as u32)?;
+                            let ty = down.ty as u32;
+                            let mut lb = self.s().launch_builder(&self.d.gk.moe_down_q8);
+                            lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&down.ptrs);
+                            lb.arg(&nff32).arg(&d).arg(&ty);
+                            // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                            unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                        } else {
+                            {
+                                let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                                let mut lb = self.s().launch_builder(&self.d.gk.moe_up);
+                                lb.arg(&mut sc.mid).arg(&sc.curn).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                                lb.arg(&d).arg(&nff32).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                                // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
+                                unsafe { lb.launch(cfg1((nff32.div_ceil(8), rows as u32 * tk), 256)) }?;
+                            }
+                            let ty = down.ty as u32;
+                            let mut lb = self.s().launch_builder(&self.d.gk.moe_down);
+                            lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&down.ptrs);
+                            lb.arg(&nff32).arg(&d).arg(&ty);
+                            // SAFETY: as above; `pair_out` holds `rows * top_k * hidden`.
+                            unsafe { lb.launch(cfg1((d.div_ceil(8), rows as u32 * tk), 256)) }?;
+                        }
+                        {
+                            let mut lb = self.s().launch_builder(&self.d.gk.moe_combine);
+                            lb.arg(&mut *out).arg(&sc.pair_out).arg(&sc.wts).arg(&d).arg(&tk);
+                            // SAFETY: one thread per (row, channel).
+                            unsafe { lb.launch(cfg1((d.div_ceil(256), rows as u32), 256)) }?;
+                        }
+                    }
+                }
+
+                if rank0 {
+                    if let Some(sh) = shared {
+                        let sh_lim = c.clamp_shared.get(il).copied().unwrap_or(0.0);
+                        self.mm(&sh.gate, &mut sc.dense_g, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                        self.mm(&sh.up, &mut sc.dense_u, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+                        self.swiglu(&mut sc.dense_m, &sc.dense_g, &sc.dense_u, rows * *n_ff_shared, sh_lim)?;
+                        let ok_sm = self.pre(&mut sc.a_dense, &sc.dense_m, *n_ff_shared, rows)?;
+                        self.mm(&sh.down, &mut sc.mix_out, &sc.dense_m, &sc.a_dense, ok_sm, rows)?;
+                        self.k.add_assign(out, &sc.mix_out, (rows * c.hidden) as u32)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forward & Backend Trait
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    None,
+    Last,
+    All,
+}
+
+impl Glm5Backend {
+    fn ensure_seq(&mut self, seq: SeqId, target: usize) -> Result<()> {
+        let w = self.devs.len();
+        let n_kda = self.cfg.n_kda_layers();
+        let n_mla = self.cfg.n_mla_layers();
+        let hist = self.cfg.d_conv.saturating_sub(1);
+        let di = self.cfg.d_inner();
+        let s_elems = self.cfg.n_heads * self.cfg.kda_dim * self.cfg.kda_dim;
+        let idx_d = self.cfg.idx_dim;
+        let bs = self.block_size;
+
+        if !self.seqs.contains_key(&seq) {
+            let mut kda = Vec::with_capacity(w);
+            let mut idx_k = Vec::with_capacity(w);
+            let cap = target.max(64).next_power_of_two().min(self.max_context);
+            for gi in 0..w {
+                let s = &self.devs[gi].s;
+                let mut lk = Vec::with_capacity(n_kda);
+                for _ in 0..n_kda {
+                    lk.push(KdaSeqState { conv: alloc_f(s, 3 * hist * di)?, s: alloc_f(s, s_elems)? });
+                }
+                kda.push(lk);
+                let mut li = Vec::with_capacity(n_mla);
+                for _ in 0..n_mla {
+                    li.push(alloc_f(s, if idx_d > 0 { cap * idx_d } else { 1 })?);
+                }
+                idx_k.push(li);
+            }
+            let mut block_table = Vec::new();
+            if n_mla > 0 {
+                self.alloc.ensure(&mut block_table, target, bs)?;
+            }
+            self.seqs.insert(seq, SeqState { kda, idx_k, block_table, idx_cap: cap, len: 0 });
+            return Ok(());
+        }
+
+        let st = self.seqs.get_mut(&seq).context("glm5 sequence state")?;
+        if n_mla > 0 {
+            self.alloc.ensure(&mut st.block_table, target, bs)?;
+        }
+        if idx_d > 0 && target > st.idx_cap {
+            let new_cap = target.next_power_of_two().min(self.max_context).max(target);
+            for gi in 0..w {
+                let s = &self.devs[gi].s;
+                for mi in 0..n_mla {
+                    let mut grown = alloc_f(s, new_cap * idx_d)?;
+                    let old_n = st.idx_cap * idx_d;
+                    if old_n > 0 {
+                        s.memcpy_dtod(&st.idx_k[gi][mi].slice(0..old_n), &mut grown.slice_mut(0..old_n))?;
+                    }
+                    st.idx_k[gi][mi] = grown;
+                }
+            }
+            st.idx_cap = new_cap;
+        }
+        Ok(())
+    }
+
+    fn run_chunk(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        start: usize,
+        chunk_off: usize,
+        overrides: &[(usize, Arc<Vec<f32>>)],
+        want: Rows,
+    ) -> Result<Vec<Vec<f32>>> {
+        let rows = tokens.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "glm5: chunk of {rows} rows (max {})", self.max_rows);
+        for &t in tokens {
+            ensure!((t as usize) < self.cfg.vocab, "glm5: token {t} >= vocab {}", self.cfg.vocab);
+        }
+        ensure!(
+            start + rows <= self.max_context,
+            "glm5: context {} exceeds configured maximum {}",
+            start + rows,
+            self.max_context
+        );
+        self.ensure_seq(seq, start + rows)?;
+        let mut st = self.seqs.remove(&seq).context("glm5 sequence state")?;
+        let res = self.run_inner(&mut st, tokens, start, chunk_off, overrides, want);
+        self.seqs.insert(seq, st);
+        res
+    }
+
+    fn run_inner(
+        &mut self,
+        st: &mut SeqState,
+        tokens: &[u32],
+        start: usize,
+        chunk_off: usize,
+        overrides: &[(usize, Arc<Vec<f32>>)],
+        want: Rows,
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = tokens.len();
+        let n = c.hidden;
+        let prof = self.prof;
+        let t0 = std::time::Instant::now();
+
+        let positions: Vec<usize> = (start..start + rows).collect();
+        let row_pos_u32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
+        let row_seg_u32 = vec![0u32; rows];
+        let mla_rope = rope_rows(&positions, c.mla.qk_rope, c.rope_theta);
+        let (idx_cos, idx_sin) =
+            if c.idx_dim > 0 { cs_rows(&self.idx_freqs, &positions) } else { (Vec::new(), Vec::new()) };
+        let mut table_pad = vec![0u32; self.table_stride.max(1)];
+        for (i, &b) in st.block_table.iter().enumerate() {
+            if i < table_pad.len() {
+                table_pad[i] = b;
+            }
+        }
+        let n_kda = c.n_kda_layers();
+
+        // ---- Upload step inputs & expand token embeddings across 4 HC streams ----
+        for gi in 0..w {
+            let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
+            let s = &d.s;
+            s.memcpy_htod(tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            s.memcpy_htod(&[0u32], &mut sc.seg_row0.slice_mut(0..1))?;
+            s.memcpy_htod(&[rows as u32], &mut sc.seg_len.slice_mut(0..1))?;
+            if n_kda > 0 {
+                let conv_ptrs: Vec<u64> = st.kda[gi].iter().map(|ks| ks.conv.device_ptr(s).0).collect();
+                let s_ptrs: Vec<u64> = st.kda[gi].iter().map(|ks| ks.s.device_ptr(s).0).collect();
+                s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..n_kda))?;
+                s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..n_kda))?;
+            }
+            if c.n_mla_layers() > 0 {
+                s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+                s.memcpy_htod(&row_seg_u32, &mut sc.row_seg.slice_mut(0..rows))?;
+                s.memcpy_htod(&row_pos_u32, &mut sc.row_pos.slice_mut(0..rows))?;
+                s.memcpy_htod(&table_pad, &mut sc.tables.slice_mut(0..table_pad.len()))?;
+                if !idx_cos.is_empty() {
+                    s.memcpy_htod(&idx_cos, &mut sc.idx_cos.slice_mut(0..idx_cos.len()))?;
+                    s.memcpy_htod(&idx_sin, &mut sc.idx_sin.slice_mut(0..idx_sin.len()))?;
+                }
+            }
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+            for (off, flat) in overrides {
+                for si in 0..flat.len() / n.max(1) {
+                    let r = off + si;
+                    if r >= chunk_off && r < chunk_off + rows {
+                        let lr = r - chunk_off;
+                        s.memcpy_htod(&flat[si * n..(si + 1) * n], &mut sc.x.slice_mut(lr * n..(lr + 1) * n))?;
+                    }
+                }
+            }
+            let n32 = n as u32;
+            let mut lb = s.launch_builder(&d.gk.embed_expand);
+            lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+            // SAFETY: `res[0]` holds `rows * 4 * n`, `x` `rows * n` floats.
+            unsafe { lb.launch(cfg1((n32.div_ceil(256), rows as u32), 256)) }?;
+        }
+
+        // ---- Transformer layers ----
+        let mut ph = [0f64; 4];
+        let mut tl = std::time::Instant::now();
+        let mut lap = |d: &DevW, slot: usize, on: bool| -> Result<()> {
+            if on {
+                d.s.synchronize()?;
+                ph[slot] += tl.elapsed().as_secs_f64() * 1e3;
+                tl = std::time::Instant::now();
+            }
+            Ok(())
+        };
+
+        let mut kda_i = 0usize;
+        let mut mla_i = 0usize;
+        for il in 0..c.n_layers {
+            let is_kda = c.recurrent[il];
+            for gi in 0..w {
+                let d = &self.devs[gi];
+                let k = &self.tp.kernels[gi];
+                let sc = &mut self.scs[gi];
+                let l = &d.layers[il];
+                let eps = c.eps;
+                let ctx = Ctx { c, d, k, start, rows, table_stride: self.table_stride, score_cap: self.score_cap };
+
+                // Hyper-connection mix + collapse -> RMSNorm -> KDA / DSA MLA mixer
+                {
+                    let (ra, _) = sc.res.split_at_mut(1);
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
+                    if il == 0 {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    }
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+
+                let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
+                match &l.mixer {
+                    MixerW::Kda(kw) => ctx.run_kda(sc, kw, kda_i, ok_xn)?,
+                    MixerW::Mla(mw) => {
+                        ctx.run_mla(sc, mw, &mut self.mla_pools[gi][mla_i], &mut st.idx_k[gi][mla_i], ok_xn)?;
+                    }
+                }
+                lap(ctx.d, 1, prof && gi == 0)?;
+
+                // HC post-write -> FFN HC mix + collapse -> RMSNorm -> Dense / MoE
+                {
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut rb[0], &sc.mix_out, &ra[0], &sc.mix_a, rows)?;
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
+                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
+                ctx.run_ffn(sc, &l.ffn, il, &mut self.ar_ffn[gi], gi == 0, ok_xn)?;
+                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+
+            self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+            for gi in 0..w {
+                let ctx = Ctx {
+                    c,
+                    d: &self.devs[gi],
+                    k: &self.tp.kernels[gi],
+                    start,
+                    rows,
+                    table_stride: self.table_stride,
+                    score_cap: self.score_cap,
+                };
+                let sc = &mut self.scs[gi];
+                let (ra, rb) = sc.res.split_at_mut(1);
+                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            }
+            lap(&self.devs[0], 3, prof)?;
+            if is_kda {
+                kda_i += 1;
+            } else {
+                mla_i += 1;
+            }
+        }
+
+        st.len = start + rows;
+        if want == Rows::None {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+
+        // ---- Output head (rank 0) ----
+        let (rows_sel, row0) = if want == Rows::All { (rows, 0) } else { (1, rows - 1) };
+        let ctx = Ctx {
+            c,
+            d: &self.devs[0],
+            k: &self.tp.kernels[0],
+            start,
+            rows: rows_sel,
+            table_stride: self.table_stride,
+            score_cap: self.score_cap,
+        };
+        let sc = &mut self.scs[0];
+        ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows_sel, row0)?;
+        ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows_sel as u32, n as u32)?;
+        let ok_h = ctx.pre(&mut sc.a_xn, &sc.headn, n, rows_sel)?;
+        let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
+        ctx.mm(lm, &mut sc.logits, &sc.headn, &sc.a_xn, ok_h, rows_sel)?;
+        let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows_sel * c.vocab))?;
+        ctx.s().synchronize()?;
+        if prof {
+            eprintln!(
+                "[glm5] step of {rows} rows: {:.2} ms (hc+norm {:.2}, mixer {:.2}, ffn {:.2}, ar+post {:.2})",
+                t0.elapsed().as_secs_f64() * 1e3,
+                ph[0],
+                ph[1],
+                ph[2],
+                ph[3]
+            );
+        }
+        Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
+        if let Some(st) = self.seqs.get_mut(&it.seq) {
+            if start > st.len {
+                bail!("glm5: sequence {} has {} cached positions, asked to continue at {start}", it.seq, st.len);
+            }
+            st.len = st.len.min(start);
+        } else if start != 0 {
+            bail!("glm5: sequence {} starts at {start} without cached positions", it.seq);
+        }
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let end = (off + self.max_rows).min(tokens.len());
+            let last = end == tokens.len();
+            let w = match want {
+                Rows::All => Rows::All,
+                Rows::Last if last => Rows::Last,
+                _ => Rows::None,
+            };
+            let rows = self.run_chunk(it.seq, &tokens[off..end], start + off, off, &it.embed_overrides, w)?;
+            out.extend(rows);
+            off = end;
+        }
+        Ok(out)
+    }
+}
+
+impl Backend for Glm5Backend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            num_kv_blocks: self.alloc.total,
+            block_size: self.block_size,
+            vocab: self.cfg.vocab,
+            max_context: self.max_context,
+        }
+    }
+
+    fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let mut res = Vec::new();
+        for it in items {
+            ensure!(!it.tokens.is_empty(), "glm5: empty chunk");
+            let want = if it.need_logits { Rows::Last } else { Rows::None };
+            let mut rows = self.run_item(it, &it.tokens, it.start_pos, want)?;
+            if it.need_logits {
+                res.push(rows.pop().context("glm5: no logits row")?);
+            }
+        }
+        Ok(res)
+    }
+
+    fn verify_draft(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        tokens: &[u32],
+        block_table: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let it = ForwardItem {
+            seq,
+            tokens: tokens.to_vec(),
+            start_pos,
+            block_table: block_table.to_vec(),
+            need_logits: true,
+            embed_overrides: vec![],
+        };
+        self.run_item(&it, tokens, start_pos, Rows::All)
+    }
+
+    fn embed(&mut self, _inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        bail!("GLM-5.3-Flash is a chat/completion model; use /v1/chat/completions")
+    }
+
+    fn truncate_seq(&mut self, seq: SeqId, new_computed_len: usize) {
+        if let Some(st) = self.seqs.get_mut(&seq) {
+            st.len = st.len.min(new_computed_len);
+        }
+    }
+
+    fn release(&mut self, seq: SeqId) {
+        if let Some(mut st) = self.seqs.remove(&seq) {
+            if self.cfg.n_mla_layers() > 0 {
+                self.alloc.release(&mut st.block_table);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glm5_meta(n_layers: usize, n_nextn: usize, kv_pattern: impl Fn(usize) -> u32) -> HashMap<String, Value> {
+        let a = "glm5-next";
+        let n_blocks = n_layers + n_nextn;
+        let mut m = HashMap::new();
+        m.insert("general.architecture".into(), Value::String(a.into()));
+        m.insert(format!("{a}.block_count"), Value::U32(n_blocks as u32));
+        m.insert(format!("{a}.nextn_predict_layers"), Value::U32(n_nextn as u32));
+        m.insert(format!("{a}.context_length"), Value::U32(1_048_576));
+        m.insert(format!("{a}.embedding_length"), Value::U32(4096));
+        m.insert(format!("{a}.attention.head_count"), Value::U32(32));
+        m.insert(
+            format!("{a}.attention.head_count_kv"),
+            Value::Array((0..n_blocks).map(|i| Value::U32(kv_pattern(i))).collect()),
+        );
+        m.insert(format!("{a}.attention.kv_lora_rank"), Value::U32(512));
+        m.insert(format!("{a}.attention.key_length_mla"), Value::U32(192));
+        m.insert(format!("{a}.attention.value_length_mla"), Value::U32(128));
+        m.insert(format!("{a}.attention.q_lora_rank"), Value::U32(1536));
+        m.insert(format!("{a}.rope.dimension_count"), Value::U32(64));
+        m.insert(format!("{a}.attention.indexer.head_count"), Value::U32(32));
+        m.insert(format!("{a}.attention.indexer.key_length"), Value::U32(128));
+        m.insert(format!("{a}.attention.indexer.top_k"), Value::U32(2048));
+        m.insert(format!("{a}.kda.head_dim"), Value::U32(128));
+        m.insert(format!("{a}.ssm.conv_kernel"), Value::U32(4));
+        m.insert(format!("{a}.leading_dense_block_count"), Value::U32(3));
+        m.insert(format!("{a}.feed_forward_length"), Value::U32(12288));
+        m.insert(format!("{a}.expert_feed_forward_length"), Value::U32(1536));
+        m.insert(format!("{a}.expert_shared_feed_forward_length"), Value::U32(1536));
+        m.insert(format!("{a}.expert_count"), Value::U32(288));
+        m.insert(format!("{a}.expert_used_count"), Value::U32(8));
+        m.insert(format!("{a}.expert_shared_count"), Value::U32(1));
+        m.insert(format!("{a}.vocab_size"), Value::U32(151_552));
+        m
+    }
+
+    #[test]
+    fn glm5_config_from_gguf_45l_plus_mtp() {
+        let g = Gguf::new_in_memory(glm5_meta(45, 1, |i| if i < 45 && (i + 1) % 4 == 0 { 1 } else { 0 }));
+        let c = Glm5Config::from_gguf(&g).unwrap();
+        assert_eq!(c.n_layers, 45, "MTP/nextn block excluded from main stack");
+        assert_eq!(c.n_nextn, 1);
+        assert_eq!(c.n_kda_layers(), 34);
+        assert_eq!(c.n_mla_layers(), 11);
+        assert_eq!(c.n_dense_layers(), 3);
+        assert_eq!(c.n_moe_layers(), 42);
+        assert_eq!(c.n_experts, 288);
+        assert_eq!(c.top_k, 8);
+        assert_eq!(c.n_shared, 1);
+        assert_eq!(c.hc, 4);
+        assert_eq!(c.d_inner(), 32 * 128);
+        assert!(c.mla.kernel_supported());
+        for i in 0..45 {
+            assert_eq!(!c.recurrent[i], (i + 1) % 4 == 0, "layer {i}");
+        }
+        assert_eq!(c.mla_index(3), Some(0));
+        assert_eq!(c.mla_index(43), Some(10));
+        assert_eq!(c.kda_index(0), Some(0));
+        assert_eq!(c.kda_index(4), Some(3));
+    }
+
+    #[test]
+    fn glm5_config_recurrent_layers_override() {
+        let mut meta = glm5_meta(8, 0, |_| 1);
+        meta.insert(
+            "glm5-next.attention.recurrent_layers".into(),
+            Value::Array((0..8).map(|i| Value::Bool(i % 2 == 0)).collect()),
+        );
+        let c = Glm5Config::from_gguf(&Gguf::new_in_memory(meta)).unwrap();
+        assert_eq!(c.n_kda_layers(), 4);
+        assert_eq!(c.n_mla_layers(), 4);
+        assert!(c.recurrent[0] && !c.recurrent[1]);
+    }
+
+    #[test]
+    fn glm5_supports_i8_moe_gating() {
+        if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() {
+            assert!(supports_i8_moe(GgmlType::Q4K, 4096));
+            assert!(supports_i8_moe(GgmlType::Q8_0, 1536));
+            assert!(!supports_i8_moe(GgmlType::F32, 4096));
+            assert!(!supports_i8_moe(GgmlType::Q4K, 300));
+            assert!(i8_expert_bytes(GgmlType::Q4K, 4096, 1536, 72) > 0);
+        }
+        assert_eq!(i8_expert_bytes(GgmlType::F32, 4096, 1536, 72), 0);
+    }
+
+    #[test]
+    fn glm5_scratch_estimate_covers_dominant_buffers() {
+        let g = Gguf::new_in_memory(glm5_meta(45, 1, |i| if i < 45 && (i + 1) % 4 == 0 { 1 } else { 0 }));
+        let c = Glm5Config::from_gguf(&g).unwrap();
+        let r = 64usize;
+        let est = estimate_glm5_scratch_bytes(&c, 1536, 1536, 12288, r, 4098, 256);
+        let dominant = (r * c.vocab * 4 + r * c.hc * c.hidden * 12 + r * c.top_k * 1536 * 8 + r * 12288 * 12) as u64
+            + (128u64 << 20);
+        assert!(est > dominant, "est={est} dominant={dominant}");
+        assert!(est > (128u64 << 20) && est < (4u64 << 30), "unexpected est={} MiB", est >> 20);
+    }
+
+    #[test]
+    fn glm5_route_sigmoid_host_groups_and_ep_mask() {
+        let n_exp = 288usize;
+        let mut logits = vec![-4.0f32; n_exp];
+        let bias = vec![0.0f32; n_exp];
+        for &e in &[5usize, 10, 72, 100, 144, 200, 250, 287] {
+            logits[e] = 2.0 + (e as f32) * 1e-3;
+        }
+        let mut ids = Vec::new();
+        let mut wts = Vec::new();
+        route_sigmoid_host(&logits, &bias, 1, n_exp, 8, 8, 4, true, 2.5, 0, 144, &mut ids, &mut wts);
+        assert_eq!(ids.len(), 8);
+        let kept: usize = ids.iter().zip(&wts).filter(|(_, &w)| w > 0.0).count();
+        let zeroed: usize = ids.iter().zip(&wts).filter(|(&e, &w)| e as usize >= 144 && w == 0.0).count();
+        assert!(kept > 0 && zeroed > 0, "expected EP split: kept={kept} zeroed={zeroed}");
+        let total: f32 = wts.iter().sum();
+        assert!(total > 0.0 && total <= 2.5 + 1e-4, "total={total}");
+    }
+}

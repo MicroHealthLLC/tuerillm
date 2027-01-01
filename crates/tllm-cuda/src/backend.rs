@@ -437,6 +437,49 @@ pub fn load(req: LoadRequest<'_>) -> Result<Box<dyn Backend>> {
             )?;
             Ok(Box::new(be))
         }
+        Arch::Glm5 => {
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let be = crate::glm5::Glm5Backend::load(
+                req.path,
+                crate::glm5::Glm5LoadOpts {
+                    ordinals,
+                    cc,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 512 },
+                    block_size: req.kv_block_size,
+                },
+            )?;
+            Ok(Box::new(be))
+        }
+        Arch::Hy4 => {
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let be = crate::hy4::Hy4Backend::load(
+                req.path,
+                crate::hy4::Hy4LoadOpts {
+                    ordinals,
+                    cc,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 512 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
+        Arch::MiniMaxM3 => {
+            let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();
+            let be = crate::minimax_m3::MiniMaxM3Backend::load(
+                req.path,
+                crate::minimax_m3::MiniMaxM3LoadOpts {
+                    ordinals,
+                    cc,
+                    kv_cache_dtype: req.kv_cache_dtype.to_string(),
+                    kv_block_size: req.kv_block_size,
+                    kv_bytes_budget: req.plan.kv_bytes,
+                    max_context: req.plan.context as usize,
+                    max_rows: if req.chunked_prefill_size > 0 { req.chunked_prefill_size } else { 512 },
+                },
+            )?;
+            Ok(Box::new(be))
+        }
         Arch::Mimo2 => {
             let cfg = tllm_core::mimo2::Mimo2Config::from_gguf(req.gguf)?;
             let ordinals: Vec<usize> = req.gpus.iter().map(|g| g.ordinal as usize).collect();

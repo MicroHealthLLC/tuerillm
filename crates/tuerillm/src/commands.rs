@@ -1402,6 +1402,10 @@ fn runtime_from(
                 | tllm_core::arch::Arch::Qwen35
                 | tllm_core::arch::Arch::Lfm2
                 | tllm_core::arch::Arch::Ling
+                | tllm_core::arch::Arch::DeepSeek41
+                | tllm_core::arch::Arch::Glm5
+                | tllm_core::arch::Arch::Hy4
+                | tllm_core::arch::Arch::MiniMaxM3
         )
         && !single_gpu_glimmer
         && !contiguous_kv_qwen3moe;

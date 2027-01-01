@@ -24,13 +24,16 @@ pub mod gemma;
 pub mod gemma_vision;
 pub mod glimmer;
 pub mod glimmer_tp;
+pub mod glm5;
 #[cfg(test)]
 mod hf_quant_gpu_tests;
+pub mod hy4;
 pub mod inkling;
 pub mod iq_repack;
 pub mod ling;
 pub mod media_st;
 pub mod mimo;
+pub mod minimax_m3;
 pub mod mla;
 #[cfg(test)]
 mod mmvq_bench;

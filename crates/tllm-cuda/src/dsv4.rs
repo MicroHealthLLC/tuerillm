@@ -867,6 +867,79 @@ fn alloc_b(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u8>> {
     Ok(s.alloc_zeros::<u8>(n.max(1))?)
 }
 
+/// Exact byte estimate for [`Dsv4Backend::scratch`] plus `ar_ffn` and `ar_emb` (with alignment slack),
+/// so zero-env-var `Resident` ↔ `Tiered` sizing never OOMs right after layer load.
+fn estimate_dsv4_scratch_bytes(
+    c: &DsConfig,
+    max_qa: usize,
+    max_n_ff: usize,
+    max_n_sh: usize,
+    r: usize,
+    score_cap: usize,
+) -> u64 {
+    let n = c.hidden;
+    let hc = c.hc;
+    let hd = c.head_dim;
+    let half = c.rope_dim / 2;
+    let in_g = (c.n_head / c.o_groups.max(1)) * hd;
+    let nc = c.engram.as_ref().map_or(1, |e| e.n_cols());
+    let eng_hd = c.engram.as_ref().map_or(1, |e| e.head_dim);
+    let tk = c.n_used;
+    let sel_n = c.idx_top_k.max(1);
+    let max_tiles = r * tk / 64 + c.n_experts + 1;
+    let act = |elems: usize| -> u64 { (elems.div_ceil(32) * 40 + 64) as u64 };
+    let f = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+    let u = |elems: usize| -> u64 { (elems.max(1) * 4) as u64 };
+
+    let mut total = 0u64;
+    total += u(r); // ids_in
+    total += f(r * n); // x
+    total += f(r * hc * n) * 2; // res[2]
+    total += f(r * hc * n); // flat
+    total += f(r * 24) * 4; // mixraw, mix_a, mix_f[2]
+    total += f(r * n) * 2; // cur, curn
+    total += f(r * max_qa) * 2; // qr, qrn
+    total += f(r * c.n_head * hd); // q
+    total += f(r * hd) * 5; // kv, kvn, ckv, csc, compbuf
+    total += f(r * c.idx_dim) * 2; // ik, ikn
+    total += f(r * c.idx_heads * c.idx_dim); // iq
+    total += f(r * c.idx_heads); // iw
+    total += f(r * score_cap); // scores
+    total += u(r * sel_n); // sel
+    total += u(r); // cnt
+    total += f(r * c.n_head * hd); // ap
+    total += f(r * in_g); // xg
+    total += f(r * c.o_lora); // yg
+    total += f(r * c.o_groups * c.o_lora); // oa
+    total += f(r * n); // att
+    total += f(r * half) * 8; // pcos/psin/ycos/ysin/bcos[2]/bsin[2]
+    total += u(r) * 2; // b0[2]
+    total += u(r * nc) * 2; // e_ids, e_keep
+    total += f(r * (hc + 1) * n); // e_kv
+    total += f(r * c.n_experts); // logits_r
+    total += u(r * tk) * 3; // ids, wts, order
+    total += f(r * tk * max_n_ff); // mid
+    total += f(r * tk * n); // pair_out
+    total += act(r * n); // a_xn
+    total += act(r * tk * max_n_ff); // a_mid
+    total += act(r * max_qa); // a_qrn
+    total += act(r * in_g); // a_xg
+    total += act(r * c.o_groups * c.o_lora); // a_oa
+    total += act(r * max_n_sh); // a_shm
+    total += u(3 * max_tiles); // tiles
+    total += u(1); // ntiles
+    total += u((c.n_experts + (r * tk).div_ceil(16) + 1) * 4); // i8_tiles
+    total += f(r * tk * max_n_ff); // i8_up
+    total += f(r * max_n_sh) * 3; // sh_g, sh_u, sh_m
+    total += f(r * n) * 3; // mix_out, head, headn
+    total += f(r * c.vocab); // logits
+    total += f(r * n); // ar_ffn
+    total += f(r * nc * eng_hd); // ar_emb
+                                 // CUDA allocation rounding slack across ~60 device slices.
+    total += 128u64 << 20;
+    total
+}
+
 impl Dsv4Backend {
     pub fn load(path: impl AsRef<std::path::Path>, opts: DsLoadOpts) -> Result<Self> {
         let g = Arc::new(Gguf::open(path.as_ref())?);
@@ -1179,13 +1252,9 @@ impl Dsv4Backend {
                 std::env::var("TLLM_DSV4_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
             let max_n_ff = layers.iter().map(|lw| lw.n_ff).max().unwrap_or(1);
             let max_n_sh = layers.iter().map(|lw| lw.n_ff_shared).max().unwrap_or(1);
-            let tiles_u32 = (cfg.n_experts + (max_rows * cfg.n_used).div_ceil(16) + 1) * 4;
-            let i8_scratch_bytes = (tiles_u32 * 4 + max_rows * cfg.n_used * max_n_ff * 4) as u64;
-            // Conservative upper bound for `Self::scratch` + `ar_ffn` + `ar_emb` allocated right after device load.
-            let scratch_est_bytes = i8_scratch_bytes
-                .saturating_add((max_rows * score_cap * 4) as u64)
-                .saturating_add((max_rows * cfg.n_used * (max_n_ff * 4 + max_n_ff * 40 / 32 + n * 4)) as u64)
-                .saturating_add((max_rows * (cfg.hc * n * 12 + cfg.n_head * cfg.head_dim * 8 + max_n_sh * 16)) as u64);
+            let max_qa = layers.iter().map(|lw| lw.wq_a.n_out).max().unwrap_or(1);
+            // Exact upper bound for `Self::scratch` + `ar_ffn` + `ar_emb` allocated right after device load.
+            let scratch_est_bytes = estimate_dsv4_scratch_bytes(&cfg, max_qa, max_n_ff, max_n_sh, max_rows, score_cap);
             let effective_reserve =
                 reserve.max(tiered_reserve.saturating_add(scratch_est_bytes).saturating_add(512u64 << 20));
             let mut budget = match std::env::var("TLLM_DSV4_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -2912,6 +2981,67 @@ mod tests {
             rows,
             vec![(m2 % 13) as usize, (m2 % 17 + 13) as usize, (m3 % 19 + 30) as usize, (m3 % 23 + 49) as usize]
         );
+    }
+
+    #[test]
+    fn estimate_dsv4_scratch_bytes_covers_logits_and_moe() {
+        let cfg = DsConfig {
+            hidden: 7168,
+            n_layers: 40,
+            vocab: 129280,
+            max_context: 131072,
+            eps: 1e-6,
+            hc: 4,
+            sinkhorn: 20,
+            hc_eps: 1e-6,
+            n_head: 128,
+            head_dim: 128,
+            rope_dim: 64,
+            o_groups: 8,
+            o_lora: 512,
+            window: 0,
+            ratios: vec![2; 40],
+            kv_src: vec![0; 40],
+            topk_src: vec![0; 40],
+            idx_heads: 64,
+            idx_dim: 128,
+            idx_top_k: 2048,
+            base: 10000.0,
+            comp_base: 10000.0,
+            yarn_factor: 1.0,
+            orig_ctx: 4096.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            cand: None,
+            cand_src: 0,
+            n_experts: 384,
+            n_used: 6,
+            norm_weights: true,
+            weights_scale: 1.0,
+            swiglu_clamp: 0.0,
+            engram: Some(EngramCfg {
+                layers: vec![1, 14],
+                ngram: 3,
+                heads: 8,
+                head_dim: 1280,
+                mult: vec![1; 6],
+                offsets: vec![0; 32],
+                primes: vec![13; 32],
+                pad_id: 0,
+                token_map: vec![0],
+            }),
+        };
+        let est = estimate_dsv4_scratch_bytes(&cfg, 1536, 2048, 2048, 512, 4098);
+        // Must strictly exceed the dominant buffers (logits + res[2] + flat + mid + i8_up + e_kv) + 128 MiB slack.
+        let r = 512u64;
+        let dominant = r * cfg.vocab as u64 * 4
+            + r * (cfg.hc * cfg.hidden) as u64 * 12
+            + r * (cfg.n_used * 2048) as u64 * 8
+            + r * ((cfg.hc + 1) * cfg.hidden) as u64 * 4
+            + (128u64 << 20);
+        assert!(est > dominant, "est={est} dominant={dominant}");
+        // Also sanity-check scale: for DSV4.1-Flash r=512 this should be a few hundred MiB to a few GiB, never 0 or > 16 GiB.
+        assert!(est > (512u64 << 20) && est < (8u64 << 30), "unexpected est={}", est >> 20);
     }
 
     /// Server backend vs the CPU reference on the synthetic deepseek41 model (F32 weights): prefill in chunks, decode,

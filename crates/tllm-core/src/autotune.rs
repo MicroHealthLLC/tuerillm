@@ -303,8 +303,21 @@ pub fn autotune(hw: &HostHardware, spec: &ModelSpec, profile: TuneProfile) -> Au
         ("auto".into(), "auto".into(), 1, 64, 0.0, 0.0)
     };
 
-    let prefix_cache =
-        !matches!(spec.arch, crate::arch::Arch::Gemma4 | crate::arch::Arch::MuseGlimmer | crate::arch::Arch::NemoChonk);
+    let prefix_cache = !matches!(
+        spec.arch,
+        crate::arch::Arch::NemoChonk
+            | crate::arch::Arch::Inkling2
+            | crate::arch::Arch::NemotronH
+            | crate::arch::Arch::Dory2
+            | crate::arch::Arch::Qwen4
+            | crate::arch::Arch::Qwen35
+            | crate::arch::Arch::Lfm2
+            | crate::arch::Arch::Ling
+            | crate::arch::Arch::DeepSeek41
+            | crate::arch::Arch::Glm5
+            | crate::arch::Arch::Hy4
+            | crate::arch::Arch::MiniMaxM3
+    );
     let (speculative, spec_tokens) = match profile {
         TuneProfile::Latency => ("ngram".into(), 4),
         TuneProfile::MaxUsers => ("auto".into(), 2),
