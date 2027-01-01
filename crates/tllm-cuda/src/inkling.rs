@@ -2641,11 +2641,12 @@ impl InklingBackend {
                                 | GgmlType::IQ2XXS
                                 | GgmlType::IQ2XS
                                 | GgmlType::IQ2S
+                                | GgmlType::IQ1S
                         ) && !n_in.is_multiple_of(256))
                         || (ty0 == GgmlType::NVFP4 && !n_in.is_multiple_of(64));
                     return Err(if bad_align { "n_in/n_out" } else { "unsupported ty" });
                 }
-                // `I8MoeKernels` implements only the first 9 `I8tcKind` entries.
+                // `I8MoeKernels` implements the first 10 `I8tcKind` entries.
                 if !matches!(
                     ty0,
                     GgmlType::Q8_0
@@ -2658,6 +2659,7 @@ impl InklingBackend {
                         | GgmlType::IQ2S
                         | GgmlType::Q2K
                         | GgmlType::Q3K
+                        | GgmlType::IQ1S
                 ) {
                     return Err("unsupported ty");
                 }
