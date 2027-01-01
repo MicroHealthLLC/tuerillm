@@ -28,10 +28,10 @@ pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 /// desktop VRAM/RAM/NVMe expert streaming across all 10 MoE priority models.
 pub struct I8MoeKernels {
     sort: CudaFunction,
-    grp: [CudaFunction; 12],
-    grp_acc: [CudaFunction; 12],
-    m1: [CudaFunction; 12],
-    m1_acc: [CudaFunction; 12],
+    grp: [CudaFunction; 13],
+    grp_acc: [CudaFunction; 13],
+    m1: [CudaFunction; 13],
+    m1_acc: [CudaFunction; 13],
 }
 
 impl I8MoeKernels {
@@ -57,6 +57,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_iq1s")?,
                 m.load_function("tllm_i8_moe_iq1m")?,
                 m.load_function("tllm_i8_moe_q2_0")?,
+                m.load_function("tllm_i8_moe_nvfp4")?,
             ],
             grp_acc: [
                 m.load_function("tllm_i8_moe_q8_0_acc")?,
@@ -71,6 +72,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_iq1s_acc")?,
                 m.load_function("tllm_i8_moe_iq1m_acc")?,
                 m.load_function("tllm_i8_moe_q2_0_acc")?,
+                m.load_function("tllm_i8_moe_nvfp4_acc")?,
             ],
             m1: [
                 m.load_function("tllm_i8_moe_m1_q8_0")?,
@@ -85,6 +87,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_iq1s")?,
                 m.load_function("tllm_i8_moe_m1_iq1m")?,
                 m.load_function("tllm_i8_moe_m1_q2_0")?,
+                m.load_function("tllm_i8_moe_m1_nvfp4")?,
             ],
             m1_acc: [
                 m.load_function("tllm_i8_moe_m1_q8_0_acc")?,
@@ -99,6 +102,7 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_iq1s_acc")?,
                 m.load_function("tllm_i8_moe_m1_iq1m_acc")?,
                 m.load_function("tllm_i8_moe_m1_q2_0_acc")?,
+                m.load_function("tllm_i8_moe_m1_nvfp4_acc")?,
             ],
         }))
     }
@@ -553,7 +557,7 @@ impl W4MarlinKernels {
         }
     }
 
-    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (the 12-kind grouped/m=1 MoE table).
+    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (the 13-kind grouped/m=1 MoE table).
     pub fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
         Self::supports_i8tc(ty, n_in)
             && matches!(
@@ -571,6 +575,7 @@ impl W4MarlinKernels {
                     | GgmlType::IQ1S
                     | GgmlType::IQ1M
                     | GgmlType::Q2_0
+                    | GgmlType::NVFP4
             )
     }
 
