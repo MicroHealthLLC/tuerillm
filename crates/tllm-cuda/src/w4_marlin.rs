@@ -28,10 +28,10 @@ pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 /// desktop VRAM/RAM/NVMe expert streaming across all 10 MoE priority models.
 pub struct I8MoeKernels {
     sort: CudaFunction,
-    grp: [CudaFunction; 15],
-    grp_acc: [CudaFunction; 15],
-    m1: [CudaFunction; 15],
-    m1_acc: [CudaFunction; 15],
+    grp: [CudaFunction; 20],
+    grp_acc: [CudaFunction; 20],
+    m1: [CudaFunction; 20],
+    m1_acc: [CudaFunction; 20],
 }
 
 impl I8MoeKernels {
@@ -60,6 +60,11 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_nvfp4")?,
                 m.load_function("tllm_i8_moe_q5_0")?,
                 m.load_function("tllm_i8_moe_q1_0")?,
+                m.load_function("tllm_i8_moe_q5k")?,
+                m.load_function("tllm_i8_moe_q6k")?,
+                m.load_function("tllm_i8_moe_q4_0")?,
+                m.load_function("tllm_i8_moe_iq4nl")?,
+                m.load_function("tllm_i8_moe_mxfp4")?,
             ],
             grp_acc: [
                 m.load_function("tllm_i8_moe_q8_0_acc")?,
@@ -77,6 +82,11 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_nvfp4_acc")?,
                 m.load_function("tllm_i8_moe_q5_0_acc")?,
                 m.load_function("tllm_i8_moe_q1_0_acc")?,
+                m.load_function("tllm_i8_moe_q5k_acc")?,
+                m.load_function("tllm_i8_moe_q6k_acc")?,
+                m.load_function("tllm_i8_moe_q4_0_acc")?,
+                m.load_function("tllm_i8_moe_iq4nl_acc")?,
+                m.load_function("tllm_i8_moe_mxfp4_acc")?,
             ],
             m1: [
                 m.load_function("tllm_i8_moe_m1_q8_0")?,
@@ -94,6 +104,11 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_nvfp4")?,
                 m.load_function("tllm_i8_moe_m1_q5_0")?,
                 m.load_function("tllm_i8_moe_m1_q1_0")?,
+                m.load_function("tllm_i8_moe_m1_q5k")?,
+                m.load_function("tllm_i8_moe_m1_q6k")?,
+                m.load_function("tllm_i8_moe_m1_q4_0")?,
+                m.load_function("tllm_i8_moe_m1_iq4nl")?,
+                m.load_function("tllm_i8_moe_m1_mxfp4")?,
             ],
             m1_acc: [
                 m.load_function("tllm_i8_moe_m1_q8_0_acc")?,
@@ -111,6 +126,11 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_nvfp4_acc")?,
                 m.load_function("tllm_i8_moe_m1_q5_0_acc")?,
                 m.load_function("tllm_i8_moe_m1_q1_0_acc")?,
+                m.load_function("tllm_i8_moe_m1_q5k_acc")?,
+                m.load_function("tllm_i8_moe_m1_q6k_acc")?,
+                m.load_function("tllm_i8_moe_m1_q4_0_acc")?,
+                m.load_function("tllm_i8_moe_m1_iq4nl_acc")?,
+                m.load_function("tllm_i8_moe_m1_mxfp4_acc")?,
             ],
         }))
     }
@@ -580,28 +600,9 @@ impl W4MarlinKernels {
         }
     }
 
-    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (the 15-kind grouped/m=1 MoE table).
+    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (21/21 GGUF formats, full parity with `I8tcKind`).
     pub fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
         Self::supports_i8tc(ty, n_in)
-            && matches!(
-                ty,
-                GgmlType::Q8_0
-                    | GgmlType::Q4K
-                    | GgmlType::IQ3S
-                    | GgmlType::IQ3XXS
-                    | GgmlType::IQ4XS
-                    | GgmlType::IQ2XXS
-                    | GgmlType::IQ2XS
-                    | GgmlType::IQ2S
-                    | GgmlType::Q2K
-                    | GgmlType::Q3K
-                    | GgmlType::IQ1S
-                    | GgmlType::IQ1M
-                    | GgmlType::Q2_0
-                    | GgmlType::NVFP4
-                    | GgmlType::Q5_0
-                    | GgmlType::Q1_0
-            )
     }
 
     /// Exact byte size of `TLLM-INT8` representation for `(ty, n_in, n_out)`.
