@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
+use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
@@ -898,8 +899,13 @@ impl Dsv4Backend {
         let e_rows_total =
             if cfg.engram.is_some() { g.tensor("per_layer_token_embd.weight")?.dims[1] as usize } else { 0 };
         let per_r = e_rows_total.div_ceil(w).max(1);
-        for gi in 0..w {
-            let s = tp.streams[gi].clone();
+        let (ctxs, streams) = (&tp.ctxs, &tp.streams);
+        let load_rank = |gi: usize| -> Result<(DevW, usize, usize, usize)> {
+            // SAFETY: bind this worker thread to its own GPU context before any CUDA or pinned-RAM calls.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI, thread context binding
+            let rc = unsafe { cu::cuCtxSetCurrent(ctxs[gi].cu_ctx()) };
+            ensure!(rc == cu::CUresult::CUDA_SUCCESS, "deepseek41: cuCtxSetCurrent failed for rank {gi}: {rc:?}");
+            let s = streams[gi].clone();
             let lk = DsKernels::load(&s, opts.cc)?;
             let canon = crate::w4_marlin::CanonicalLinear::load(s.context()).unwrap_or_else(|e| {
                 tracing::warn!("deepseek41: CanonicalLinear PTX failed to load ({e}); using legacy kernels");
@@ -1320,9 +1326,6 @@ impl Dsv4Backend {
                 layers[il].experts = experts;
             }
             drop(repack_tmp);
-            total_res_unified += n_res_unified;
-            total_tiered += n_tiered;
-            total_res_raw += n_res_raw;
             if n_res_unified > 0 || n_tiered > 0 {
                 tracing::info!(
                     rank = gi,
@@ -1333,7 +1336,31 @@ impl Dsv4Backend {
                     "deepseek41: UnifiedMoeLayer expert setup complete"
                 );
             }
-            devs.push(DevW { s, lk, canon, i8moe, token_embd, lm, output_norm, layers, engram, e_lo, e_hi });
+            Ok((
+                DevW { s, lk, canon, i8moe, token_embd, lm, output_norm, layers, engram, e_lo, e_hi },
+                n_res_unified,
+                n_tiered,
+                n_res_raw,
+            ))
+        };
+        let load_rank_ref = &load_rank;
+        let rank_results: Vec<Result<(DevW, usize, usize, usize)>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..w).map(|gi| sc.spawn(move || load_rank_ref(gi))).collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(gi, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("deepseek41: rank {gi} load thread panicked"),
+                })
+                .collect()
+        });
+        for res in rank_results {
+            let (dev, ru, ti, rr) = res?;
+            total_res_unified += ru;
+            total_tiered += ti;
+            total_res_raw += rr;
+            devs.push(dev);
         }
         let mut scs = Vec::with_capacity(w);
         let mut ar_ffn = Vec::with_capacity(w);

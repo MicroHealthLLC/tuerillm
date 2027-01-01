@@ -71,18 +71,32 @@ pub struct LingConfig {
 impl LingConfig {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.architecture().unwrap_or("");
-        ensure!(arch == "bailingmoe3", "not a Ling GGUF (architecture {arch:?})");
+        ensure!(
+            matches!(arch, "bailingmoe3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailingmoe3_vl"),
+            "not a Ling GGUF (architecture {arch:?})"
+        );
         let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
         let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
+        let block_count = need("block_count")? as usize;
+        let n_nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
+        ensure!(
+            block_count > n_nextn,
+            "{arch}.block_count ({block_count}) must exceed nextn_predict_layers ({n_nextn})"
+        );
+        let n_layers = block_count - n_nextn;
         let arr_f = |k: &str| -> Vec<f32> {
             match g.arch_key(k) {
                 Some(Value::Array(a)) => a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect(),
+                Some(v) => vec![v.as_f64().unwrap_or(0.0) as f32; block_count],
                 _ => vec![],
             }
         };
-        let block_count = need("block_count")? as usize;
-        let n_nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
-        let n_layers = block_count - n_nextn;
+        let n_heads = match g.arch_key("attention.head_count") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
+            Some(v) => v.as_u64().unwrap_or(0),
+            None => 0,
+        } as usize;
+        ensure!(n_heads > 0, "missing {arch}.attention.head_count");
         let kv_heads: Vec<u64> = match g.arch_key("attention.head_count_kv") {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().unwrap_or(0)).collect(),
             _ => bail!("{arch}.attention.head_count_kv must be a per-layer array (0 = KDA layer)"),
@@ -101,14 +115,19 @@ impl LingConfig {
             hidden: need("embedding_length")? as usize,
             n_layers,
             n_nextn,
-            vocab: g.tensor("token_embd.weight").map(|t| t.dims[1] as usize).context("no token_embd")?,
+            vocab: g
+                .tensor("token_embd.weight")
+                .map(|t| t.dims[1] as usize)
+                .ok()
+                .or_else(|| u("vocab_size").map(|v| v as usize))
+                .context("no token_embd or vocab_size")?,
             eps: g.arch_key("attention.layer_norm_rms_epsilon").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
-            n_heads: need("attention.head_count")? as usize,
+            n_heads,
             kda_dim: need("kda.head_dim")? as usize,
             d_conv: need("ssm.conv_kernel")? as usize,
             lower_bound,
             mla: MlaDims {
-                n_heads: need("attention.head_count")? as usize,
+                n_heads,
                 kv_lora: need("attention.kv_lora_rank")? as usize,
                 qk_nope: qk_head - qk_rope,
                 qk_rope,
@@ -787,6 +806,11 @@ pub struct LingBackend {
     k: Kernels,
     lk: LingKernels,
     canon: Option<crate::w4_marlin::CanonicalLinear>,
+    fp8: Option<crate::w4_marlin::Fp8Kernels>,
+    /// Canonical packed `TLLM-FP8` dense weights keyed by each repacked `QuantWeight`'s live stub device pointer.
+    fp8_weights: HashMap<u64, CudaSlice<u8>>,
+    /// Per-step activation scratch `(act_fp8 [max_rows * max_fp8_in], act_scale [max_rows])` for `Fp8Kernels`.
+    fp8_scratch: std::cell::RefCell<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
     i8moe: Option<crate::w4_marlin::I8MoeKernels>,
     i8moe_min: usize,
     layers: Vec<Layer>,
@@ -823,6 +847,52 @@ pub struct LingBackend {
     /// bf16 dequantisation scratch (weight, activation) of the dense prefill GEMM, grown on demand
     dense_scratch: std::cell::RefCell<DenseScratch>,
     prof_acc: std::cell::RefCell<(Option<std::time::Instant>, std::collections::BTreeMap<&'static str, f64>)>,
+}
+
+/// Visit every dense projection weight routed through [`LingBackend::mm`] (excludes `token_embd` and `router`).
+fn for_each_dense_mut(
+    layers: &mut [Layer],
+    lm_head: Option<&mut QuantWeight>,
+    mut f: impl FnMut(&mut QuantWeight) -> Result<()>,
+) -> Result<()> {
+    if let Some(w) = lm_head {
+        f(w)?;
+    }
+    for l in layers {
+        match &mut l.mix {
+            Mix::Kda(w) => {
+                for qw in [&mut w.q, &mut w.k, &mut w.v, &mut w.f_a, &mut w.g_a, &mut w.beta, &mut w.out] {
+                    f(qw)?;
+                }
+            }
+            Mix::Mla(w) => {
+                for qw in [&mut w.kv_a, &mut w.gate, &mut w.out] {
+                    f(qw)?;
+                }
+                match &mut w.q {
+                    QProj::Plain(q) => f(q)?,
+                    QProj::Lora { a, b, .. } => {
+                        f(a)?;
+                        f(b)?;
+                    }
+                }
+            }
+        }
+        match &mut l.ffn {
+            Ffn::Dense { gate, up, down } => {
+                for qw in [gate, up, down] {
+                    f(qw)?;
+                }
+            }
+            Ffn::Moe(m) => {
+                for qw in [&mut m.sh_gate, &mut m.sh_up, &mut m.sh_down] {
+                    f(qw)?;
+                }
+            }
+            Ffn::Pending => {}
+        }
+    }
+    Ok(())
 }
 
 /// bf16 (weight, activation) scratch of the dense prefill GEMM
@@ -1096,17 +1166,10 @@ impl LingBackend {
                     need as f64 / 1e9,
                     budget as f64 / 1e9
                 );
-                let mut rem_tiered = 0usize;
-                for j in il..hi {
-                    let pj = format!("blk.{j}");
-                    let j_need = (expert_bytes(&g, &format!("{pj}.ffn_gate_exps.weight"))?
-                        + expert_bytes(&g, &format!("{pj}.ffn_up_exps.weight"))?
-                        + expert_bytes(&g, &format!("{pj}.ffn_down_exps.weight"))?)
-                        as u64;
-                    if j_need > budget {
-                        rem_tiered += 1;
-                    }
-                }
+                // Once a layer enters Tiered, reserve all remaining VRAM for the tiered slot
+                // pool so smaller tail layers don't steal from the pool budget.
+                budget = 0;
+                let rem_tiered = hi - il;
                 let mut rem_shared_router_bytes = 0u64;
                 for j in (il + 1)..hi {
                     let pj = format!("blk.{j}");
@@ -1332,6 +1395,77 @@ impl LingBackend {
                 );
             }
         }
+        // ---- block-FP8 (`TLLM-FP8`) dense repack (only loads PTX if FP8E4M3 dense weights exist) ----
+        let mut fp8_n = 0usize;
+        let mut fp8_extra = 0u64;
+        let mut fp8_peak_packed = 0u64;
+        let mut fp8_max_in = 0usize;
+        for_each_dense_mut(&mut layers, lm_head.as_mut(), |qw| {
+            if qw.ty == GgmlType::FP8E4M3 && crate::w4_marlin::Fp8Kernels::can_dispatch(qw.n_in, qw.n_out) {
+                let packed = crate::w4_marlin::Fp8Kernels::packed_bytes(qw.n_in, qw.n_out) as u64;
+                fp8_extra = fp8_extra.saturating_add(packed.saturating_sub(qw.bytes.len() as u64));
+                fp8_peak_packed = fp8_peak_packed.max(packed);
+                fp8_max_in = fp8_max_in.max(qw.n_in);
+                fp8_n += 1;
+            }
+            Ok(())
+        })?;
+        let mut fp8_weights: HashMap<u64, CudaSlice<u8>> = HashMap::new();
+        let fp8 = if fp8_n > 0 {
+            match crate::w4_marlin::Fp8Kernels::load(&ctx) {
+                Ok(Some(k)) => Some(k),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!("Ling: Fp8Kernels PTX failed to load ({e}); using fallback FP8 kernels");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut fp8_scratch = None;
+        if let Some(fp8k) = &fp8 {
+            let scratch_bytes =
+                (max_rows.saturating_mul(fp8_max_in) + max_rows.saturating_mul(std::mem::size_of::<f32>())) as u64;
+            let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+            let need =
+                fp8_peak_packed.saturating_add(fp8_extra).saturating_add(scratch_bytes).saturating_add(256u64 << 20);
+            if free > need {
+                let tr = std::time::Instant::now();
+                let mut n_rep = 0usize;
+                for_each_dense_mut(&mut layers, lm_head.as_mut(), |qw| {
+                    if qw.ty == GgmlType::FP8E4M3 && crate::w4_marlin::Fp8Kernels::can_dispatch(qw.n_in, qw.n_out) {
+                        let packed = crate::w4_marlin::Fp8Kernels::packed_bytes(qw.n_in, qw.n_out);
+                        let mut q = s.alloc_zeros::<u8>(packed)?;
+                        fp8k.repack_e4m3(&s, &mut q, &qw.bytes, qw.n_in, qw.n_out)?;
+                        s.synchronize()?;
+                        let stub = s.alloc_zeros::<u8>(16)?;
+                        let key = stub.device_ptr(&s).0;
+                        qw.bytes = stub;
+                        fp8_weights.insert(key, q);
+                        n_rep += 1;
+                    }
+                    Ok(())
+                })?;
+                if n_rep > 0 {
+                    fp8_scratch = Some((s.alloc_zeros::<u8>(max_rows * fp8_max_in)?, s.alloc_zeros::<f32>(max_rows)?));
+                    tracing::info!(
+                        repacked = n_rep,
+                        native_fp8_mma = fp8k.is_native_fp8_mma(),
+                        extra_mib = format_args!("{:.1}", fp8_extra as f64 / (1u64 << 20) as f64),
+                        scratch_mib = format_args!("{:.1}", scratch_bytes as f64 / (1u64 << 20) as f64),
+                        ms = format_args!("{:.1}", tr.elapsed().as_secs_f64() * 1e3),
+                        "Ling: TLLM-FP8 dense repack complete"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    free_mib = free >> 20,
+                    need_mib = need >> 20,
+                    "Ling: skipping TLLM-FP8 dense repack (insufficient VRAM headroom)"
+                );
+            }
+        }
         // ---- TLLM-INT8 grouped-MoE repack (routed experts, keeps raw dev for decode fallback) ----
         if let (Some(can), Some(_)) = (&canon, &i8moe) {
             if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && c.n_experts <= 512 {
@@ -1454,6 +1588,9 @@ impl LingBackend {
             k,
             lk,
             canon,
+            fp8,
+            fp8_weights,
+            fp8_scratch: std::cell::RefCell::new(fp8_scratch),
             i8moe,
             i8moe_min: std::env::var("TLLM_LING_I8MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
             layers,
@@ -1563,6 +1700,22 @@ impl LingBackend {
         act: &CudaSlice<u8>,
         m: usize,
     ) -> Result<()> {
+        if w.ty == GgmlType::FP8E4M3 {
+            if let Some(fp8k) = &self.fp8 {
+                let key = w.bytes.device_ptr(&self.s).0;
+                if let Some(q) = self.fp8_weights.get(&key) {
+                    let mut sc_guard = self.fp8_scratch.borrow_mut();
+                    if let Some((act_fp8, act_scale)) = sc_guard.as_mut() {
+                        if fp8k.try_matmul_f32(&self.s, y, x, q, None, act_fp8, act_scale, m, w.n_in, w.n_out)? {
+                            if w.out_scale != 1.0 {
+                                self.k.scale(y, w.out_scale, (m * w.n_out) as u32)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let a = if m == 1 && w.n_in.is_multiple_of(32) { Some(act) } else { None };
         if let Some(c) = &self.canon {
             if c.try_matmul(&self.k, w, y, x, a, m as u32)? {
@@ -2787,6 +2940,106 @@ impl Backend for LingBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_ling_gguf(
+        arch: &str,
+        n_layers: usize,
+        n_nextn: usize,
+        n_dense: usize,
+        kv_every: usize,
+        n_experts: usize,
+        top_k: usize,
+        n_groups: usize,
+        rope_theta: f64,
+        hidden: usize,
+        exp_ff: usize,
+        vocab: usize,
+        q_lora: Option<usize>,
+        clamp_scalar: Option<f32>,
+    ) -> Gguf {
+        let n_blocks = n_layers + n_nextn;
+        let kv_per_layer: Vec<Value> =
+            (0..n_blocks).map(|i| Value::U32(if i < n_layers && (i + 1) % kv_every == 0 { 1 } else { 0 })).collect();
+        let mut b = tllm_gguf::write::Builder::new()
+            .kv("general.architecture", Value::String(arch.into()))
+            .kv(&format!("{arch}.block_count"), Value::U32(n_blocks as u32))
+            .kv(&format!("{arch}.nextn_predict_layers"), Value::U32(n_nextn as u32))
+            .kv(&format!("{arch}.embedding_length"), Value::U32(hidden as u32))
+            .kv(&format!("{arch}.attention.head_count"), Value::U32(32))
+            .kv(&format!("{arch}.attention.head_count_kv"), Value::Array(kv_per_layer))
+            .kv(&format!("{arch}.attention.kv_lora_rank"), Value::U32(512))
+            .kv(&format!("{arch}.attention.key_length_mla"), Value::U32(192))
+            .kv(&format!("{arch}.attention.value_length_mla"), Value::U32(128))
+            .kv(&format!("{arch}.rope.dimension_count"), Value::U32(64))
+            .kv(&format!("{arch}.rope.freq_base"), Value::F64(rope_theta))
+            .kv(&format!("{arch}.kda.head_dim"), Value::U32(128))
+            .kv(&format!("{arch}.ssm.conv_kernel"), Value::U32(4))
+            .kv(&format!("{arch}.leading_dense_block_count"), Value::U32(n_dense as u32))
+            .kv(&format!("{arch}.feed_forward_length"), Value::U32(12288))
+            .kv(&format!("{arch}.expert_feed_forward_length"), Value::U32(exp_ff as u32))
+            .kv(&format!("{arch}.expert_count"), Value::U32(n_experts as u32))
+            .kv(&format!("{arch}.expert_used_count"), Value::U32(top_k as u32))
+            .kv(&format!("{arch}.expert_group_count"), Value::U32(n_groups as u32))
+            .kv(&format!("{arch}.expert_group_used_count"), Value::U32(1))
+            .kv(&format!("{arch}.vocab_size"), Value::U32(vocab as u32));
+        if let Some(ql) = q_lora {
+            b = b.kv(&format!("{arch}.attention.q_lora_rank"), Value::U32(ql as u32));
+        }
+        if let Some(cl) = clamp_scalar {
+            b = b.kv(&format!("{arch}.swiglu_clamp_exp"), Value::F32(cl));
+        }
+        let path =
+            std::env::temp_dir().join(format!("tllm_ling_cfg_{}_{}_{}.gguf", std::process::id(), arch, n_blocks));
+        std::fs::write(&path, b.build()).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        g
+    }
+
+    #[test]
+    fn ling_33_flash_config_and_arch_aliases() {
+        for arch in ["bailingmoe3", "bailing_moe_v3", "bailing_moe_v3_vl", "bailingmoe3_vl"] {
+            let g =
+                build_ling_gguf(arch, 72, 1, 4, 8, 512, 8, 8, 20_000_000.0, 4096, 1280, 157184, Some(1536), Some(7.0));
+            let cfg = LingConfig::from_gguf(&g).unwrap();
+            assert_eq!(cfg.n_layers, 72);
+            assert_eq!(cfg.n_nextn, 1);
+            assert_eq!(cfg.n_dense, 4);
+            assert_eq!(cfg.n_kda_layers(), 63);
+            assert_eq!(cfg.n_mla_layers(), 9);
+            assert_eq!(cfg.n_experts, 512);
+            assert_eq!(cfg.top_k, 8);
+            assert_eq!(cfg.rope_theta, 20_000_000.0);
+            assert_eq!(cfg.hidden, 4096);
+            assert_eq!(cfg.n_ff_exp, 1280);
+            assert_eq!(cfg.vocab, 157184);
+            assert_eq!(cfg.q_lora, 1536);
+            assert_eq!(cfg.clamp_exp.len(), 73);
+            assert_eq!(cfg.clamp_exp[71], 7.0);
+        }
+    }
+
+    #[test]
+    fn ling_32_air_config_compat() {
+        let g = build_ling_gguf("bailingmoe3", 42, 0, 1, 6, 256, 8, 8, 6_000_000.0, 4096, 1536, 157184, None, None);
+        let cfg = LingConfig::from_gguf(&g).unwrap();
+        assert_eq!(cfg.n_layers, 42);
+        assert_eq!(cfg.n_nextn, 0);
+        assert_eq!(cfg.n_dense, 1);
+        assert_eq!(cfg.n_kda_layers(), 35);
+        assert_eq!(cfg.n_mla_layers(), 7);
+        assert_eq!(cfg.n_experts, 256);
+        assert_eq!(cfg.q_lora, 0);
+    }
+
+    #[test]
+    fn ling_config_rejects_bad_arch_or_nextn() {
+        let bad_arch = build_ling_gguf("llama", 4, 0, 1, 2, 32, 2, 1, 10_000.0, 256, 256, 1024, None, None);
+        assert!(LingConfig::from_gguf(&bad_arch).is_err());
+
+        let bad_nextn = build_ling_gguf("bailingmoe3", 0, 2, 0, 1, 32, 2, 1, 10_000.0, 256, 256, 1024, None, None);
+        assert!(LingConfig::from_gguf(&bad_nextn).is_err());
+    }
 
     /// `TLLM_LING_PEERS=1,2`: extra GPUs for a layer split.
     fn test_peers() -> Vec<usize> {
