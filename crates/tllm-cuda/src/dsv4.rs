@@ -967,6 +967,12 @@ impl Dsv4Backend {
         // keep the score matrix (`rows x score_cap` f32) within 256 MiB
         let max_rows = opts.max_rows.clamp(1, ((256usize << 20) / 4 / score_cap).max(1));
         let tp = TpGroup::new(&opts.ordinals)?;
+        // On <= 28 GiB GPUs (e.g. 24 GiB A5000/4090), cap prefill chunk rows at 128 to trim
+        // `Self::scratch` from ~6.8 GiB to ~1.7 GiB/GPU — freeing ~5 GiB/GPU for more resident
+        // MoE layers, deeper tiered slot pools, and concurrent B=32 `SeqState` KV caches.
+        let min_total_vram =
+            tp.ctxs.iter().filter_map(|c| c.mem_get_info().ok().map(|(_, t)| t as u64)).min().unwrap_or(u64::MAX);
+        let max_rows = if min_total_vram <= (28u64 << 30) { max_rows.min(128) } else { max_rows };
         let t0 = std::time::Instant::now();
         let n = cfg.hidden;
         let per_e = cfg.n_experts.div_ceil(w);
@@ -1246,7 +1252,7 @@ impl Dsv4Backend {
             let reserve =
                 std::env::var("TLLM_DSV4_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
             let tiered_reserve =
-                std::env::var("TLLM_DSV4_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512)
+                std::env::var("TLLM_DSV4_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1536)
                     << 20;
             let tiered_slots_override =
                 std::env::var("TLLM_DSV4_TIERED_SLOTS").ok().and_then(|v| v.parse::<usize>().ok());
