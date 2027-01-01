@@ -1537,7 +1537,7 @@ fn main(
     }
     let g = gate[i];
     // sqrt(2 / pi) = 0.7978845608
-    let inner = 0.7978845608 * (g + 0.044715 * g * g * g);
+    let inner = clamp(0.7978845608 * (g + 0.044715 * g * g * g), -15.0, 15.0);
     let gelu = 0.5 * g * (1.0 + tanh(inner));
     out[i] = gelu * up[i];
 }

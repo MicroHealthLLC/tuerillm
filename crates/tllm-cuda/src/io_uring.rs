@@ -713,7 +713,9 @@ mod imp {
     )
 )))]
 mod imp {
+    #[cfg(unix)]
     use super::ReadOp;
+    #[cfg(unix)]
     use std::io;
 
     #[allow(dead_code)]

@@ -271,7 +271,7 @@ fn main(
     }
     var v = a[i] * params.scale;
     if (params.cap > 0.0) {
-        v = params.cap * tanh(v / params.cap);
+        v = params.cap * tanh(clamp(v / params.cap, -15.0, 15.0));
     }
     a[i] = v;
 }

@@ -5495,13 +5495,26 @@ impl Hy4Backend {
                 // SAFETY: bind live context owned by `self.tp.ctxs[gi]` before stream capture.
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for CUDA graph capture
                 let _ = unsafe { cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx()) };
-                let s = &self.devs[gi].s;
-                if let Err(e) = s.synchronize() {
+                if let Err(e) = self.devs[gi].s.synchronize() {
                     tracing::warn!(rank = gi, err = %e, "hy_v4_flash: sync before graph capture failed; running eagerly");
                     self.graph_broken = true;
                     return Ok(false);
                 }
-                let begin = s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+                // `tp.streams[gi]` is `ctx.default_stream()` (legacy stream 0), which CUDA forbids capturing
+                // directly (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`). Capture on a dedicated non-default stream
+                // by temporarily rebinding `self.devs[gi].s` and `self.tp.kernels[gi]` (reusing its scratch
+                // buffers with no dangling pointers), then launch the instantiated graph on `self.devs[gi].s`.
+                let cap_s = match self.tp.ctxs[gi].new_stream() {
+                    Ok(cs) => cs,
+                    Err(e) => {
+                        tracing::warn!(rank = gi, err = %e, "hy_v4_flash: new_stream for graph capture failed; running eagerly");
+                        self.graph_broken = true;
+                        return Ok(false);
+                    }
+                };
+                let prev_s = std::mem::replace(&mut self.devs[gi].s, cap_s.clone());
+                self.tp.kernels[gi].set_stream(cap_s.clone());
+                let begin = cap_s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
                 let (rec, cap) = match begin {
                     Ok(()) => {
                         let rec = run_rank_m1_body(
@@ -5520,10 +5533,13 @@ impl Hy4Backend {
                             self.score_cap,
                             self.mla_tstride,
                         );
-                        (rec, s.end_capture(cu::CUgraphInstantiate_flags(0)))
+                        (rec, cap_s.end_capture(cu::CUgraphInstantiate_flags(0)))
                     }
                     Err(e) => (Err(e.into()), Ok(None)),
                 };
+                self.tp.kernels[gi].set_stream(prev_s.clone());
+                self.devs[gi].s = prev_s;
+                drop(cap_s);
                 match (rec, cap) {
                     (Ok(()), Ok(Some(g))) => {
                         if let Err(e) = g.upload() {

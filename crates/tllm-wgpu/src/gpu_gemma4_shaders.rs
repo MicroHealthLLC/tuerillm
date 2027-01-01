@@ -362,7 +362,7 @@ fn main(
     let t = i / params.n_ple;
     let j = i - t * params.n_ple;
     let g = gt[i];
-    let inner = 0.7978846 * (g + 0.044715 * g * g * g);
+    let inner = clamp(0.7978846 * (g + 0.044715 * g * g * g), -15.0, 15.0);
     let gelu = 0.5 * g * (1.0 + tanh(inner));
     out[i] = gelu * ple[t * params.row + params.off + j];
 }
@@ -609,7 +609,7 @@ fn main(
     }
     if (tid < 4u) {
         let g = part[tid * 128u];
-        let inner = 0.7978846 * (g + 0.044715 * g * g * g);
+        let inner = clamp(0.7978846 * (g + 0.044715 * g * g * g), -15.0, 15.0);
         let gelu = 0.5 * g * (1.0 + tanh(inner));
         out[t * params.n_ple + j0 + tid] = gelu * ple[t * params.ple_row + params.ple_off + j0 + tid];
     }
