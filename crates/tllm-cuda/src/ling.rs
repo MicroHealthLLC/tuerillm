@@ -1317,12 +1317,14 @@ impl LingBackend {
                     let slot_bytes = layer_i8_slot_bytes[idx];
                     let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
                     // `tmp` is already allocated in `repack_tmp`; reserve only one expert's `I8tcWeight`.
+                    let align_slack = (rem_tiered.max(1) as u64).saturating_mul(4u64 << 20);
                     let headroom = tiered_reserve
                         .saturating_add(kda_state_reserve)
                         .saturating_add(dense_scratch_bytes)
                         .saturating_add(i8_scratch_bytes)
                         .saturating_add(rem_shared_router_bytes)
                         .saturating_add(ptr_table_bytes)
+                        .saturating_add(align_slack)
                         .saturating_add(slot_bytes);
                     let cur_free = ctx.mem_get_info()?.0 as u64;
                     ensure!(
