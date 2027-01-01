@@ -75,7 +75,13 @@ impl EngramCfg {
         self.token_map.get(t as usize).copied().unwrap_or(DEAD)
     }
 
+    pub fn is_valid(&self, tok: u32) -> bool {
+        self.cid(tok) != DEAD
+    }
+
     /// Table rows `[n_cols]` of the token at position `p` of history `h` for Engram module `e`.
+    /// Matches llama.cpp PR #32517 `engram_hash`: each history slot falls back to `pad` independently
+    /// (a dead/missing history token does NOT latch later positions to `pad`).
     pub fn rows(&self, e: usize, h: &[u32], p: usize) -> Vec<usize> {
         let n_cols = self.n_cols();
         let mult = &self.mult[e * self.ngram..];
@@ -83,13 +89,11 @@ impl EngramCfg {
         let offs = &self.offsets[e * n_cols..];
         let pad = self.token_map[self.pad_id] as u64;
         let mut toks = vec![0u64; self.ngram];
-        let mut c = self.cid(h[p]);
-        let mut blocked = c == DEAD;
-        toks[0] = if blocked { pad } else { c as u64 };
+        let c0 = self.cid(h[p]);
+        toks[0] = if c0 == DEAD { pad } else { c0 as u64 };
         for s in 1..self.ngram {
-            c = if p < s { DEAD } else { self.cid(h[p - s]) };
-            blocked = blocked || c == DEAD;
-            toks[s] = if blocked { pad } else { c as u64 };
+            let c = if p < s { DEAD } else { self.cid(h[p - s]) };
+            toks[s] = if c == DEAD { pad } else { c as u64 };
         }
         let mut rolling = toks[0].wrapping_mul(mult[0]);
         let mut out = vec![0usize; n_cols];
@@ -621,6 +625,9 @@ fn sigmoid_f32(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Reference Hy4.1 Engram RMS-norm epsilon (`FLT_EPSILON`, not `attention.layer_norm_rms_epsilon`).
+const HY_V4_FLASH_ENGRAM_EPS: f32 = 1.1920929e-7;
+
 /// Evaluate `Hy4.1` identity-mix HC (`fn_out = 2*hc = 8`, `base[8]`, `scale[2]`) into packed `[rows, 24]` rows
 /// consumed by `dsv4_hc_pre_f32` / `dsv4_hc_post_f32` with `H_res = I_4`.
 #[cfg(test)]
@@ -639,7 +646,7 @@ fn hc_eval_identity(
         let ob = &mut out[r * 24..(r + 1) * 24];
         for i in 0..4 {
             ob[i] = sigmoid_f32(rb[i] * scale[0] + base[i]) + hc_eps;
-            ob[4 + i] = hc_magnitude * sigmoid_f32(rb[4 + i] * scale[1] + base[4 + i]);
+            ob[4 + i] = hc_magnitude * sigmoid_f32(rb[4 + i] * scale[1] + base[4 + i]) + hc_eps;
             ob[8 + i + 4 * i] = 1.0;
         }
     }
@@ -757,6 +764,7 @@ LOOP_ID:
 	add.f32 %f11, %f11, %f5;
 	rcp.approx.f32 %f11, %f11;
 	mul.f32 %f11, %f11, %f1;
+	add.f32 %f11, %f11, %f0;
 	st.global.f32 [%rd11+16], %f11;
 
 	add.u32 %r5, %r5, 1;
@@ -896,6 +904,701 @@ DONE_RD:
 DONE_MK:
 	ret;
 }
+
+// Per-(row, col) RMS-norm in-place * engram_lookup_norm[col, d] * valid[row]
+// Grid: (rows * nc, 1, 1), Block: (128, 1, 1)
+.visible .entry hy4_engram_norm_rows_f32(
+	.param .u64 p_emb,
+	.param .u64 p_lnorm,
+	.param .u64 p_valid,
+	.param .u32 p_hd,
+	.param .u32 p_nc,
+	.param .f32 p_eps
+)
+{
+	.shared .align 16 .b8 enr_smem[16];
+	.reg .pred %p<4>;
+	.reg .b32 %r<16>;
+	.reg .b64 %rd<16>;
+	.reg .f32 %f<12>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %tid.x;
+	ld.param.u32 %r2, [p_hd];
+	ld.param.u32 %r3, [p_nc];
+	ld.param.f32 %f0, [p_eps];
+
+	div.u32 %r4, %r0, %r3;
+	rem.u32 %r5, %r0, %r3;
+
+	ld.param.u64 %rd0, [p_emb];
+	ld.param.u64 %rd1, [p_lnorm];
+	ld.param.u64 %rd2, [p_valid];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+
+	mul.wide.u32 %rd3, %r0, %r2;
+	shl.b64 %rd3, %rd3, 2;
+	add.u64 %rd4, %rd0, %rd3;
+
+	mul.wide.u32 %rd5, %r5, %r2;
+	shl.b64 %rd5, %rd5, 2;
+	add.u64 %rd6, %rd1, %rd5;
+
+	mul.wide.u32 %rd7, %r4, 4;
+	add.u64 %rd7, %rd2, %rd7;
+	ld.global.nc.u32 %r6, [%rd7];
+	setp.eq.u32 %p0, %r6, 0;
+	@!%p0 bra ENR_NORM;
+
+	mov.f32 %f1, 0f00000000;
+	mov.u32 %r7, %r1;
+ENR_ZLOOP:
+	setp.lt.u32 %p1, %r7, %r2;
+	@!%p1 bra ENR_DONE;
+	mul.wide.u32 %rd8, %r7, 4;
+	add.u64 %rd9, %rd4, %rd8;
+	st.global.f32 [%rd9], %f1;
+	add.u32 %r7, %r7, 128;
+	bra ENR_ZLOOP;
+
+ENR_NORM:
+	mov.f32 %f2, 0f00000000;
+	mov.u32 %r7, %r1;
+ENR_SLOOP:
+	setp.lt.u32 %p1, %r7, %r2;
+	@!%p1 bra ENR_RED;
+	mul.wide.u32 %rd8, %r7, 4;
+	add.u64 %rd9, %rd4, %rd8;
+	ld.global.f32 %f3, [%rd9];
+	fma.rn.f32 %f2, %f3, %f3, %f2;
+	add.u32 %r7, %r7, 128;
+	bra ENR_SLOOP;
+
+ENR_RED:
+	shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff;
+	add.f32 %f2, %f2, %f4;
+	shfl.sync.bfly.b32 %f4, %f2, 8, 31, 0xffffffff;
+	add.f32 %f2, %f2, %f4;
+	shfl.sync.bfly.b32 %f4, %f2, 4, 31, 0xffffffff;
+	add.f32 %f2, %f2, %f4;
+	shfl.sync.bfly.b32 %f4, %f2, 2, 31, 0xffffffff;
+	add.f32 %f2, %f2, %f4;
+	shfl.sync.bfly.b32 %f4, %f2, 1, 31, 0xffffffff;
+	add.f32 %f2, %f2, %f4;
+
+	cvta.shared.u64 %rd10, enr_smem;
+	and.b32 %r8, %r1, 31;
+	shr.u32 %r9, %r1, 5;
+	setp.eq.u32 %p2, %r8, 0;
+	mul.wide.u32 %rd11, %r9, 4;
+	add.u64 %rd11, %rd10, %rd11;
+	@%p2 st.f32 [%rd11], %f2;
+	bar.sync 0;
+
+	ld.f32 %f5, [%rd10];
+	ld.f32 %f6, [%rd10+4];
+	ld.f32 %f7, [%rd10+8];
+	ld.f32 %f8, [%rd10+12];
+	add.f32 %f5, %f5, %f6;
+	add.f32 %f7, %f7, %f8;
+	add.f32 %f5, %f5, %f7;
+
+	cvt.rn.f32.u32 %f9, %r2;
+	div.rn.f32 %f5, %f5, %f9;
+	add.f32 %f5, %f5, %f0;
+	sqrt.rn.f32 %f5, %f5;
+	div.rn.f32 %f5, 0f3F800000, %f5;
+
+	mov.u32 %r7, %r1;
+ENR_WLOOP:
+	setp.lt.u32 %p1, %r7, %r2;
+	@!%p1 bra ENR_DONE;
+	mul.wide.u32 %rd8, %r7, 4;
+	add.u64 %rd9, %rd4, %rd8;
+	add.u64 %rd12, %rd6, %rd8;
+	ld.global.f32 %f10, [%rd9];
+	ld.global.nc.f32 %f11, [%rd12];
+	mul.f32 %f10, %f10, %f5;
+	mul.f32 %f10, %f10, %f11;
+	st.global.f32 [%rd9], %f10;
+	add.u32 %r7, %r7, 128;
+	bra ENR_WLOOP;
+ENR_DONE:
+	ret;
+}
+
+// Hy4.1 Engram apply (PR #32517 build_engram):
+// kv = e_kv + kv_b; key = kv[s], value = kv[4]
+// dot = sum(rms(x[s], eps) * rms(key, eps) * gate[s]) / sqrt(n)
+// g = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot))
+// signal = rms(value, eps) * pre_gamma
+// res[s] += signal * (g + hc_scale[s])   (skipped when valid[row] == 0)
+// Grid: (rows, 4, 1), Block: (256, 1, 1)
+.visible .entry hy4_engram_apply_f32(
+	.param .u64 p_res,
+	.param .u64 p_kv,
+	.param .u64 p_kv_b,
+	.param .u64 p_gate,
+	.param .u64 p_hc_scale,
+	.param .u64 p_pre_gamma,
+	.param .u64 p_valid,
+	.param .u32 p_n,
+	.param .f32 p_eps
+)
+{
+	.shared .align 16 .b8 ea_smem[96];
+	.reg .pred %p<5>;
+	.reg .b32 %r<16>;
+	.reg .b64 %rd<24>;
+	.reg .f32 %f<28>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ctaid.y;
+	mov.u32 %r2, %tid.x;
+	ld.param.u32 %r3, [p_n];
+	ld.param.f32 %f0, [p_eps];
+
+	ld.param.u64 %rd0, [p_valid];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r0, 4;
+	add.u64 %rd1, %rd0, %rd1;
+	ld.global.nc.u32 %r4, [%rd1];
+	setp.eq.u32 %p0, %r4, 0;
+	@%p0 bra EA_DONE;
+
+	ld.param.u64 %rd2, [p_res];
+	ld.param.u64 %rd3, [p_kv];
+	ld.param.u64 %rd4, [p_kv_b];
+	ld.param.u64 %rd5, [p_gate];
+	ld.param.u64 %rd6, [p_hc_scale];
+	ld.param.u64 %rd7, [p_pre_gamma];
+	cvta.to.global.u64 %rd2, %rd2;
+	cvta.to.global.u64 %rd3, %rd3;
+	cvta.to.global.u64 %rd4, %rd4;
+	cvta.to.global.u64 %rd5, %rd5;
+	cvta.to.global.u64 %rd6, %rd6;
+	cvta.to.global.u64 %rd7, %rd7;
+
+	mad.lo.u32 %r5, %r0, 4, %r1;
+	mul.wide.u32 %rd8, %r5, %r3;
+	shl.b64 %rd8, %rd8, 2;
+	add.u64 %rd2, %rd2, %rd8;
+
+	mad.lo.u32 %r6, %r0, 5, %r1;
+	mul.wide.u32 %rd9, %r6, %r3;
+	shl.b64 %rd9, %rd9, 2;
+	add.u64 %rd10, %rd3, %rd9;
+
+	mad.lo.u32 %r7, %r0, 5, 4;
+	mul.wide.u32 %rd11, %r7, %r3;
+	shl.b64 %rd11, %rd11, 2;
+	add.u64 %rd12, %rd3, %rd11;
+
+	mul.wide.u32 %rd13, %r1, %r3;
+	shl.b64 %rd13, %rd13, 2;
+	add.u64 %rd14, %rd4, %rd13;
+	add.u64 %rd5, %rd5, %rd13;
+	add.u64 %rd6, %rd6, %rd13;
+
+	mul.wide.u32 %rd15, %r3, 16;
+	add.u64 %rd16, %rd4, %rd15;
+
+	// Pass 1: sum of squares for x, key, value
+	mov.f32 %f1, 0f00000000;
+	mov.f32 %f2, 0f00000000;
+	mov.f32 %f3, 0f00000000;
+	mov.u32 %r8, %r2;
+EA_L1:
+	setp.lt.u32 %p1, %r8, %r3;
+	@!%p1 bra EA_R1;
+	mul.wide.u32 %rd17, %r8, 4;
+	add.u64 %rd18, %rd2, %rd17;
+	ld.global.f32 %f4, [%rd18];
+	add.u64 %rd18, %rd10, %rd17;
+	ld.global.nc.f32 %f5, [%rd18];
+	add.u64 %rd18, %rd14, %rd17;
+	ld.global.nc.f32 %f6, [%rd18];
+	add.f32 %f5, %f5, %f6;
+	add.u64 %rd18, %rd12, %rd17;
+	ld.global.nc.f32 %f7, [%rd18];
+	add.u64 %rd18, %rd16, %rd17;
+	ld.global.nc.f32 %f8, [%rd18];
+	add.f32 %f7, %f7, %f8;
+	fma.rn.f32 %f1, %f4, %f4, %f1;
+	fma.rn.f32 %f2, %f5, %f5, %f2;
+	fma.rn.f32 %f3, %f7, %f7, %f3;
+	add.u32 %r8, %r8, 256;
+	bra EA_L1;
+
+EA_R1:
+	shfl.sync.bfly.b32 %f9, %f1, 16, 31, 0xffffffff; add.f32 %f1, %f1, %f9;
+	shfl.sync.bfly.b32 %f9, %f1, 8, 31, 0xffffffff;  add.f32 %f1, %f1, %f9;
+	shfl.sync.bfly.b32 %f9, %f1, 4, 31, 0xffffffff;  add.f32 %f1, %f1, %f9;
+	shfl.sync.bfly.b32 %f9, %f1, 2, 31, 0xffffffff;  add.f32 %f1, %f1, %f9;
+	shfl.sync.bfly.b32 %f9, %f1, 1, 31, 0xffffffff;  add.f32 %f1, %f1, %f9;
+
+	shfl.sync.bfly.b32 %f9, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f9;
+	shfl.sync.bfly.b32 %f9, %f2, 8, 31, 0xffffffff;  add.f32 %f2, %f2, %f9;
+	shfl.sync.bfly.b32 %f9, %f2, 4, 31, 0xffffffff;  add.f32 %f2, %f2, %f9;
+	shfl.sync.bfly.b32 %f9, %f2, 2, 31, 0xffffffff;  add.f32 %f2, %f2, %f9;
+	shfl.sync.bfly.b32 %f9, %f2, 1, 31, 0xffffffff;  add.f32 %f2, %f2, %f9;
+
+	shfl.sync.bfly.b32 %f9, %f3, 16, 31, 0xffffffff; add.f32 %f3, %f3, %f9;
+	shfl.sync.bfly.b32 %f9, %f3, 8, 31, 0xffffffff;  add.f32 %f3, %f3, %f9;
+	shfl.sync.bfly.b32 %f9, %f3, 4, 31, 0xffffffff;  add.f32 %f3, %f3, %f9;
+	shfl.sync.bfly.b32 %f9, %f3, 2, 31, 0xffffffff;  add.f32 %f3, %f3, %f9;
+	shfl.sync.bfly.b32 %f9, %f3, 1, 31, 0xffffffff;  add.f32 %f3, %f3, %f9;
+
+	cvta.shared.u64 %rd19, ea_smem;
+	and.b32 %r9, %r2, 31;
+	shr.u32 %r10, %r2, 5;
+	setp.eq.u32 %p2, %r9, 0;
+	mul.wide.u32 %rd20, %r10, 4;
+	add.u64 %rd20, %rd19, %rd20;
+	@%p2 st.f32 [%rd20], %f1;
+	@%p2 st.f32 [%rd20+32], %f2;
+	@%p2 st.f32 [%rd20+64], %f3;
+	bar.sync 0;
+
+	mov.f32 %f10, 0f00000000;
+	mov.f32 %f11, 0f00000000;
+	mov.f32 %f12, 0f00000000;
+	mov.u32 %r11, 0;
+EA_S1:
+	mul.wide.u32 %rd21, %r11, 4;
+	add.u64 %rd21, %rd19, %rd21;
+	ld.f32 %f13, [%rd21];
+	ld.f32 %f14, [%rd21+32];
+	ld.f32 %f15, [%rd21+64];
+	add.f32 %f10, %f10, %f13;
+	add.f32 %f11, %f11, %f14;
+	add.f32 %f12, %f12, %f15;
+	add.u32 %r11, %r11, 1;
+	setp.lt.u32 %p3, %r11, 8;
+	@%p3 bra EA_S1;
+
+	cvt.rn.f32.u32 %f16, %r3;
+	div.rn.f32 %f10, %f10, %f16; add.f32 %f10, %f10, %f0; sqrt.rn.f32 %f10, %f10; div.rn.f32 %f10, 0f3F800000, %f10;
+	div.rn.f32 %f11, %f11, %f16; add.f32 %f11, %f11, %f0; sqrt.rn.f32 %f11, %f11; div.rn.f32 %f11, 0f3F800000, %f11;
+	div.rn.f32 %f12, %f12, %f16; add.f32 %f12, %f12, %f0; sqrt.rn.f32 %f12, %f12; div.rn.f32 %f12, 0f3F800000, %f12;
+
+	// Pass 2: gated dot product
+	mov.f32 %f17, 0f00000000;
+	mov.u32 %r8, %r2;
+EA_L2:
+	setp.lt.u32 %p1, %r8, %r3;
+	@!%p1 bra EA_R2;
+	mul.wide.u32 %rd17, %r8, 4;
+	add.u64 %rd18, %rd2, %rd17;
+	ld.global.f32 %f4, [%rd18];
+	add.u64 %rd18, %rd10, %rd17;
+	ld.global.nc.f32 %f5, [%rd18];
+	add.u64 %rd18, %rd14, %rd17;
+	ld.global.nc.f32 %f6, [%rd18];
+	add.f32 %f5, %f5, %f6;
+	add.u64 %rd18, %rd5, %rd17;
+	ld.global.nc.f32 %f18, [%rd18];
+	mul.f32 %f4, %f4, %f10;
+	mul.f32 %f5, %f5, %f11;
+	mul.f32 %f4, %f4, %f5;
+	fma.rn.f32 %f17, %f4, %f18, %f17;
+	add.u32 %r8, %r8, 256;
+	bra EA_L2;
+
+EA_R2:
+	shfl.sync.bfly.b32 %f9, %f17, 16, 31, 0xffffffff; add.f32 %f17, %f17, %f9;
+	shfl.sync.bfly.b32 %f9, %f17, 8, 31, 0xffffffff;  add.f32 %f17, %f17, %f9;
+	shfl.sync.bfly.b32 %f9, %f17, 4, 31, 0xffffffff;  add.f32 %f17, %f17, %f9;
+	shfl.sync.bfly.b32 %f9, %f17, 2, 31, 0xffffffff;  add.f32 %f17, %f17, %f9;
+	shfl.sync.bfly.b32 %f9, %f17, 1, 31, 0xffffffff;  add.f32 %f17, %f17, %f9;
+
+	bar.sync 0;
+	@%p2 st.f32 [%rd20], %f17;
+	bar.sync 0;
+
+	mov.f32 %f19, 0f00000000;
+	mov.u32 %r11, 0;
+EA_S2:
+	mul.wide.u32 %rd21, %r11, 4;
+	add.u64 %rd21, %rd19, %rd21;
+	ld.f32 %f20, [%rd21];
+	add.f32 %f19, %f19, %f20;
+	add.u32 %r11, %r11, 1;
+	setp.lt.u32 %p3, %r11, 8;
+	@%p3 bra EA_S2;
+
+	sqrt.rn.f32 %f21, %f16;
+	div.rn.f32 %f19, %f19, %f21;
+	abs.f32 %f22, %f19;
+	max.f32 %f22, %f22, 0f358637BD;
+	sqrt.rn.f32 %f22, %f22;
+	setp.lt.f32 %p4, %f19, 0f00000000;
+	neg.f32 %f23, %f22;
+	selp.f32 %f22, %f23, %f22, %p4;
+	max.f32 %f22, %f22, 0fC2B00000;
+	min.f32 %f22, %f22, 0f42B00000;
+	mul.f32 %f22, %f22, 0fBFB8AA3B;
+	ex2.approx.f32 %f22, %f22;
+	add.f32 %f22, %f22, 0f3F800000;
+	rcp.approx.f32 %f22, %f22;
+
+	// Pass 3: res[s] += (value * iv * pre_gamma) * (gate + hc_scale[s])
+	mov.u32 %r8, %r2;
+EA_L3:
+	setp.lt.u32 %p1, %r8, %r3;
+	@!%p1 bra EA_DONE;
+	mul.wide.u32 %rd17, %r8, 4;
+	add.u64 %rd18, %rd12, %rd17;
+	ld.global.nc.f32 %f7, [%rd18];
+	add.u64 %rd18, %rd16, %rd17;
+	ld.global.nc.f32 %f8, [%rd18];
+	add.f32 %f7, %f7, %f8;
+	add.u64 %rd18, %rd7, %rd17;
+	ld.global.nc.f32 %f24, [%rd18];
+	add.u64 %rd18, %rd6, %rd17;
+	ld.global.nc.f32 %f25, [%rd18];
+	mul.f32 %f7, %f7, %f12;
+	mul.f32 %f7, %f7, %f24;
+	add.f32 %f25, %f22, %f25;
+	add.u64 %rd18, %rd2, %rd17;
+	ld.global.f32 %f26, [%rd18];
+	fma.rn.f32 %f26, %f7, %f25, %f26;
+	st.global.f32 [%rd18], %f26;
+	add.u32 %r8, %r8, 256;
+	bra EA_L3;
+EA_DONE:
+	ret;
+}
+
+// Reorder trailing rot elements of each vector from interleaved pairs (2i, 2i+1) to NeoX halves (i, i+half).
+// Supports rot <= 128. Grid: (rows * nvec, 1, 1), Block: (64, 1, 1)
+.visible .entry hy4_interleaved_to_neox_f32(
+	.param .u64 p_x,
+	.param .u32 p_stride,
+	.param .u32 p_off,
+	.param .u32 p_rot
+)
+{
+	.shared .align 16 .b8 i2n_smem[512];
+	.reg .pred %p0;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<8>;
+	.reg .f32 %f<2>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %tid.x;
+	ld.param.u32 %r2, [p_stride];
+	ld.param.u32 %r3, [p_off];
+	ld.param.u32 %r4, [p_rot];
+	shr.u32 %r5, %r4, 1;
+
+	ld.param.u64 %rd0, [p_x];
+	cvta.to.global.u64 %rd0, %rd0;
+	mad.lo.u32 %r6, %r0, %r2, %r3;
+	mul.wide.u32 %rd1, %r6, 4;
+	add.u64 %rd1, %rd0, %rd1;
+
+	cvta.shared.u64 %rd2, i2n_smem;
+
+	setp.lt.u32 %p0, %r1, %r5;
+	@!%p0 bra I2N_SYNC;
+	shl.b32 %r7, %r1, 1;
+	mul.wide.u32 %rd3, %r7, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.f32 %f0, [%rd4];
+	ld.global.f32 %f1, [%rd4+4];
+	mul.wide.u32 %rd5, %r1, 4;
+	add.u64 %rd6, %rd2, %rd5;
+	st.f32 [%rd6], %f0;
+	mul.wide.u32 %rd7, %r5, 4;
+	add.u64 %rd6, %rd6, %rd7;
+	st.f32 [%rd6], %f1;
+
+I2N_SYNC:
+	bar.sync 0;
+	@!%p0 bra I2N_DONE;
+	mul.wide.u32 %rd5, %r1, 4;
+	add.u64 %rd6, %rd2, %rd5;
+	ld.f32 %f0, [%rd6];
+	mul.wide.u32 %rd7, %r5, 4;
+	add.u64 %rd6, %rd6, %rd7;
+	ld.f32 %f1, [%rd6];
+	add.u64 %rd4, %rd1, %rd5;
+	st.global.f32 [%rd4], %f0;
+	add.u64 %rd4, %rd4, %rd7;
+	st.global.f32 [%rd4], %f1;
+I2N_DONE:
+	ret;
+}
+
+// Absorbed MLA attention (lat=512, rot=64, row=576) with attn_sinks[h] and optional SWA window (0 = full causal).
+// Exact port of mla_attn_f32 + sink logit in softmax max/denominator + window lower bound.
+// Grid: (rows, nh, 1), Block: (256, 1, 1)
+.visible .entry hy4_mla_attn_sinks_f32(
+	.param .u64 p_ctx,
+	.param .u64 p_qv,
+	.param .u64 p_pool,
+	.param .u64 p_tables,
+	.param .u64 p_row_seg,
+	.param .u64 p_row_pos,
+	.param .u64 p_sinks,
+	.param .u32 p_nh,
+	.param .u32 p_tstride,
+	.param .u32 p_bs,
+	.param .f32 p_scale,
+	.param .u32 p_window
+)
+{
+	.shared .align 16 .b8 mas_smem[16448];
+	.reg .pred %p<6>;
+	.reg .b16 %rs<2>;
+	.reg .b32 %r<32>;
+	.reg .b64 %rd<16>;
+	.reg .f32 %f<52>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ctaid.y;
+	mov.u32 %r2, %tid.x;
+	and.b32 %r3, %r2, 31;
+	shr.u32 %r4, %r2, 5;
+
+	ld.param.u32 %r5, [p_nh];
+	ld.param.u32 %r6, [p_tstride];
+	ld.param.u32 %r7, [p_bs];
+	ld.param.u32 %r8, [p_window];
+	ld.param.f32 %f0, [p_scale];
+
+	ld.param.u64 %rd0, [p_ctx];
+	ld.param.u64 %rd1, [p_qv];
+	ld.param.u64 %rd2, [p_pool];
+	ld.param.u64 %rd3, [p_tables];
+	ld.param.u64 %rd4, [p_row_seg];
+	ld.param.u64 %rd5, [p_row_pos];
+	ld.param.u64 %rd6, [p_sinks];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	cvta.to.global.u64 %rd3, %rd3;
+	cvta.to.global.u64 %rd4, %rd4;
+	cvta.to.global.u64 %rd5, %rd5;
+	cvta.to.global.u64 %rd6, %rd6;
+
+	mul.wide.u32 %rd7, %r0, 4;
+	add.u64 %rd8, %rd4, %rd7;
+	ld.global.nc.u32 %r9, [%rd8];
+	add.u64 %rd8, %rd5, %rd7;
+	ld.global.nc.u32 %r10, [%rd8];
+
+	mov.u32 %r11, 0;
+	setp.gt.u32 %p0, %r8, 0;
+	add.u32 %r12, %r10, 1;
+	setp.gt.u32 %p1, %r12, %r8;
+	and.pred %p0, %p0, %p1;
+	sub.u32 %r13, %r12, %r8;
+	selp.u32 %r11, %r13, %r11, %p0;
+
+	mad.lo.u32 %r14, %r0, %r5, %r1;
+	mul.wide.u32 %rd8, %r14, 2304;
+	add.u64 %rd8, %rd1, %rd8;
+	mul.wide.u32 %rd9, %r3, 8;
+	add.u64 %rd8, %rd8, %rd9;
+
+	ld.global.nc.v2.f32 {%f1, %f2},   [%rd8];
+	ld.global.nc.v2.f32 {%f3, %f4},   [%rd8+256];
+	ld.global.nc.v2.f32 {%f5, %f6},   [%rd8+512];
+	ld.global.nc.v2.f32 {%f7, %f8},   [%rd8+768];
+	ld.global.nc.v2.f32 {%f9, %f10},  [%rd8+1024];
+	ld.global.nc.v2.f32 {%f11, %f12}, [%rd8+1280];
+	ld.global.nc.v2.f32 {%f13, %f14}, [%rd8+1536];
+	ld.global.nc.v2.f32 {%f15, %f16}, [%rd8+1792];
+	ld.global.nc.v2.f32 {%f17, %f18}, [%rd8+2048];
+
+	mov.f32 %f19, 0fFF800000;
+	mov.f32 %f20, 0f00000000;
+	mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000;
+	mov.f32 %f23, 0f00000000; mov.f32 %f24, 0f00000000;
+	mov.f32 %f25, 0f00000000; mov.f32 %f26, 0f00000000;
+	mov.f32 %f27, 0f00000000; mov.f32 %f28, 0f00000000;
+	mov.f32 %f29, 0f00000000; mov.f32 %f30, 0f00000000;
+	mov.f32 %f31, 0f00000000; mov.f32 %f32, 0f00000000;
+	mov.f32 %f33, 0f00000000; mov.f32 %f34, 0f00000000;
+	mov.f32 %f35, 0f00000000; mov.f32 %f36, 0f00000000;
+
+	mul.lo.u32 %r15, %r9, %r6;
+	mul.wide.u32 %rd10, %r15, 4;
+	add.u64 %rd10, %rd3, %rd10;
+
+	add.u32 %r16, %r11, %r4;
+MAS_KEY:
+	setp.le.u32 %p2, %r16, %r10;
+	@!%p2 bra MAS_MERGE;
+
+	div.u32 %r17, %r16, %r7;
+	rem.u32 %r18, %r16, %r7;
+	mul.wide.u32 %rd11, %r17, 4;
+	add.u64 %rd11, %rd10, %rd11;
+	ld.global.nc.u32 %r19, [%rd11];
+	mad.lo.u32 %r19, %r19, %r7, %r18;
+	mul.wide.u32 %rd11, %r19, 1152;
+	add.u64 %rd11, %rd2, %rd11;
+	mul.wide.u32 %rd12, %r3, 4;
+	add.u64 %rd11, %rd11, %rd12;
+
+	ld.global.nc.u32 %r20, [%rd11];
+	ld.global.nc.u32 %r21, [%rd11+128];
+	ld.global.nc.u32 %r22, [%rd11+256];
+	ld.global.nc.u32 %r23, [%rd11+384];
+	ld.global.nc.u32 %r24, [%rd11+512];
+	ld.global.nc.u32 %r25, [%rd11+640];
+	ld.global.nc.u32 %r26, [%rd11+768];
+	ld.global.nc.u32 %r27, [%rd11+896];
+	ld.global.nc.u32 %r28, [%rd11+1024];
+
+	mov.f32 %f37, 0f00000000;
+	mov.b32 {%rs0, %rs1}, %r20; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f1, %f38, %f37;  fma.rn.f32 %f37, %f2, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r21; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f3, %f38, %f37;  fma.rn.f32 %f37, %f4, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r22; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f5, %f38, %f37;  fma.rn.f32 %f37, %f6, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r23; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f7, %f38, %f37;  fma.rn.f32 %f37, %f8, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r24; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f9, %f38, %f37;  fma.rn.f32 %f37, %f10, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r25; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f11, %f38, %f37; fma.rn.f32 %f37, %f12, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r26; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f13, %f38, %f37; fma.rn.f32 %f37, %f14, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r27; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f15, %f38, %f37; fma.rn.f32 %f37, %f16, %f39, %f37;
+	mov.b32 {%rs0, %rs1}, %r28; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; fma.rn.f32 %f37, %f17, %f38, %f37; fma.rn.f32 %f37, %f18, %f39, %f37;
+
+	shfl.sync.bfly.b32 %f40, %f37, 16, 31, 0xffffffff; add.f32 %f37, %f37, %f40;
+	shfl.sync.bfly.b32 %f40, %f37, 8, 31, 0xffffffff;  add.f32 %f37, %f37, %f40;
+	shfl.sync.bfly.b32 %f40, %f37, 4, 31, 0xffffffff;  add.f32 %f37, %f37, %f40;
+	shfl.sync.bfly.b32 %f40, %f37, 2, 31, 0xffffffff;  add.f32 %f37, %f37, %f40;
+	shfl.sync.bfly.b32 %f40, %f37, 1, 31, 0xffffffff;  add.f32 %f37, %f37, %f40;
+	mul.f32 %f37, %f37, %f0;
+
+	setp.eq.f32 %p3, %f20, 0f00000000;
+	@%p3 mov.f32 %f41, %f37;
+	@%p3 mov.f32 %f42, 0f00000000;
+	@%p3 mov.f32 %f43, 0f3F800000;
+	@!%p3 max.f32 %f41, %f37, %f19;
+	@!%p3 sub.f32 %f42, %f19, %f41;
+	@!%p3 mul.f32 %f42, %f42, 0f3FB8AA3B;
+	@!%p3 ex2.approx.f32 %f42, %f42;
+	@!%p3 sub.f32 %f43, %f37, %f41;
+	@!%p3 mul.f32 %f43, %f43, 0f3FB8AA3B;
+	@!%p3 ex2.approx.f32 %f43, %f43;
+
+	fma.rn.f32 %f20, %f20, %f42, %f43;
+	mov.f32 %f19, %f41;
+
+	mov.b32 {%rs0, %rs1}, %r20; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f21, %f21, %f42; fma.rn.f32 %f21, %f43, %f38, %f21; mul.f32 %f22, %f22, %f42; fma.rn.f32 %f22, %f43, %f39, %f22;
+	mov.b32 {%rs0, %rs1}, %r21; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f23, %f23, %f42; fma.rn.f32 %f23, %f43, %f38, %f23; mul.f32 %f24, %f24, %f42; fma.rn.f32 %f24, %f43, %f39, %f24;
+	mov.b32 {%rs0, %rs1}, %r22; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f25, %f25, %f42; fma.rn.f32 %f25, %f43, %f38, %f25; mul.f32 %f26, %f26, %f42; fma.rn.f32 %f26, %f43, %f39, %f26;
+	mov.b32 {%rs0, %rs1}, %r23; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f27, %f27, %f42; fma.rn.f32 %f27, %f43, %f38, %f27; mul.f32 %f28, %f28, %f42; fma.rn.f32 %f28, %f43, %f39, %f28;
+	mov.b32 {%rs0, %rs1}, %r24; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f29, %f29, %f42; fma.rn.f32 %f29, %f43, %f38, %f29; mul.f32 %f30, %f30, %f42; fma.rn.f32 %f30, %f43, %f39, %f30;
+	mov.b32 {%rs0, %rs1}, %r25; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f31, %f31, %f42; fma.rn.f32 %f31, %f43, %f38, %f31; mul.f32 %f32, %f32, %f42; fma.rn.f32 %f32, %f43, %f39, %f32;
+	mov.b32 {%rs0, %rs1}, %r26; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f33, %f33, %f42; fma.rn.f32 %f33, %f43, %f38, %f33; mul.f32 %f34, %f34, %f42; fma.rn.f32 %f34, %f43, %f39, %f34;
+	mov.b32 {%rs0, %rs1}, %r27; cvt.f32.f16 %f38, %rs0; cvt.f32.f16 %f39, %rs1; mul.f32 %f35, %f35, %f42; fma.rn.f32 %f35, %f43, %f38, %f35; mul.f32 %f36, %f36, %f42; fma.rn.f32 %f36, %f43, %f39, %f36;
+
+	add.u32 %r16, %r16, 8;
+	bra MAS_KEY;
+
+MAS_MERGE:
+	cvta.shared.u64 %rd13, mas_smem;
+	setp.eq.u32 %p4, %r3, 0;
+	mul.wide.u32 %rd14, %r4, 4;
+	add.u64 %rd14, %rd13, %rd14;
+	@%p4 st.f32 [%rd14], %f19;
+	@%p4 st.f32 [%rd14+32], %f20;
+
+	mul.wide.u32 %rd14, %r4, 2048;
+	add.u64 %rd14, %rd13, %rd14;
+	add.u64 %rd14, %rd14, 64;
+	mul.wide.u32 %rd15, %r3, 8;
+	add.u64 %rd14, %rd14, %rd15;
+	st.f32 [%rd14],      %f21; st.f32 [%rd14+4],    %f22;
+	st.f32 [%rd14+256],  %f23; st.f32 [%rd14+260],  %f24;
+	st.f32 [%rd14+512],  %f25; st.f32 [%rd14+516],  %f26;
+	st.f32 [%rd14+768],  %f27; st.f32 [%rd14+772],  %f28;
+	st.f32 [%rd14+1024], %f29; st.f32 [%rd14+1028], %f30;
+	st.f32 [%rd14+1280], %f31; st.f32 [%rd14+1284], %f32;
+	st.f32 [%rd14+1536], %f33; st.f32 [%rd14+1540], %f34;
+	st.f32 [%rd14+1792], %f35; st.f32 [%rd14+1796], %f36;
+	bar.sync 0;
+
+	mul.wide.u32 %rd14, %r1, 4;
+	add.u64 %rd14, %rd6, %rd14;
+	ld.global.nc.f32 %f44, [%rd14];
+
+	mov.f32 %f45, %f44;
+	mov.u32 %r29, 0;
+MAS_MX:
+	mul.wide.u32 %rd14, %r29, 4;
+	add.u64 %rd14, %rd13, %rd14;
+	ld.f32 %f46, [%rd14];
+	max.f32 %f45, %f45, %f46;
+	add.u32 %r29, %r29, 1;
+	setp.lt.u32 %p5, %r29, 8;
+	@%p5 bra MAS_MX;
+
+	mov.f32 %f47, 0f00000000;
+	setp.gt.f32 %p5, %f44, 0fFF800000;
+	@%p5 sub.f32 %f48, %f44, %f45;
+	@%p5 mul.f32 %f48, %f48, 0f3FB8AA3B;
+	@%p5 ex2.approx.f32 %f47, %f48;
+
+	mov.u32 %r29, 0;
+MAS_DEN:
+	mul.wide.u32 %rd14, %r29, 4;
+	add.u64 %rd14, %rd13, %rd14;
+	ld.f32 %f46, [%rd14];
+	setp.gt.f32 %p5, %f46, 0fFF800000;
+	@%p5 ld.f32 %f48, [%rd14+32];
+	@%p5 sub.f32 %f49, %f46, %f45;
+	@%p5 mul.f32 %f49, %f49, 0f3FB8AA3B;
+	@%p5 ex2.approx.f32 %f49, %f49;
+	@%p5 fma.rn.f32 %f47, %f48, %f49, %f47;
+	add.u32 %r29, %r29, 1;
+	setp.lt.u32 %p5, %r29, 8;
+	@%p5 bra MAS_DEN;
+
+	setp.gt.f32 %p5, %f47, 0f00000000;
+	mov.f32 %f48, 0f00000000;
+	@%p5 div.rn.f32 %f48, 0f3F800000, %f47;
+
+	mul.wide.u32 %rd15, %r14, 2048;
+	add.u64 %rd15, %rd0, %rd15;
+	mov.u32 %r30, %r2;
+MAS_OUT:
+	setp.lt.u32 %p5, %r30, 512;
+	@!%p5 bra MAS_DONE;
+	mov.f32 %f49, 0f00000000;
+	mov.u32 %r29, 0;
+MAS_OW:
+	mul.wide.u32 %rd14, %r29, 4;
+	add.u64 %rd14, %rd13, %rd14;
+	ld.f32 %f46, [%rd14];
+	setp.gt.f32 %p4, %f46, 0fFF800000;
+	@!%p4 bra MAS_ONEXT;
+	sub.f32 %f50, %f46, %f45;
+	mul.f32 %f50, %f50, 0f3FB8AA3B;
+	ex2.approx.f32 %f50, %f50;
+	mad.lo.u32 %r31, %r29, 512, %r30;
+	mul.wide.u32 %rd14, %r31, 4;
+	add.u64 %rd14, %rd13, %rd14;
+	ld.f32 %f51, [%rd14+64];
+	fma.rn.f32 %f49, %f51, %f50, %f49;
+MAS_ONEXT:
+	add.u32 %r29, %r29, 1;
+	setp.lt.u32 %p4, %r29, 8;
+	@%p4 bra MAS_OW;
+	mul.f32 %f49, %f49, %f48;
+	mul.wide.u32 %rd14, %r30, 4;
+	add.u64 %rd14, %rd15, %rd14;
+	st.global.f32 [%rd14], %f49;
+	add.u32 %r30, %r30, 256;
+	bra MAS_OUT;
+MAS_DONE:
+	ret;
+}
 "#;
 
 /// Round-to-nearest-even `f32 -> bf16` raw bit conversion (matches `tp.rs::host_f32_to_bf16_bits`).
@@ -963,6 +1666,12 @@ struct Hy4Kernels {
     mask_ep_wts: CudaFunction,
     embed_expand: CudaFunction,
     engram_apply: CudaFunction,
+    engram_norm_rows: CudaFunction,
+    hy4_engram_apply: CudaFunction,
+    interleaved_to_neox: CudaFunction,
+    mla_attn_sinks: CudaFunction,
+    mla_qabs_f32: CudaFunction,
+    mla_qabs_bf16: CudaFunction,
     rope: CudaFunction,
     cache_store: CudaFunction,
     comp_pool: CudaFunction,
@@ -996,6 +1705,8 @@ impl Hy4Kernels {
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Hy4.1-Flash PTX")?;
         let hy4_mod =
             s.context().load_module(Ptx::from_src(HY4_INLINE_PTX)).context("JIT-load Hy4.1 inline zero-sync PTX")?;
+        let bf16_mla_mod =
+            s.context().load_module(Ptx::from_src(crate::mla::MLA_BF16_PTX)).context("JIT-load MLA bf16 inline PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!(
@@ -1005,6 +1716,9 @@ impl Hy4Kernels {
         };
         let fi = |n: &str| {
             hy4_mod.load_function(n).with_context(|| format!("inline Hy4.1 kernel `{n}` missing from HY4_INLINE_PTX"))
+        };
+        let fm = |n: &str| {
+            bf16_mla_mod.load_function(n).with_context(|| format!("inline MLA kernel `{n}` missing from MLA_BF16_PTX"))
         };
         Ok(Self {
             rms_nw: f("dsv4_rms_nw_f32")?,
@@ -1016,6 +1730,12 @@ impl Hy4Kernels {
             mask_ep_wts: fi("hy4_mask_ep_wts_f32")?,
             embed_expand: f("dsv4_embed_expand_f32")?,
             engram_apply: f("dsv4_engram_apply_f32")?,
+            engram_norm_rows: fi("hy4_engram_norm_rows_f32")?,
+            hy4_engram_apply: fi("hy4_engram_apply_f32")?,
+            interleaved_to_neox: fi("hy4_interleaved_to_neox_f32")?,
+            mla_attn_sinks: fi("hy4_mla_attn_sinks_f32")?,
+            mla_qabs_f32: f("mla_qabs_f32")?,
+            mla_qabs_bf16: fm("mla_qabs_bf16")?,
             rope: f("dsv4_rope_f32")?,
             cache_store: f("dsv4_cache_store_f32")?,
             comp_pool: f("dsv4_comp_pool_f32")?,
@@ -1285,7 +2005,7 @@ struct CompDev {
 
 struct EngramLayerW {
     kv: QuantWeight,
-    kv_b: Option<QuantWeight>,
+    kv_b: Option<CudaSlice<f32>>,
     gate: CudaSlice<f32>,
     hc_scale: Option<CudaSlice<f32>>,
     lookup_norm: Option<CudaSlice<f32>>,
@@ -1302,6 +2022,17 @@ impl EngramLayerW {
             && self.hc_scale.is_none()
             && self.lookup_norm.is_none()
             && self.pre_gamma.is_none()
+    }
+
+    /// True iff this layer matches llama.cpp PR #32517 `hy_v4_flash` Engram (`build_engram`).
+    fn is_hy4_layout(&self, hc: usize, hidden: usize, n_cols: usize, head_dim: usize) -> bool {
+        self.kv.n_in == n_cols * head_dim
+            && self.kv.n_out == (hc + 1) * hidden
+            && self.kv_b.as_ref().is_some_and(|b| b.len() == (hc + 1) * hidden)
+            && self.gate.len() == hc * hidden
+            && self.hc_scale.as_ref().is_some_and(|s| s.len() == hc * hidden)
+            && self.lookup_norm.as_ref().is_some_and(|l| l.len() == n_cols * head_dim)
+            && self.pre_gamma.as_ref().is_some_and(|g| g.len() == hidden)
     }
 }
 
@@ -1862,7 +2593,8 @@ impl Hy4Backend {
                     );
                     sv
                 } else {
-                    alloc_f(&s, nh_l)?
+                    // Absent sinks act as a true no-op (`exp(-inf - max) == 0`).
+                    s.clone_htod(&vec![f32::NEG_INFINITY; nh_l])?
                 };
                 let wkv_name = if g.has_tensor(&format!("{p}.attn_kv.weight")) {
                     format!("{p}.attn_kv.weight")
@@ -2066,13 +2798,9 @@ impl Hy4Backend {
                 } else {
                     None
                 };
-                let engram = if cfg.engram.as_ref().is_some_and(|e| e.index_of(il).is_some()) {
+                let engram = if let Some(ec) = cfg.engram.as_ref().filter(|e| e.index_of(il).is_some()) {
                     let (gate, gh) = load_f32_vec(&g, &s, &format!("{p}.engram_gate.weight"))?;
-                    let kv_b = if g.has_tensor(&format!("{p}.engram_kv_b.weight")) {
-                        Some(load_w(&g, &s, &format!("{p}.engram_kv_b.weight"))?)
-                    } else {
-                        None
-                    };
+                    let kv_b = load_opt_f32_vec(&g, &s, &format!("{p}.engram_kv_b.weight"))?;
                     let hc_scale = load_opt_f32_vec(&g, &s, &format!("{p}.engram_hc_scale.weight"))?;
                     let lookup_norm = load_opt_f32_vec(&g, &s, &format!("{p}.engram_lookup_norm.weight"))?;
                     let pre_gamma = load_opt_f32_vec(&g, &s, &format!("{p}.engram_pre_gamma.weight"))?;
@@ -2084,21 +2812,22 @@ impl Hy4Backend {
                         cfg.hc * n
                     );
                     let ew = EngramLayerW { kv, kv_b, gate, hc_scale, lookup_norm, pre_gamma };
-                    if !ew.is_dsv4_layout(cfg.hc, n) {
+                    if !ew.is_dsv4_layout(cfg.hc, n) && !ew.is_hy4_layout(cfg.hc, n, ec.n_cols(), ec.head_dim) {
                         saw_engram_extras = true;
                         if gi == 0 {
                             tracing::warn!(
                                 layer = il,
                                 kv_in = ew.kv.n_in,
                                 kv_out = ew.kv.n_out,
-                                kv_b = ?ew.kv_b.as_ref().map(|w| (w.n_in, w.n_out)),
+                                kv_b_len = ?ew.kv_b.as_ref().map(CudaSlice::len),
                                 gate_len = ew.gate.len(),
                                 hc_scale_len = ?ew.hc_scale.as_ref().map(CudaSlice::len),
                                 lookup_norm_len = ?ew.lookup_norm.as_ref().map(CudaSlice::len),
                                 pre_gamma_len = ?ew.pre_gamma.as_ref().map(CudaSlice::len),
-                                expected_dsv4_kv_out = (cfg.hc + 1) * n,
-                                expected_dsv4_gate_len = cfg.hc * n,
-                                "hy_v4_flash: Engram layer uses Hy4.1 layout (incompatible with dsv4_engram_apply_f32); skipping Engram apply to avoid residual corruption/OOB reads"
+                                expected_cols_x_hd = ec.n_cols() * ec.head_dim,
+                                expected_kv_out = (cfg.hc + 1) * n,
+                                expected_hc_x_n = cfg.hc * n,
+                                "hy_v4_flash: Engram layer shape matches neither DeepSeek-V4.1 nor Hy4.1 layout; skipping Engram apply"
                             );
                         }
                     }
@@ -2217,13 +2946,14 @@ impl Hy4Backend {
                 });
             }
 
-            if gi == 0 && saw_mla_absorb && (saw_mla_swa || saw_mla_global) {
+            if gi == 0 && saw_mla_absorb && saw_mla_global {
                 tracing::warn!(
                     swa_layers = saw_mla_swa,
                     global_layers = saw_mla_global,
                     window = cfg.window,
-                    "hy_v4_flash: absorbed MLA uses full causal mla_attn_f32/mla_attn2_f32 (exact for pos < window; \
-                     SWA window mask and IndexPool top-k selection are not yet wired inside MlaKernels)"
+                    top_k = cfg.idx_top_k,
+                    "hy_v4_flash: absorbed MLA uses hy4_mla_attn_sinks_f32 (exact attn_sinks, interleaved NORM RoPE, \
+                     and SWA window; IndexPool kpool/top-k selection on sparse layers is not yet wired for long context)"
                 );
             }
             if gi == 0 && (saw_unwired_attn_gate || saw_comp_ape || saw_engram_extras) {
@@ -2984,6 +3714,7 @@ struct StepHost {
     bcos: Vec<Vec<f32>>,
     bsin: Vec<Vec<f32>>,
     eng_rows: Vec<Vec<u32>>,
+    eng_valid: Vec<u32>,
 }
 
 impl Hy4Backend {
@@ -3016,11 +3747,13 @@ impl Hy4Backend {
             bsin.push(bs);
         }
         let mut eng_rows = Vec::new();
+        let mut eng_valid = Vec::new();
         if let Some(ec) = &c.engram {
             let h = self.hist.entry(seq).or_default();
             h.truncate(start);
             h.resize(start, 0);
             h.extend_from_slice(tokens);
+            eng_valid.extend(tokens.iter().map(|&t| if ec.is_valid(t) { 1u32 } else { 0u32 }));
             for e in 0..ec.layers.len() {
                 let mut v = Vec::with_capacity(rows * ec.n_cols());
                 for ti in 0..rows {
@@ -3051,6 +3784,7 @@ impl Hy4Backend {
             bcos,
             bsin,
             eng_rows,
+            eng_valid,
         })
     }
 
@@ -3073,6 +3807,7 @@ impl Hy4Backend {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
         let mut eng_rows = Vec::new();
+        let mut eng_valid = Vec::new();
         if let Some(ec) = &c.engram {
             let n_cols = ec.n_cols();
             for it in items {
@@ -3081,6 +3816,7 @@ impl Hy4Backend {
                 h.resize(it.start_pos, 0);
                 h.push(it.tokens[0]);
             }
+            eng_valid.extend(tokens.iter().map(|&t| if ec.is_valid(t) { 1u32 } else { 0u32 }));
             for e in 0..ec.layers.len() {
                 let mut v = Vec::with_capacity(rows * n_cols);
                 for it in items {
@@ -3112,6 +3848,7 @@ impl Hy4Backend {
             bcos: Vec::new(),
             bsin: Vec::new(),
             eng_rows,
+            eng_valid,
         })
     }
 
@@ -3372,6 +4109,52 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Exact llama.cpp PR #32517 `hy_v4_flash` Engram injection (`build_engram`).
+    fn engram_apply_hy4(&self, sc: &mut Scratch, w: &EngramLayerW, emb: &mut CudaSlice<f32>, cur: usize) -> Result<()> {
+        let ec = self.c.engram.as_ref().context("no Engram config")?;
+        let (nc, hd) = (ec.n_cols(), ec.head_dim);
+        debug_assert!(w.is_hy4_layout(self.c.hc, self.c.hidden, nc, hd));
+        let kv_b = w.kv_b.as_ref().context("missing engram_kv_b")?;
+        let hc_scale = w.hc_scale.as_ref().context("missing engram_hc_scale")?;
+        let lookup_norm = w.lookup_norm.as_ref().context("missing engram_lookup_norm")?;
+        let pre_gamma = w.pre_gamma.as_ref().context("missing engram_pre_gamma")?;
+        let rows = self.h.rows;
+        let eps = HY_V4_FLASH_ENGRAM_EPS;
+        self.s().memcpy_htod(&self.h.eng_valid, &mut sc.e_keep.slice_mut(0..rows))?;
+        {
+            let (hd32, nc32) = (hd as u32, nc as u32);
+            let mut lb = self.s().launch_builder(&self.d.lk.engram_norm_rows);
+            lb.arg(&mut *emb).arg(lookup_norm).arg(&sc.e_keep).arg(&hd32).arg(&nc32).arg(&eps);
+            // SAFETY: `emb` holds `rows * nc * hd`, `lookup_norm` `nc * hd`, `e_keep` `rows` elements.
+            unsafe {
+                lb.launch(LaunchConfig {
+                    grid_dim: ((rows * nc) as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }?;
+        }
+        w.kv.matmul(self.k, &mut sc.e_kv, emb, None, rows as u32)?;
+        {
+            let n32 = self.c.hidden as u32;
+            let mut lb = self.s().launch_builder(&self.d.lk.hy4_engram_apply);
+            lb.arg(&mut sc.res[cur])
+                .arg(&sc.e_kv)
+                .arg(kv_b)
+                .arg(&w.gate)
+                .arg(hc_scale)
+                .arg(pre_gamma)
+                .arg(&sc.e_keep)
+                .arg(&n32)
+                .arg(&eps);
+            // SAFETY: dimensions validated by `EngramLayerW::is_hy4_layout`.
+            unsafe {
+                lb.launch(LaunchConfig { grid_dim: (rows as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }?;
+        }
+        Ok(())
+    }
+
     fn pre(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize, rows: usize) -> Result<bool> {
         if rows == 1 && n.is_multiple_of(32) {
             self.k.quantize_act_q8(a, x, (n / 32) as u32)?;
@@ -3475,24 +4258,111 @@ impl Ctx<'_> {
                 tables: &sc.mla_tables,
                 table_stride: self.mla_tstride,
             };
+            // PR #32517: Hy4.1 weights keep interleaved RoPE pairs `(2i, 2i+1)`, while MLA kernels use NeoX halves
+            // `(i, i + half)`. Reordering both `q_pe` and `k_pe` identically preserves their dot product exactly.
+            if ml.dims.qk_rope > 0 {
+                let (q_stride, q_off, rot) = (ml.dims.q_head() as u32, ml.dims.qk_nope as u32, ml.dims.qk_rope as u32);
+                let mut lb = self.s().launch_builder(&self.d.lk.interleaved_to_neox);
+                lb.arg(&mut sc.q).arg(&q_stride).arg(&q_off).arg(&rot);
+                // SAFETY: `q` holds `rows * n_heads` vectors of `q_head` floats; `rot == 64 <= 128`.
+                unsafe {
+                    lb.launch(LaunchConfig {
+                        grid_dim: ((rows * ml.dims.n_heads) as u32, 1, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }?;
+                let (k_stride, k_off) = (ml.dims.row() as u32, ml.dims.kv_lora as u32);
+                let mut lb = self.s().launch_builder(&self.d.lk.interleaved_to_neox);
+                lb.arg(&mut sc.kv).arg(&k_stride).arg(&k_off).arg(&rot);
+                // SAFETY: `kv` holds `rows` vectors of `row` floats; `rot == 64 <= 128`.
+                unsafe {
+                    lb.launch(LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }?;
+            }
             // `mla_store_f32` normalizes only `kv_lora` (512) with `proj.kv_norm()` and rotates `qk_rope` (64).
             self.d.lk.mla.store(self.s(), &ml.dims, pool, &step, &sc.kv, ml.dims.row(), ml.proj.kv_norm(), eps)?;
             let scale = 1.0 / (ml.dims.q_head() as f32).sqrt();
-            // `mla_qabs_*` rotates `q_pe`; `mla_attn_f32`/`mla_attn2_f32` attend causally against the paged pool.
+            let window = if c.swa_pattern[il] { c.window as u32 } else { 0u32 };
+            let use_sinks_kernel = ml.dims.kv_lora == 512 && ml.dims.qk_rope == 64;
+            // `mla_qabs_*` rotates `q_pe`; `hy4_mla_attn_sinks_f32` attends with exact `attn_sinks[h]` and SWA window.
             // Pass constant `20.0` per-head dummy gate so `sigmoid ~= 1.0`, then apply Hy4.1's per-element `attn_gate`.
             match &ml.proj {
                 MlaWeights::Bf16(proj) => {
-                    self.d.lk.mla.attend_bf16(
-                        self.s(),
-                        &ml.dims,
-                        pool,
-                        &step,
-                        proj,
-                        &sc.q,
-                        &mut sc.mla_qv,
-                        &mut sc.mla_ctx,
-                        scale,
-                    )?;
+                    if use_sinks_kernel {
+                        let (nh32, lat32, nope32, rot32) = (
+                            ml.dims.n_heads as u32,
+                            ml.dims.kv_lora as u32,
+                            ml.dims.qk_nope as u32,
+                            ml.dims.qk_rope as u32,
+                        );
+                        let gz = if rows <= 4 {
+                            if lat32 >= 64 {
+                                4
+                            } else if lat32 >= 32 {
+                                2
+                            } else {
+                                1
+                            }
+                        } else {
+                            1
+                        };
+                        let mut lb = self.s().launch_builder(&self.d.lk.mla_qabs_bf16);
+                        lb.arg(&mut sc.mla_qv)
+                            .arg(&sc.q)
+                            .arg(&proj.k_b)
+                            .arg(step.rope)
+                            .arg(&nh32)
+                            .arg(&lat32)
+                            .arg(&nope32)
+                            .arg(&rot32);
+                        // SAFETY: `d.bf16_supported()` guarantees 8-aligned rows for `v4.u32`.
+                        unsafe {
+                            lb.launch(LaunchConfig {
+                                grid_dim: (rows as u32, nh32, gz),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }?;
+                        let (tstride32, bs32) = (step.table_stride as u32, pool.block_size as u32);
+                        let mut lb = self.s().launch_builder(&self.d.lk.mla_attn_sinks);
+                        lb.arg(&mut sc.mla_ctx)
+                            .arg(&sc.mla_qv)
+                            .arg(&pool.data)
+                            .arg(step.tables)
+                            .arg(step.row_seg)
+                            .arg(step.row_pos)
+                            .arg(&l.sinks)
+                            .arg(&nh32)
+                            .arg(&tstride32)
+                            .arg(&bs32)
+                            .arg(&scale)
+                            .arg(&window);
+                        // SAFETY: `lat == 512, rot == 64, row == 576`; `l.sinks` holds `nh` floats.
+                        unsafe {
+                            lb.launch(LaunchConfig {
+                                grid_dim: (rows as u32, nh32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }?;
+                    } else {
+                        self.d.lk.mla.attend_bf16(
+                            self.s(),
+                            &ml.dims,
+                            pool,
+                            &step,
+                            proj,
+                            &sc.q,
+                            &mut sc.mla_qv,
+                            &mut sc.mla_ctx,
+                            scale,
+                        )?;
+                    }
                     self.d.lk.mla.expand_v_bf16(
                         self.s(),
                         &ml.dims,
@@ -3504,17 +4374,65 @@ impl Ctx<'_> {
                     )?;
                 }
                 MlaWeights::F32(proj) => {
-                    self.d.lk.mla.attend(
-                        self.s(),
-                        &ml.dims,
-                        pool,
-                        &step,
-                        proj,
-                        &sc.q,
-                        &mut sc.mla_qv,
-                        &mut sc.mla_ctx,
-                        scale,
-                    )?;
+                    if use_sinks_kernel {
+                        let (nh32, lat32, nope32, rot32) = (
+                            ml.dims.n_heads as u32,
+                            ml.dims.kv_lora as u32,
+                            ml.dims.qk_nope as u32,
+                            ml.dims.qk_rope as u32,
+                        );
+                        let mut lb = self.s().launch_builder(&self.d.lk.mla_qabs_f32);
+                        lb.arg(&mut sc.mla_qv)
+                            .arg(&sc.q)
+                            .arg(&proj.k_b)
+                            .arg(step.rope)
+                            .arg(&nh32)
+                            .arg(&lat32)
+                            .arg(&nope32)
+                            .arg(&rot32);
+                        // SAFETY: `q`, `qv`, `k_b`, `rope` sized for `rows * nh`.
+                        unsafe {
+                            lb.launch(LaunchConfig {
+                                grid_dim: (rows as u32, nh32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }?;
+                        let (tstride32, bs32) = (step.table_stride as u32, pool.block_size as u32);
+                        let mut lb = self.s().launch_builder(&self.d.lk.mla_attn_sinks);
+                        lb.arg(&mut sc.mla_ctx)
+                            .arg(&sc.mla_qv)
+                            .arg(&pool.data)
+                            .arg(step.tables)
+                            .arg(step.row_seg)
+                            .arg(step.row_pos)
+                            .arg(&l.sinks)
+                            .arg(&nh32)
+                            .arg(&tstride32)
+                            .arg(&bs32)
+                            .arg(&scale)
+                            .arg(&window);
+                        // SAFETY: `lat == 512, rot == 64, row == 576`; `l.sinks` holds `nh` floats.
+                        unsafe {
+                            lb.launch(LaunchConfig {
+                                grid_dim: (rows as u32, nh32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }?;
+                    } else {
+                        self.d.lk.mla.attend(
+                            self.s(),
+                            &ml.dims,
+                            pool,
+                            &step,
+                            proj,
+                            &sc.q,
+                            &mut sc.mla_qv,
+                            &mut sc.mla_ctx,
+                            scale,
+                        )?;
+                    }
                     self.d.lk.mla.expand_v(
                         self.s(),
                         &ml.dims,
@@ -4078,7 +4996,7 @@ impl Ctx<'_> {
         sc: &mut Scratch,
         df: &DenseFfnDev,
         out: &mut CudaSlice<f32>,
-        il: usize,
+        _il: usize,
         rank0: bool,
     ) -> Result<()> {
         let rows = self.h.rows;
@@ -4086,12 +5004,11 @@ impl Ctx<'_> {
             self.s().memset_zeros(&mut out.slice_mut(0..rows * self.c.hidden))?;
             return Ok(());
         }
-        let clamp = self.c.swiglu_clamp_at(il);
-        let limit = if clamp > 0.0 { -clamp } else { 0.0 };
+        // PR #32517: `swiglu_clamp_exp` applies to routed experts only; dense and shared FFNs are unclamped.
         let ok = self.pre(&mut sc.a_xn, &sc.curn, self.c.hidden, rows)?;
         self.mm(&df.gate, &mut sc.sh_g, &sc.curn, &sc.a_xn, ok, rows)?;
         self.mm(&df.up, &mut sc.sh_u, &sc.curn, &sc.a_xn, ok, rows)?;
-        self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * df.n_ff, limit)?;
+        self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * df.n_ff, 0.0)?;
         let ok2 = self.pre(&mut sc.a_shm, &sc.sh_m, df.n_ff, rows)?;
         self.mm(&df.down, out, &sc.sh_m, &sc.a_shm, ok2, rows)
     }
@@ -4254,7 +5171,8 @@ impl Ctx<'_> {
                 let ok = self.pre(&mut sc.a_xn, &sc.curn, c.hidden, rows)?;
                 self.mm(sg, &mut sc.sh_g, &sc.curn, &sc.a_xn, ok, rows)?;
                 self.mm(su, &mut sc.sh_u, &sc.curn, &sc.a_xn, ok, rows)?;
-                self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * nsh, limit)?;
+                // PR #32517: `swiglu_clamp_exp` applies to routed experts only; shared expert is unclamped.
+                self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * nsh, 0.0)?;
                 let ok2 = self.pre(&mut sc.a_shm, &sc.sh_m, nsh, rows)?;
                 self.mm(sd, &mut sc.mix_out, &sc.sh_m, &sc.a_shm, ok2, rows)?;
                 self.k.add_assign(out, &sc.mix_out, (rows * c.hidden) as u32)?;
@@ -4389,9 +5307,13 @@ impl Hy4Backend {
         for il in 0..c.n_layers {
             if let Some(ec) = c.engram.as_ref() {
                 if let Some(e) = ec.index_of(il) {
-                    let use_dsv4_engram =
-                        self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
-                    if use_dsv4_engram {
+                    let use_hy4_engram = self.devs[0].layers[il]
+                        .engram
+                        .as_ref()
+                        .is_some_and(|ew| ew.is_hy4_layout(c.hc, n, ec.n_cols(), ec.head_dim));
+                    let use_dsv4_engram = !use_hy4_engram
+                        && self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
+                    if use_hy4_engram || use_dsv4_engram {
                         let len = (rows * ec.n_cols() * ec.head_dim) as u32;
                         for gi in 0..w {
                             let ctx = Ctx {
@@ -4417,7 +5339,11 @@ impl Hy4Backend {
                                 mla_tstride: self.mla_tstride,
                             };
                             let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
-                            ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                            if use_hy4_engram {
+                                ctx.engram_apply_hy4(&mut self.scs[gi], lw, &mut self.ar_emb[gi], cur)?;
+                            } else {
+                                ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                            }
                         }
                     }
                 }
@@ -4665,9 +5591,13 @@ impl Hy4Backend {
         for il in 0..c.n_layers {
             if let Some(ec) = c.engram.as_ref() {
                 if let Some(e) = ec.index_of(il) {
-                    let use_dsv4_engram =
-                        self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
-                    if use_dsv4_engram {
+                    let use_hy4_engram = self.devs[0].layers[il]
+                        .engram
+                        .as_ref()
+                        .is_some_and(|ew| ew.is_hy4_layout(c.hc, n, ec.n_cols(), ec.head_dim));
+                    let use_dsv4_engram = !use_hy4_engram
+                        && self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
+                    if use_hy4_engram || use_dsv4_engram {
                         let len = (rows * ec.n_cols() * ec.head_dim) as u32;
                         for gi in 0..w {
                             let ctx = Ctx {
@@ -4693,7 +5623,11 @@ impl Hy4Backend {
                                 mla_tstride: self.mla_tstride,
                             };
                             let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
-                            ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                            if use_hy4_engram {
+                                ctx.engram_apply_hy4(&mut self.scs[gi], lw, &mut self.ar_emb[gi], cur)?;
+                            } else {
+                                ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                            }
                         }
                     }
                 }
@@ -5271,6 +6205,18 @@ mod tests {
             rows,
             vec![(m2 % 13) as usize, (m2 % 17 + 13) as usize, (m3 % 19 + 30) as usize, (m3 % 23 + 49) as usize]
         );
+        // Dead history slot at p-1 must NOT latch p-2 to pad (PR #32517 engram_hash semantics).
+        let mut ec_dead = ec;
+        ec_dead.token_map[7] = DEAD;
+        let rows_d = ec_dead.rows(0, &[5, 7, 9], 2);
+        let md2 = 9u64.wrapping_mul(ec_dead.mult[0]) ^ 2u64.wrapping_mul(ec_dead.mult[1]);
+        let md3 = md2 ^ 5u64.wrapping_mul(ec_dead.mult[2]);
+        assert_eq!(
+            rows_d,
+            vec![(md2 % 13) as usize, (md2 % 17 + 13) as usize, (md3 % 19 + 30) as usize, (md3 % 23 + 49) as usize]
+        );
+        assert!(!ec_dead.is_valid(7));
+        assert!(ec_dead.is_valid(9));
     }
 
     #[test]
@@ -5282,7 +6228,7 @@ mod tests {
         hc_eval_identity(&raw, &base, &scale, 1, 1e-6, 2.0, &mut out);
         for i in 0..4 {
             assert!((out[i] - (sigmoid_f32(raw[i] * scale[0] + base[i]) + 1e-6)).abs() < 1e-7);
-            assert!((out[4 + i] - 2.0 * sigmoid_f32(raw[4 + i] * scale[1] + base[4 + i])).abs() < 1e-7);
+            assert!((out[4 + i] - (2.0 * sigmoid_f32(raw[4 + i] * scale[1] + base[4 + i]) + 1e-6)).abs() < 1e-7);
             for j in 0..4 {
                 assert_eq!(out[8 + j + 4 * i], if i == j { 1.0 } else { 0.0 });
             }
