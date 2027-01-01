@@ -615,6 +615,7 @@ fn mla_rope_rows_from_freqs(freqs: &[f64], positions: &[usize]) -> Vec<f32> {
     out
 }
 
+#[cfg(test)]
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -622,6 +623,7 @@ fn sigmoid_f32(x: f32) -> f32 {
 
 /// Evaluate `Hy4.1` identity-mix HC (`fn_out = 2*hc = 8`, `base[8]`, `scale[2]`) into packed `[rows, 24]` rows
 /// consumed by `dsv4_hc_pre_f32` / `dsv4_hc_post_f32` with `H_res = I_4`.
+#[cfg(test)]
 fn hc_eval_identity(
     raw: &[f32],
     base: &[f32],
@@ -645,6 +647,7 @@ fn hc_eval_identity(
 
 /// Evaluate `Hy4.1` output read-only HC (`fn_out = hc = 4`, `base[4]`, `scale[1]`) into packed `[rows, 24]` rows
 /// consumed by `dsv4_hc_pre_f32`.
+#[cfg(test)]
 fn hc_eval_read(raw: &[f32], base: &[f32], scale: &[f32], rows: usize, hc_eps: f32, out: &mut [f32]) {
     out.fill(0.0);
     for r in 0..rows {
@@ -655,6 +658,245 @@ fn hc_eval_read(raw: &[f32], base: &[f32], scale: &[f32], rows: usize, hc_eps: f
         }
     }
 }
+
+/// Inline zero-sync PTX kernels for Hy4.1 identity/read-only HC mixers and multi-GPU EP weight masking.
+/// Eliminates all per-layer D2H/H2D roundtrips (`84` HC + `1` head HC + `41` sigmoid EP masks per token).
+const HY4_INLINE_PTX: &str = r#"
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry hy4_hc_id_f32(
+	.param .u64 p_mix,
+	.param .u64 p_raw,
+	.param .u64 p_hcw,
+	.param .u32 p_rows,
+	.param .f32 p_eps,
+	.param .f32 p_mag
+)
+{
+	.reg .pred %p0;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<12>;
+	.reg .f32 %f<16>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_rows];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE_ID;
+
+	ld.param.u64 %rd0, [p_mix];
+	ld.param.u64 %rd1, [p_raw];
+	ld.param.u64 %rd2, [p_hcw];
+	cvta.to.global.u64 %rd3, %rd0;
+	cvta.to.global.u64 %rd4, %rd1;
+	cvta.to.global.u64 %rd5, %rd2;
+	ld.param.f32 %f0, [p_eps];
+	ld.param.f32 %f1, [p_mag];
+
+	mul.wide.u32 %rd6, %r3, 32;
+	add.u64 %rd4, %rd4, %rd6;
+	mul.wide.u32 %rd7, %r3, 96;
+	add.u64 %rd3, %rd3, %rd7;
+
+	ld.global.f32 %f2, [%rd5+32];
+	ld.global.f32 %f3, [%rd5+36];
+
+	mov.f32 %f4, 0f00000000;
+	mov.f32 %f5, 0f3F800000;
+	mov.f32 %f12, 0fC2B00000;
+	mov.f32 %f13, 0f42B00000;
+	mov.f32 %f14, 0fBFB8AA3B;
+
+	st.global.f32 [%rd3+32], %f5;
+	st.global.f32 [%rd3+36], %f4;
+	st.global.f32 [%rd3+40], %f4;
+	st.global.f32 [%rd3+44], %f4;
+	st.global.f32 [%rd3+48], %f4;
+	st.global.f32 [%rd3+52], %f5;
+	st.global.f32 [%rd3+56], %f4;
+	st.global.f32 [%rd3+60], %f4;
+	st.global.f32 [%rd3+64], %f4;
+	st.global.f32 [%rd3+68], %f4;
+	st.global.f32 [%rd3+72], %f5;
+	st.global.f32 [%rd3+76], %f4;
+	st.global.f32 [%rd3+80], %f4;
+	st.global.f32 [%rd3+84], %f4;
+	st.global.f32 [%rd3+88], %f4;
+	st.global.f32 [%rd3+92], %f5;
+
+	mov.u32 %r5, 0;
+LOOP_ID:
+	mul.wide.u32 %rd8, %r5, 4;
+	add.u64 %rd9, %rd4, %rd8;
+	add.u64 %rd10, %rd5, %rd8;
+	add.u64 %rd11, %rd3, %rd8;
+
+	ld.global.f32 %f6, [%rd9];
+	ld.global.f32 %f7, [%rd10];
+	fma.rn.f32 %f8, %f6, %f2, %f7;
+	max.f32 %f8, %f8, %f12;
+	min.f32 %f8, %f8, %f13;
+	mul.f32 %f8, %f8, %f14;
+	ex2.approx.f32 %f8, %f8;
+	add.f32 %f8, %f8, %f5;
+	rcp.approx.f32 %f8, %f8;
+	add.f32 %f8, %f8, %f0;
+	st.global.f32 [%rd11], %f8;
+
+	ld.global.f32 %f9, [%rd9+16];
+	ld.global.f32 %f10, [%rd10+16];
+	fma.rn.f32 %f11, %f9, %f3, %f10;
+	max.f32 %f11, %f11, %f12;
+	min.f32 %f11, %f11, %f13;
+	mul.f32 %f11, %f11, %f14;
+	ex2.approx.f32 %f11, %f11;
+	add.f32 %f11, %f11, %f5;
+	rcp.approx.f32 %f11, %f11;
+	mul.f32 %f11, %f11, %f1;
+	st.global.f32 [%rd11+16], %f11;
+
+	add.u32 %r5, %r5, 1;
+	setp.lt.u32 %p0, %r5, 4;
+	@%p0 bra LOOP_ID;
+DONE_ID:
+	ret;
+}
+
+.visible .entry hy4_hc_read_f32(
+	.param .u64 p_mix,
+	.param .u64 p_raw,
+	.param .u64 p_hcw,
+	.param .u32 p_rows,
+	.param .f32 p_eps
+)
+{
+	.reg .pred %p0;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<12>;
+	.reg .f32 %f<14>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_rows];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE_RD;
+
+	ld.param.u64 %rd0, [p_mix];
+	ld.param.u64 %rd1, [p_raw];
+	ld.param.u64 %rd2, [p_hcw];
+	cvta.to.global.u64 %rd3, %rd0;
+	cvta.to.global.u64 %rd4, %rd1;
+	cvta.to.global.u64 %rd5, %rd2;
+	ld.param.f32 %f0, [p_eps];
+
+	mul.wide.u32 %rd6, %r3, 16;
+	add.u64 %rd4, %rd4, %rd6;
+	mul.wide.u32 %rd7, %r3, 96;
+	add.u64 %rd3, %rd3, %rd7;
+
+	ld.global.f32 %f2, [%rd5+16];
+
+	mov.f32 %f4, 0f00000000;
+	mov.f32 %f5, 0f3F800000;
+	mov.f32 %f10, 0fC2B00000;
+	mov.f32 %f11, 0f42B00000;
+	mov.f32 %f12, 0fBFB8AA3B;
+
+	st.global.f32 [%rd3+16], %f4;
+	st.global.f32 [%rd3+20], %f4;
+	st.global.f32 [%rd3+24], %f4;
+	st.global.f32 [%rd3+28], %f4;
+	st.global.f32 [%rd3+32], %f4;
+	st.global.f32 [%rd3+36], %f4;
+	st.global.f32 [%rd3+40], %f4;
+	st.global.f32 [%rd3+44], %f4;
+	st.global.f32 [%rd3+48], %f4;
+	st.global.f32 [%rd3+52], %f4;
+	st.global.f32 [%rd3+56], %f4;
+	st.global.f32 [%rd3+60], %f4;
+	st.global.f32 [%rd3+64], %f4;
+	st.global.f32 [%rd3+68], %f4;
+	st.global.f32 [%rd3+72], %f4;
+	st.global.f32 [%rd3+76], %f4;
+	st.global.f32 [%rd3+80], %f4;
+	st.global.f32 [%rd3+84], %f4;
+	st.global.f32 [%rd3+88], %f4;
+	st.global.f32 [%rd3+92], %f4;
+
+	mov.u32 %r5, 0;
+LOOP_RD:
+	mul.wide.u32 %rd8, %r5, 4;
+	add.u64 %rd9, %rd4, %rd8;
+	add.u64 %rd10, %rd5, %rd8;
+	add.u64 %rd11, %rd3, %rd8;
+
+	ld.global.f32 %f6, [%rd9];
+	ld.global.f32 %f7, [%rd10];
+	fma.rn.f32 %f8, %f6, %f2, %f7;
+	max.f32 %f8, %f8, %f10;
+	min.f32 %f8, %f8, %f11;
+	mul.f32 %f8, %f8, %f12;
+	ex2.approx.f32 %f8, %f8;
+	add.f32 %f8, %f8, %f5;
+	rcp.approx.f32 %f8, %f8;
+	add.f32 %f8, %f8, %f0;
+	st.global.f32 [%rd11], %f8;
+
+	add.u32 %r5, %r5, 1;
+	setp.lt.u32 %p0, %r5, 4;
+	@%p0 bra LOOP_RD;
+DONE_RD:
+	ret;
+}
+
+.visible .entry hy4_mask_ep_wts_f32(
+	.param .u64 p_wts,
+	.param .u64 p_ids,
+	.param .u32 p_n,
+	.param .u32 p_lo,
+	.param .u32 p_hi
+)
+{
+	.reg .pred %p<4>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<6>;
+	.reg .f32 %f0;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE_MK;
+
+	ld.param.u64 %rd0, [p_wts];
+	ld.param.u64 %rd1, [p_ids];
+	cvta.to.global.u64 %rd2, %rd0;
+	cvta.to.global.u64 %rd3, %rd1;
+	ld.param.u32 %r6, [p_lo];
+	ld.param.u32 %r7, [p_hi];
+
+	mul.wide.u32 %rd4, %r3, 4;
+	add.u64 %rd2, %rd2, %rd4;
+	add.u64 %rd3, %rd3, %rd4;
+
+	ld.global.u32 %r5, [%rd3];
+	setp.lt.u32 %p1, %r5, %r6;
+	setp.ge.u32 %p2, %r5, %r7;
+	or.pred %p3, %p1, %p2;
+	mov.f32 %f0, 0f00000000;
+	@%p3 st.global.f32 [%rd2], %f0;
+DONE_MK:
+	ret;
+}
+"#;
 
 /// Any GGUF tensor dequantized as host `Vec<f32>` (used for MLA `attn_k_b` / `attn_v_b` dense absorption).
 fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -681,8 +923,11 @@ const MLA_BLOCK_SIZE: usize = 64;
 struct Hy4Kernels {
     rms_nw: CudaFunction,
     hc_split: CudaFunction,
+    hc_id: CudaFunction,
+    hc_read: CudaFunction,
     hc_pre: CudaFunction,
     hc_post: CudaFunction,
+    mask_ep_wts: CudaFunction,
     embed_expand: CudaFunction,
     engram_apply: CudaFunction,
     rope: CudaFunction,
@@ -716,6 +961,8 @@ impl Hy4Kernels {
             Err(_) => KERNELS_PTX.to_string(),
         };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Hy4.1-Flash PTX")?;
+        let hy4_mod =
+            s.context().load_module(Ptx::from_src(HY4_INLINE_PTX)).context("JIT-load Hy4.1 inline zero-sync PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!(
@@ -723,11 +970,17 @@ impl Hy4Kernels {
                 )
             })
         };
+        let fi = |n: &str| {
+            hy4_mod.load_function(n).with_context(|| format!("inline Hy4.1 kernel `{n}` missing from HY4_INLINE_PTX"))
+        };
         Ok(Self {
             rms_nw: f("dsv4_rms_nw_f32")?,
             hc_split: f("dsv4_hc_split_f32")?,
+            hc_id: fi("hy4_hc_id_f32")?,
+            hc_read: fi("hy4_hc_read_f32")?,
             hc_pre: f("dsv4_hc_pre_f32")?,
             hc_post: f("dsv4_hc_post_f32")?,
+            mask_ep_wts: fi("hy4_mask_ep_wts_f32")?,
             embed_expand: f("dsv4_embed_expand_f32")?,
             engram_apply: f("dsv4_engram_apply_f32")?,
             rope: f("dsv4_rope_f32")?,
@@ -971,11 +1224,11 @@ enum HcKind {
 struct HcDev {
     fn_w: QuantWeight,
     kind: HcKind,
-    /// Device buffer for `Sinkhorn24`: `base[24] | scale[3]`. Unused stub for host-evaluated HC kinds.
+    /// Device buffer holding packed `base | scale`:
+    /// - `Sinkhorn24`: `base[24] | scale[3]`
+    /// - `IdentityPrePost`: `base[8] | scale[2]`
+    /// - `ReadOnly`: `base[4] | scale[1]`
     hcw: CudaSlice<f32>,
-    /// Host copies of `base` and `scale` for `IdentityPrePost` / `ReadOnly`.
-    base_h: Vec<f32>,
-    scale_h: Vec<f32>,
 }
 
 enum HcHeadDev {
@@ -999,15 +1252,24 @@ struct CompDev {
 
 struct EngramLayerW {
     kv: QuantWeight,
-    #[allow(dead_code)]
     kv_b: Option<QuantWeight>,
     gate: CudaSlice<f32>,
-    #[allow(dead_code)]
     hc_scale: Option<CudaSlice<f32>>,
-    #[allow(dead_code)]
     lookup_norm: Option<CudaSlice<f32>>,
-    #[allow(dead_code)]
     pre_gamma: Option<CudaSlice<f32>>,
+}
+
+impl EngramLayerW {
+    /// True iff this layer matches DeepSeek-V4.1's `dsv4_engram_apply_f32` kernel contract exactly:
+    /// `kv` outputs `(hc + 1) * hidden`, `gate` has `hc * hidden`, and no Hy4.1-specific extra tensors exist.
+    fn is_dsv4_layout(&self, hc: usize, hidden: usize) -> bool {
+        self.kv_b.is_none()
+            && self.kv.n_out == (hc + 1) * hidden
+            && self.gate.len() == hc * hidden
+            && self.hc_scale.is_none()
+            && self.lookup_norm.is_none()
+            && self.pre_gamma.is_none()
+    }
 }
 
 struct MlaLayerDev {
@@ -1052,7 +1314,6 @@ enum FfnDev {
 
 struct LayerW {
     attn_norm: CudaSlice<f32>,
-    #[allow(dead_code)]
     post_attn_norm: Option<CudaSlice<f32>>,
     sinks: CudaSlice<f32>,
     wq_a: QuantWeight,
@@ -1069,7 +1330,6 @@ struct LayerW {
     idx: Option<(QuantWeight, QuantWeight)>,
     engram: Option<EngramLayerW>,
     ffn_norm: CudaSlice<f32>,
-    #[allow(dead_code)]
     post_ffn_norm: Option<CudaSlice<f32>>,
     ffn: FfnDev,
 }
@@ -1512,23 +1772,15 @@ impl Hy4Backend {
                 match (fn_w.n_out, base.len(), scale.len()) {
                     (o, 24, 3) if o == sinkhorn_out => {
                         let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
-                        Ok(HcDev {
-                            fn_w,
-                            kind: HcKind::Sinkhorn24,
-                            hcw: s.clone_htod(&all)?,
-                            base_h: Vec::new(),
-                            scale_h: Vec::new(),
-                        })
+                        Ok(HcDev { fn_w, kind: HcKind::Sinkhorn24, hcw: s.clone_htod(&all)? })
                     }
-                    (o, b, 2) if o == id_out && b == id_out => Ok(HcDev {
-                        fn_w,
-                        kind: HcKind::IdentityPrePost,
-                        hcw: alloc_f(&s, 1)?,
-                        base_h: base,
-                        scale_h: scale,
-                    }),
+                    (o, b, 2) if o == id_out && b == id_out => {
+                        let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
+                        Ok(HcDev { fn_w, kind: HcKind::IdentityPrePost, hcw: s.clone_htod(&all)? })
+                    }
                     (o, b, 1) if allow_read_only && o == cfg.hc && b == cfg.hc => {
-                        Ok(HcDev { fn_w, kind: HcKind::ReadOnly, hcw: alloc_f(&s, 1)?, base_h: base, scale_h: scale })
+                        let all: Vec<f32> = base.iter().chain(scale.iter()).copied().collect();
+                        Ok(HcDev { fn_w, kind: HcKind::ReadOnly, hcw: s.clone_htod(&all)? })
                     }
                     _ => bail!(
                         "hy_v4_flash: unsupported {prefix} HC shapes: fn=({}, {}), base={}, scale={}",
@@ -1560,7 +1812,6 @@ impl Hy4Backend {
             let mut saw_mla_global = false;
             let mut saw_unwired_attn_gate = false;
             let mut saw_comp_ape = false;
-            let mut saw_post_norms = false;
             let mut saw_engram_extras = false;
 
             let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -1773,31 +2024,38 @@ impl Hy4Backend {
                     let hc_scale = load_opt_f32_vec(&g, &s, &format!("{p}.engram_hc_scale.weight"))?;
                     let lookup_norm = load_opt_f32_vec(&g, &s, &format!("{p}.engram_lookup_norm.weight"))?;
                     let pre_gamma = load_opt_f32_vec(&g, &s, &format!("{p}.engram_pre_gamma.weight"))?;
-                    if kv_b.is_some() || hc_scale.is_some() || lookup_norm.is_some() || pre_gamma.is_some() {
-                        saw_engram_extras = true;
-                    }
+                    let kv = load_w(&g, &s, &format!("{p}.engram_kv.weight"))?;
                     ensure!(
                         gh.len() == cfg.hc * n || kv_b.is_some(),
                         "hy_v4_flash: bad {p}.engram_gate shape ({} != {})",
                         gh.len(),
                         cfg.hc * n
                     );
-                    Some(EngramLayerW {
-                        kv: load_w(&g, &s, &format!("{p}.engram_kv.weight"))?,
-                        kv_b,
-                        gate,
-                        hc_scale,
-                        lookup_norm,
-                        pre_gamma,
-                    })
+                    let ew = EngramLayerW { kv, kv_b, gate, hc_scale, lookup_norm, pre_gamma };
+                    if !ew.is_dsv4_layout(cfg.hc, n) {
+                        saw_engram_extras = true;
+                        if gi == 0 {
+                            tracing::warn!(
+                                layer = il,
+                                kv_in = ew.kv.n_in,
+                                kv_out = ew.kv.n_out,
+                                kv_b = ?ew.kv_b.as_ref().map(|w| (w.n_in, w.n_out)),
+                                gate_len = ew.gate.len(),
+                                hc_scale_len = ?ew.hc_scale.as_ref().map(CudaSlice::len),
+                                lookup_norm_len = ?ew.lookup_norm.as_ref().map(CudaSlice::len),
+                                pre_gamma_len = ?ew.pre_gamma.as_ref().map(CudaSlice::len),
+                                expected_dsv4_kv_out = (cfg.hc + 1) * n,
+                                expected_dsv4_gate_len = cfg.hc * n,
+                                "hy_v4_flash: Engram layer uses Hy4.1 layout (incompatible with dsv4_engram_apply_f32); skipping Engram apply to avoid residual corruption/OOB reads"
+                            );
+                        }
+                    }
+                    Some(ew)
                 } else {
                     None
                 };
                 let post_attn_norm = load_opt_f32_vec(&g, &s, &format!("{p}.post_attention_norm.weight"))?;
                 let post_ffn_norm = load_opt_f32_vec(&g, &s, &format!("{p}.post_ffw_norm.weight"))?;
-                if post_attn_norm.is_some() || post_ffn_norm.is_some() {
-                    saw_post_norms = true;
-                }
 
                 let ffn = if cfg.is_dense[il] {
                     let gate = load_w(&g, &s, &format!("{p}.ffn_gate.weight"))?;
@@ -1916,11 +2174,10 @@ impl Hy4Backend {
                      SWA window mask and IndexPool top-k selection are not yet wired inside MlaKernels)"
                 );
             }
-            if gi == 0 && (saw_unwired_attn_gate || saw_comp_ape || saw_post_norms || saw_engram_extras) {
+            if gi == 0 && (saw_unwired_attn_gate || saw_comp_ape || saw_engram_extras) {
                 tracing::warn!(
                     attn_gate = saw_unwired_attn_gate,
                     comp_ape = saw_comp_ape,
-                    post_norms = saw_post_norms,
                     engram_extras = saw_engram_extras,
                     kpool_select_tail = cfg.idx_kpool_select_tail,
                     "hy_v4_flash: loaded real Hy4.1-flash tensors/metadata that still need dedicated kernel wiring before exact forward parity"
@@ -2152,11 +2409,11 @@ impl Hy4Backend {
                 );
                 if saw_mla_absorb {
                     let mla_row = cfg.kv_lora + cfg.rope_dim;
+                    let mla_pool_blocks = max_context.min(8192).div_ceil(MLA_BLOCK_SIZE).max(1);
                     let mla_extra_elems = max_rows * cfg.n_head * (mla_row + cfg.kv_lora + cfg.value_dim_mla + 1)
                         + max_rows * cfg.rope_dim * 3
                         + max_rows * 2
-                        + max_context.div_ceil(MLA_BLOCK_SIZE).min(1024);
-                    let mla_pool_blocks = max_context.min(8192).div_ceil(MLA_BLOCK_SIZE).max(1);
+                        + max_rows * mla_pool_blocks;
                     let n_mla_layers = layers.iter().filter(|lw| lw.mla_absorb.is_some()).count();
                     let mla_pool_est =
                         (n_mla_layers * mla_pool_blocks * MlaPool::bytes_per_block(MLA_BLOCK_SIZE, mla_row)) as u64;
@@ -2578,7 +2835,7 @@ impl Hy4Backend {
             mla_rope_yarn: f(if has_mla { r * c.rope_dim } else { 1 })?,
             mla_row_seg: u(if has_mla { r } else { 1 })?,
             mla_row_pos: u(if has_mla { r } else { 1 })?,
-            mla_tables: u(if has_mla { mla_tstride } else { 1 })?,
+            mla_tables: u(if has_mla { r * mla_tstride } else { 1 })?,
             xg: f(r * in_g)?,
             yg: f(r * o_lora)?,
             oa: f(r * o_groups * o_lora)?,
@@ -2659,6 +2916,7 @@ fn layer_scratch_dims(layers: &[LayerW], hidden: usize) -> (usize, usize, usize,
 struct StepHost {
     rows: usize,
     start: usize,
+    starts: Vec<usize>,
     tokens: Vec<u32>,
     pcos: Vec<f32>,
     psin: Vec<f32>,
@@ -2725,6 +2983,7 @@ impl Hy4Backend {
         Ok(StepHost {
             rows,
             start,
+            starts: pos,
             tokens: tokens.to_vec(),
             pcos,
             psin,
@@ -2739,6 +2998,67 @@ impl Hy4Backend {
             b0,
             bcos,
             bsin,
+            eng_rows,
+        })
+    }
+
+    fn host_decode_batch(&mut self, items: &[ForwardItem]) -> Result<StepHost> {
+        let c = &self.cfg;
+        let rows = items.len();
+        let tokens: Vec<u32> = items.iter().map(|it| it.tokens[0]).collect();
+        let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
+        let (pcos, psin) = cs_rows(&self.plain_freqs, &starts);
+        let (scos, ssin) = cs_rows(&self.swa_freqs, &starts);
+        let (ycos, ysin) = cs_rows(&self.yarn_freqs, &starts);
+        let (mla_rope_plain, mla_rope_swa, mla_rope_yarn, mla_row_pos) = if self.mla_alloc.is_some() {
+            (
+                mla_rope_rows_from_freqs(&self.plain_freqs, &starts),
+                mla_rope_rows_from_freqs(&self.swa_freqs, &starts),
+                mla_rope_rows_from_freqs(&self.yarn_freqs, &starts),
+                starts.iter().map(|&p| p as u32).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+        let mut eng_rows = Vec::new();
+        if let Some(ec) = &c.engram {
+            let n_cols = ec.n_cols();
+            for it in items {
+                let h = self.hist.entry(it.seq).or_default();
+                h.truncate(it.start_pos);
+                h.resize(it.start_pos, 0);
+                h.push(it.tokens[0]);
+            }
+            for e in 0..ec.layers.len() {
+                let mut v = Vec::with_capacity(rows * n_cols);
+                for it in items {
+                    let h = &self.hist[&it.seq];
+                    for r in ec.rows(e, h, it.start_pos) {
+                        ensure!(r <= u32::MAX as usize, "Engram row {r} exceeds 32 bits");
+                        v.push(r as u32);
+                    }
+                }
+                eng_rows.push(v);
+            }
+        }
+        Ok(StepHost {
+            rows,
+            start: 0,
+            starts,
+            tokens,
+            pcos,
+            psin,
+            scos,
+            ssin,
+            ycos,
+            ysin,
+            mla_rope_plain,
+            mla_rope_swa,
+            mla_rope_yarn,
+            mla_row_pos,
+            b0: Vec::new(),
+            bcos: Vec::new(),
+            bsin: Vec::new(),
             eng_rows,
         })
     }
@@ -2883,16 +3203,18 @@ impl Ctx<'_> {
                 unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
             }
             HcKind::IdentityPrePost => {
-                let raw_h = self.s().clone_dtoh(&mixraw.slice(0..rows * 8))?;
-                let mut mix_h = vec![0.0f32; rows * 24];
-                hc_eval_identity(&raw_h, &hc.base_h, &hc.scale_h, rows, self.c.hc_eps, self.c.hc_magnitude, &mut mix_h);
-                self.s().memcpy_htod(&mix_h, &mut mix.slice_mut(0..rows * 24))?;
+                let (r, eps, mag) = (rows as u32, self.c.hc_eps, self.c.hc_magnitude);
+                let mut lb = self.s().launch_builder(&self.d.lk.hc_id);
+                lb.arg(mix).arg(&*mixraw).arg(&hc.hcw).arg(&r).arg(&eps).arg(&mag);
+                // SAFETY: one thread per row; `mixraw` holds `rows * 8`, `hcw` `8 + 2`, `mix` `rows * 24` floats.
+                unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
             }
             HcKind::ReadOnly => {
-                let raw_h = self.s().clone_dtoh(&mixraw.slice(0..rows * 4))?;
-                let mut mix_h = vec![0.0f32; rows * 24];
-                hc_eval_read(&raw_h, &hc.base_h, &hc.scale_h, rows, self.c.hc_eps, &mut mix_h);
-                self.s().memcpy_htod(&mix_h, &mut mix.slice_mut(0..rows * 24))?;
+                let (r, eps) = (rows as u32, self.c.hc_eps);
+                let mut lb = self.s().launch_builder(&self.d.lk.hc_read);
+                lb.arg(mix).arg(&*mixraw).arg(&hc.hcw).arg(&r).arg(&eps);
+                // SAFETY: one thread per row; `mixraw` holds `rows * 4`, `hcw` `4 + 1`, `mix` `rows * 24` floats.
+                unsafe { lb.launch(cfg1((r.div_ceil(64), 1), 64)) }?;
             }
         }
         Ok(())
@@ -2985,12 +3307,13 @@ impl Ctx<'_> {
     }
 
     fn engram_apply(&self, sc: &mut Scratch, w: &EngramLayerW, emb: &CudaSlice<f32>, cur: usize) -> Result<()> {
+        debug_assert!(w.is_dsv4_layout(self.c.hc, self.c.hidden));
         let rows = self.h.rows;
         w.kv.matmul(self.k, &mut sc.e_kv, emb, None, rows as u32)?;
         let (n, eps) = (self.c.hidden as u32, self.c.eps);
         let mut lb = self.s().launch_builder(&self.d.lk.engram_apply);
         lb.arg(&mut sc.res[cur]).arg(&sc.e_kv).arg(&w.gate).arg(&n).arg(&eps);
-        // SAFETY: `res` holds `rows * 4 * n`, `e_kv` `rows * 5 * n` floats.
+        // SAFETY: `res` holds `rows * 4 * n`, `e_kv` `rows * 5 * n`, `gate` `4 * n` floats (verified by `is_dsv4_layout`).
         unsafe {
             lb.launch(LaunchConfig { grid_dim: (rows as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
         }?;
@@ -3728,16 +4051,11 @@ impl Ctx<'_> {
             // SAFETY: one warp per row; `ids`/`wts` hold `rows * top_k`.
             unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
             if world > 1 {
-                let n_pairs = rows * c.n_used;
-                let ids_h = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
-                let mut wts_h = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
-                for (i, &eid) in ids_h.iter().enumerate() {
-                    let e = eid as usize;
-                    if e < self.d.e_lo || e >= self.d.e_hi {
-                        wts_h[i] = 0.0;
-                    }
-                }
-                self.s().memcpy_htod(&wts_h, &mut sc.wts.slice_mut(0..n_pairs))?;
+                let (n_pairs, e_lo, e_hi) = ((rows * c.n_used) as u32, self.d.e_lo as u32, self.d.e_hi as u32);
+                let mut lb = self.s().launch_builder(&self.d.lk.mask_ep_wts);
+                lb.arg(&mut sc.wts).arg(&sc.ids).arg(&n_pairs).arg(&e_lo).arg(&e_hi);
+                // SAFETY: `wts` and `ids` both hold at least `n_pairs` elements; zero-sync GPU EP mask.
+                unsafe { lb.launch(cfg1((n_pairs.div_ceil(256), 1), 256)) }?;
             }
         }
 
@@ -3946,6 +4264,7 @@ impl Hy4Backend {
                     s.memcpy_htod(&h.mla_rope_swa, &mut sc.mla_rope_swa.slice_mut(0..rows * c.rope_dim))?;
                     s.memcpy_htod(&h.mla_rope_yarn, &mut sc.mla_rope_yarn.slice_mut(0..rows * c.rope_dim))?;
                 }
+                s.memset_zeros(&mut sc.mla_row_seg.slice_mut(0..rows))?;
                 s.memcpy_htod(&h.mla_row_pos, &mut sc.mla_row_pos.slice_mut(0..rows))?;
                 let n_tab = st.mla_table.len();
                 if n_tab > 0 {
@@ -3984,32 +4303,36 @@ impl Hy4Backend {
         for il in 0..c.n_layers {
             if let Some(ec) = c.engram.as_ref() {
                 if let Some(e) = ec.index_of(il) {
-                    let len = (rows * ec.n_cols() * ec.head_dim) as u32;
-                    for gi in 0..w {
-                        let ctx = Ctx {
-                            c,
-                            d: &self.devs[gi],
-                            k: &self.tp.kernels[gi],
-                            h,
-                            ratio_list: &self.ratio_list,
-                            score_cap: self.score_cap,
-                            mla_tstride: self.mla_tstride,
-                        };
-                        ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
-                    }
-                    self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
-                    for gi in 0..w {
-                        let ctx = Ctx {
-                            c,
-                            d: &self.devs[gi],
-                            k: &self.tp.kernels[gi],
-                            h,
-                            ratio_list: &self.ratio_list,
-                            score_cap: self.score_cap,
-                            mla_tstride: self.mla_tstride,
-                        };
-                        let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
-                        ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                    let use_dsv4_engram =
+                        self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
+                    if use_dsv4_engram {
+                        let len = (rows * ec.n_cols() * ec.head_dim) as u32;
+                        for gi in 0..w {
+                            let ctx = Ctx {
+                                c,
+                                d: &self.devs[gi],
+                                k: &self.tp.kernels[gi],
+                                h,
+                                ratio_list: &self.ratio_list,
+                                score_cap: self.score_cap,
+                                mla_tstride: self.mla_tstride,
+                            };
+                            ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                        }
+                        self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
+                        for gi in 0..w {
+                            let ctx = Ctx {
+                                c,
+                                d: &self.devs[gi],
+                                k: &self.tp.kernels[gi],
+                                h,
+                                ratio_list: &self.ratio_list,
+                                score_cap: self.score_cap,
+                                mla_tstride: self.mla_tstride,
+                            };
+                            let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
+                            ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                        }
                     }
                 }
             }
@@ -4044,6 +4367,9 @@ impl Hy4Backend {
                 lap(ctx.d, 0, prof && gi == 0)?;
                 let mla_pool = self.mla_pools[gi].get_mut(il).and_then(Option::as_mut);
                 ctx.attention(sc, &mut st.kv[gi], mla_pool, il)?;
+                if let Some(pan) = &l.post_attn_norm {
+                    ctx.k.rms_norm_inplace(&mut sc.att, pan, eps, rows as u32, n as u32)?;
+                }
                 lap(ctx.d, 1, prof && gi == 0)?;
                 {
                     let (ra, rb) = sc.res.split_at_mut(1);
@@ -4074,6 +4400,9 @@ impl Hy4Backend {
                     score_cap: self.score_cap,
                     mla_tstride: self.mla_tstride,
                 };
+                if let Some(pfn) = &ctx.d.layers[il].post_ffn_norm {
+                    ctx.k.rms_norm_inplace(&mut self.ar_ffn[gi], pfn, c.eps, rows as u32, n as u32)?;
+                }
                 let sc = &mut self.scs[gi];
                 let (ra, rb) = sc.res.split_at_mut(1);
                 ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
@@ -4136,6 +4465,288 @@ impl Hy4Backend {
         Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
+    /// True batched single-token decode across `items.len() > 1` distinct sequences (`<= max_rows`).
+    /// Requires all layers to use absorbed `MlaKernels` (which take per-row `row_seg` / `row_pos` / `tables`).
+    /// Shares dense projections, zero-sync iHC mixers, `post_attention_norm`/`post_ffw_norm`, router, shared expert,
+    /// `UnifiedMoeLayer` (`sort_pairs` + `launch_grouped`, reading resident MoE weights once per step), all-reduce,
+    /// and LM head across all `B` rows.
+    fn run_decode_batch(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let rows = items.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "hy_v4_flash: decode batch of {rows} rows (max {})", self.max_rows);
+        for it in items {
+            ensure!(
+                it.tokens.len() == 1,
+                "hy_v4_flash: decode batch expects 1 token per item, got {}",
+                it.tokens.len()
+            );
+            let t = it.tokens[0];
+            ensure!((t as usize) < self.cfg.vocab, "hy_v4_flash: token {t} >= vocab {}", self.cfg.vocab);
+            ensure!(
+                it.start_pos < self.max_context,
+                "hy_v4_flash: context {} exceeds the configured maximum {}",
+                it.start_pos + 1,
+                self.max_context
+            );
+            let st = self.seqs.get_mut(&it.seq).with_context(|| {
+                format!("hy_v4_flash: sequence {} starts at {} without cached positions", it.seq, it.start_pos)
+            })?;
+            if it.start_pos > st.len {
+                bail!(
+                    "hy_v4_flash: sequence {} has {} cached positions, asked to continue at {}",
+                    it.seq,
+                    st.len,
+                    it.start_pos
+                );
+            }
+            st.len = st.len.min(it.start_pos);
+        }
+        let host = self.host_decode_batch(items)?;
+        for it in items {
+            self.ensure_seq(it.seq, it.start_pos + 1)?;
+        }
+        let mut sts: Vec<(SeqId, SeqState)> = Vec::with_capacity(rows);
+        for it in items {
+            sts.push((it.seq, self.seqs.remove(&it.seq).context("sequence state")?));
+        }
+        let r = self.run_decode_batch_inner(&mut sts, items, &host);
+        for (seq, st) in sts {
+            self.seqs.insert(seq, st);
+        }
+        r
+    }
+
+    fn run_decode_batch_inner(
+        &mut self,
+        sts: &mut [(SeqId, SeqState)],
+        items: &[ForwardItem],
+        h: &StepHost,
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = h.rows;
+        let n = c.hidden;
+        let prof = self.prof;
+        let t0 = std::time::Instant::now();
+
+        let row_seg_u32: Vec<u32> = (0..rows as u32).collect();
+        let tstride = self.mla_tstride.max(1);
+        let mut table_pad = vec![0u32; rows * tstride];
+        for (r, (_, st)) in sts.iter().enumerate() {
+            let dst = &mut table_pad[r * tstride..(r + 1) * tstride];
+            let copy = st.mla_table.len().min(dst.len());
+            dst[..copy].copy_from_slice(&st.mla_table[..copy]);
+        }
+
+        for gi in 0..w {
+            let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
+            let s = &d.s;
+            s.memcpy_htod(&h.tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            if c.rope_dim > 0 {
+                s.memcpy_htod(&h.mla_rope_plain, &mut sc.mla_rope_plain.slice_mut(0..rows * c.rope_dim))?;
+                s.memcpy_htod(&h.mla_rope_swa, &mut sc.mla_rope_swa.slice_mut(0..rows * c.rope_dim))?;
+                s.memcpy_htod(&h.mla_rope_yarn, &mut sc.mla_rope_yarn.slice_mut(0..rows * c.rope_dim))?;
+            }
+            s.memcpy_htod(&row_seg_u32, &mut sc.mla_row_seg.slice_mut(0..rows))?;
+            s.memcpy_htod(&h.mla_row_pos, &mut sc.mla_row_pos.slice_mut(0..rows))?;
+            s.memcpy_htod(&table_pad, &mut sc.mla_tables.slice_mut(0..table_pad.len()))?;
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+            for (r, it) in items.iter().enumerate() {
+                for (off, flat) in &it.embed_overrides {
+                    if *off == 0 && flat.len() >= n {
+                        s.memcpy_htod(&flat[0..n], &mut sc.x.slice_mut(r * n..(r + 1) * n))?;
+                    }
+                }
+            }
+            let n32 = n as u32;
+            let mut lb = s.launch_builder(&d.lk.embed_expand);
+            lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+            // SAFETY: `res[0]` holds `rows * 4 * n`, `x` `rows * n` floats.
+            unsafe { lb.launch(cfg1((n32.div_ceil(256), rows as u32), 256)) }?;
+        }
+
+        let cur = 0usize;
+        let mut ph = [0f64; 4];
+        let mut tl = std::time::Instant::now();
+        let mut lap = |d: &DevW, slot: usize, on: bool| -> Result<()> {
+            if on {
+                d.s.synchronize()?;
+                ph[slot] += tl.elapsed().as_secs_f64() * 1e3;
+                tl = std::time::Instant::now();
+            }
+            Ok(())
+        };
+
+        for il in 0..c.n_layers {
+            if let Some(ec) = c.engram.as_ref() {
+                if let Some(e) = ec.index_of(il) {
+                    let use_dsv4_engram =
+                        self.devs[0].layers[il].engram.as_ref().is_some_and(|ew| ew.is_dsv4_layout(c.hc, n));
+                    if use_dsv4_engram {
+                        let len = (rows * ec.n_cols() * ec.head_dim) as u32;
+                        for gi in 0..w {
+                            let ctx = Ctx {
+                                c,
+                                d: &self.devs[gi],
+                                k: &self.tp.kernels[gi],
+                                h,
+                                ratio_list: &self.ratio_list,
+                                score_cap: self.score_cap,
+                                mla_tstride: self.mla_tstride,
+                            };
+                            ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                        }
+                        self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
+                        for gi in 0..w {
+                            let ctx = Ctx {
+                                c,
+                                d: &self.devs[gi],
+                                k: &self.tp.kernels[gi],
+                                h,
+                                ratio_list: &self.ratio_list,
+                                score_cap: self.score_cap,
+                                mla_tstride: self.mla_tstride,
+                            };
+                            let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
+                            ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                        }
+                    }
+                }
+            }
+
+            for gi in 0..w {
+                let ctx = Ctx {
+                    c,
+                    d: &self.devs[gi],
+                    k: &self.tp.kernels[gi],
+                    h,
+                    ratio_list: &self.ratio_list,
+                    score_cap: self.score_cap,
+                    mla_tstride: self.mla_tstride,
+                };
+                let l = &ctx.d.layers[il];
+                let sc = &mut self.scs[gi];
+                let eps = c.eps;
+                let id_hc_attn = l.hc_attn.kind == HcKind::IdentityPrePost;
+                let id_hc_ffn = l.hc_ffn.kind == HcKind::IdentityPrePost;
+                {
+                    let (ra, _) = sc.res.split_at_mut(1);
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
+                    if id_hc_attn {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_a), rows, 0)?;
+                    } else if il == 0 {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    }
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                let mla_pool = self.mla_pools[gi].get_mut(il).and_then(Option::as_mut);
+                ctx.attention(sc, &mut sts[0].1.kv[gi], mla_pool, il)?;
+                if let Some(pan) = &l.post_attn_norm {
+                    ctx.k.rms_norm_inplace(&mut sc.att, pan, eps, rows as u32, n as u32)?;
+                }
+                lap(ctx.d, 1, prof && gi == 0)?;
+                {
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut rb[0], &sc.att, &ra[0], &sc.mix_a, rows)?;
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
+                    if id_hc_ffn {
+                        ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_f[il % 2]), rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                    }
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                match &l.ffn {
+                    FfnDev::Dense(df) => ctx.dense_ffn(sc, df, &mut self.ar_ffn[gi], il, gi == 0)?,
+                    FfnDev::Moe(mf) => ctx.moe(sc, mf, &mut self.ar_ffn[gi], il, gi == 0, w)?,
+                }
+                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+            self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+            for gi in 0..w {
+                let ctx = Ctx {
+                    c,
+                    d: &self.devs[gi],
+                    k: &self.tp.kernels[gi],
+                    h,
+                    ratio_list: &self.ratio_list,
+                    score_cap: self.score_cap,
+                    mla_tstride: self.mla_tstride,
+                };
+                if let Some(pfn) = &ctx.d.layers[il].post_ffn_norm {
+                    ctx.k.rms_norm_inplace(&mut self.ar_ffn[gi], pfn, c.eps, rows as u32, n as u32)?;
+                }
+                let sc = &mut self.scs[gi];
+                let (ra, rb) = sc.res.split_at_mut(1);
+                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            }
+            lap(&self.devs[0], 3, prof)?;
+        }
+
+        for (r, &start_r) in h.starts.iter().enumerate() {
+            sts[r].1.len = start_r + 1;
+        }
+        if !items.iter().any(|it| it.need_logits) {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+
+        let ctx = Ctx {
+            c,
+            d: &self.devs[0],
+            k: &self.tp.kernels[0],
+            h,
+            ratio_list: &self.ratio_list,
+            score_cap: self.score_cap,
+            mla_tstride: self.mla_tstride,
+        };
+        let sc = &mut self.scs[0];
+        match &ctx.d.hc_head {
+            HcHeadDev::LastLayerMix => {
+                ctx.hc_pre(&mut sc.head, &sc.res[cur], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows, 0)?;
+            }
+            HcHeadDev::ReadMix(mix_tbl) => {
+                ctx.hc_pre(&mut sc.head, &sc.res[cur], Some(mix_tbl), rows, 0)?;
+            }
+            HcHeadDev::Mixer(hc_h) => {
+                ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_head, hc_h, &sc.res[cur], rows)?;
+                ctx.hc_pre(&mut sc.head, &sc.res[cur], Some(&sc.mix_head), rows, 0)?;
+            }
+        }
+        ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows as u32, n as u32)?;
+        let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
+        let mut lm_done = false;
+        if let Some(can) = &ctx.d.canon {
+            lm_done = can.try_matmul(ctx.k, lm, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        if !lm_done {
+            lm.matmul(ctx.k, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows * c.vocab))?;
+        ctx.s().synchronize()?;
+        if prof {
+            eprintln!(
+                "[hy4] decode batch of {rows} rows: {:.2} ms (hc+norm {:.2}, attn {:.2}, ffn/moe {:.2}, ar+post {:.2})",
+                t0.elapsed().as_secs_f64() * 1e3,
+                ph[0],
+                ph[1],
+                ph[2],
+                ph[3]
+            );
+        }
+        Ok(out
+            .chunks_exact(c.vocab)
+            .zip(items.iter())
+            .filter(|(_, it)| it.need_logits)
+            .map(|(row, _)| row.to_vec())
+            .collect())
+    }
+
     fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
         if let Some(st) = self.seqs.get_mut(&it.seq) {
             if start > st.len {
@@ -4169,6 +4780,31 @@ impl Backend for Hy4Backend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let all_mla = self.mla_alloc.is_some() && self.devs[0].layers.iter().all(|l| l.mla_absorb.is_some());
+        let all_single_decode = all_mla && items.len() > 1 && {
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            items.iter().all(|it| {
+                it.tokens.len() == 1
+                    && seen.insert(it.seq)
+                    && self.seqs.get(&it.seq).is_some_and(|st| it.start_pos <= st.len)
+            })
+        };
+        if all_single_decode {
+            let mut res = Vec::with_capacity(items.len());
+            for chunk in items.chunks(self.max_rows) {
+                if chunk.len() == 1 {
+                    let it = &chunk[0];
+                    let want = if it.need_logits { Rows::Last } else { Rows::None };
+                    let mut rows = self.run_item(it, &it.tokens, it.start_pos, want)?;
+                    if it.need_logits {
+                        res.push(rows.pop().context("no logits row")?);
+                    }
+                } else {
+                    res.extend(self.run_decode_batch(chunk)?);
+                }
+            }
+            return Ok(res);
+        }
         let mut res = Vec::new();
         for it in items {
             ensure!(!it.tokens.is_empty(), "empty chunk");

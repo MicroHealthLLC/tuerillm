@@ -954,25 +954,50 @@ struct Seg<'a> {
 impl LingBackend {
     pub fn load(path: impl AsRef<std::path::Path>, cfg: LingConfig, opts: LingLoadOpts) -> Result<Self> {
         crate::ptx::prefer_native_mmvq();
+        let g = Gguf::open(path.as_ref())?;
         if opts.peers.is_empty() {
             let n = cfg.n_layers;
-            return Self::load_stage(path.as_ref(), cfg, &opts, opts.ordinal, 0, n, None);
+            return Self::load_stage(&g, cfg, &opts, opts.ordinal, 0, n, None);
         }
         let ords: Vec<usize> = std::iter::once(opts.ordinal).chain(opts.peers.iter().copied()).collect();
-        let g = Gguf::open(path.as_ref())?;
         let bounds = split_layers(&g, &cfg, &ords)?;
         tracing::info!("Ling: layer split across GPUs {ords:?}: {bounds:?}");
-        // build back to front so each stage owns its successor
+        let g_ref = &g;
+        let opts_ref = &opts;
+        let stage_results: Vec<Result<LingBackend>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = bounds
+                .iter()
+                .enumerate()
+                .map(|(i, &(lo, hi))| {
+                    let ord = ords[i];
+                    let stage_cfg = cfg.clone();
+                    sc.spawn(move || Self::load_stage(g_ref, stage_cfg, opts_ref, ord, lo, hi, None))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(i, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("Ling: stage {i} (GPU {}) load thread panicked", ords[i]),
+                })
+                .collect()
+        });
+        let mut stages = stage_results.into_iter().collect::<Result<Vec<_>>>()?;
+        // chain back to front so each stage owns its successor
         let mut next: Option<Box<LingBackend>> = None;
-        for (i, &(lo, hi)) in bounds.iter().enumerate().rev() {
-            let st = Self::load_stage(path.as_ref(), cfg.clone(), &opts, ords[i], lo, hi, next.take())?;
+        while let Some(mut st) = stages.pop() {
+            st.next = next;
             next = Some(Box::new(st));
         }
-        Ok(*next.expect("at least one stage"))
+        let first = *next.expect("at least one stage");
+        // restore stage 0's context on the caller thread (matching the former back-to-front sequential load)
+        first.ctx.bind_to_thread().with_context(|| format!("bind CUDA context for GPU {}", ords[0]))?;
+        Ok(first)
     }
 
     fn load_stage(
-        path: &std::path::Path,
+        g: &Gguf,
         cfg: LingConfig,
         opts: &LingLoadOpts,
         ordinal: usize,
@@ -982,6 +1007,7 @@ impl LingBackend {
     ) -> Result<Self> {
         let (first, last) = (lo == 0, hi == cfg.n_layers);
         let ctx = CudaContext::new(ordinal).context("create CUDA context")?;
+        ctx.bind_to_thread().with_context(|| format!("bind CUDA context for GPU {ordinal}"))?;
         // SAFETY: single stream per backend (event tracking only adds overhead and breaks graph capture).
         unsafe { ctx.disable_event_tracking() };
         let s = match ctx.new_stream() {
@@ -1003,7 +1029,6 @@ impl LingBackend {
         } else {
             None
         };
-        let g = Gguf::open(path)?;
         let c = &cfg;
         let t0 = std::time::Instant::now();
 
@@ -1012,77 +1037,77 @@ impl LingBackend {
         for il in lo..hi {
             let p = format!("blk.{il}");
             let mix = if c.recurrent[il] {
-                let cat = |n: &str| host_f32(&g, &format!("{p}.ssm_conv1d_{n}.weight"));
+                let cat = |n: &str| host_f32(g, &format!("{p}.ssm_conv1d_{n}.weight"));
                 let mut conv = cat("q")?;
                 conv.extend(cat("k")?);
                 conv.extend(cat("v")?);
                 ensure!(conv.len() == 3 * c.d_inner() * c.d_conv, "layer {il}: bad conv tensor shapes");
                 Mix::Kda(KdaW {
-                    q: load_w(&g, &s, &format!("{p}.attn_q.weight"))?,
-                    k: load_w(&g, &s, &format!("{p}.attn_k.weight"))?,
-                    v: load_w(&g, &s, &format!("{p}.attn_v.weight"))?,
-                    f_a: load_w(&g, &s, &format!("{p}.ssm_f_a.weight"))?,
-                    g_a: load_w(&g, &s, &format!("{p}.ssm_g_a.weight"))?,
-                    beta: load_w(&g, &s, &format!("{p}.ssm_beta.weight"))?,
-                    out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
+                    q: load_w(g, &s, &format!("{p}.attn_q.weight"))?,
+                    k: load_w(g, &s, &format!("{p}.attn_k.weight"))?,
+                    v: load_w(g, &s, &format!("{p}.attn_v.weight"))?,
+                    f_a: load_w(g, &s, &format!("{p}.ssm_f_a.weight"))?,
+                    g_a: load_w(g, &s, &format!("{p}.ssm_g_a.weight"))?,
+                    beta: load_w(g, &s, &format!("{p}.ssm_beta.weight"))?,
+                    out: load_w(g, &s, &format!("{p}.attn_output.weight"))?,
                     conv: s.clone_htod(&conv)?,
-                    a: load_vec(&g, &s, &format!("{p}.ssm_a"))?,
-                    dt_b: load_vec(&g, &s, &format!("{p}.ssm_dt.bias"))?,
-                    o_norm: load_vec(&g, &s, &format!("{p}.ssm_norm.weight"))?,
+                    a: load_vec(g, &s, &format!("{p}.ssm_a"))?,
+                    dt_b: load_vec(g, &s, &format!("{p}.ssm_dt.bias"))?,
+                    o_norm: load_vec(g, &s, &format!("{p}.ssm_norm.weight"))?,
                 })
             } else {
                 let m = &c.mla;
-                let kb = host_f32(&g, &format!("{p}.attn_k_b.weight"))?;
-                let vb = host_f32(&g, &format!("{p}.attn_v_b.weight"))?;
+                let kb = host_f32(g, &format!("{p}.attn_k_b.weight"))?;
+                let vb = host_f32(g, &format!("{p}.attn_v_b.weight"))?;
                 ensure!(kb.len() == m.n_heads * m.kv_lora * m.qk_nope, "layer {il}: bad attn_k_b shape");
                 ensure!(vb.len() == m.n_heads * m.kv_lora * m.v_dim, "layer {il}: bad attn_v_b shape");
                 Mix::Mla(MlaW {
                     q: if c.q_lora > 0 {
                         QProj::Lora {
-                            a: load_w(&g, &s, &format!("{p}.attn_q_a.weight"))?,
-                            norm: load_vec(&g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
-                            b: load_w(&g, &s, &format!("{p}.attn_q_b.weight"))?,
+                            a: load_w(g, &s, &format!("{p}.attn_q_a.weight"))?,
+                            norm: load_vec(g, &s, &format!("{p}.attn_q_a_norm.weight"))?,
+                            b: load_w(g, &s, &format!("{p}.attn_q_b.weight"))?,
                         }
                     } else {
-                        QProj::Plain(load_w(&g, &s, &format!("{p}.attn_q.weight"))?)
+                        QProj::Plain(load_w(g, &s, &format!("{p}.attn_q.weight"))?)
                     },
-                    kv_a: load_w(&g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?,
-                    gate: load_w(&g, &s, &format!("{p}.attn_gate.weight"))?,
-                    out: load_w(&g, &s, &format!("{p}.attn_output.weight"))?,
+                    kv_a: load_w(g, &s, &format!("{p}.attn_kv_a_mqa.weight"))?,
+                    gate: load_w(g, &s, &format!("{p}.attn_gate.weight"))?,
+                    out: load_w(g, &s, &format!("{p}.attn_output.weight"))?,
                     proj: MlaProj {
                         k_b: s.clone_htod(&kb)?,
                         v_b: s.clone_htod(&vb)?,
-                        kv_norm: load_vec(&g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
+                        kv_norm: load_vec(g, &s, &format!("{p}.attn_kv_a_norm.weight"))?,
                     },
                 })
             };
             let ffn = if il < c.n_dense {
                 Ffn::Dense {
-                    gate: load_w(&g, &s, &format!("{p}.ffn_gate.weight"))?,
-                    up: load_w(&g, &s, &format!("{p}.ffn_up.weight"))?,
-                    down: load_w(&g, &s, &format!("{p}.ffn_down.weight"))?,
+                    gate: load_w(g, &s, &format!("{p}.ffn_gate.weight"))?,
+                    up: load_w(g, &s, &format!("{p}.ffn_up.weight"))?,
+                    down: load_w(g, &s, &format!("{p}.ffn_down.weight"))?,
                 }
             } else {
                 // experts are attached below once the VRAM budget is known
                 Ffn::Pending
             };
             layers.push(Layer {
-                attn_norm: load_vec(&g, &s, &format!("{p}.attn_norm.weight"))?,
-                ffn_norm: load_vec(&g, &s, &format!("{p}.ffn_norm.weight"))?,
+                attn_norm: load_vec(g, &s, &format!("{p}.attn_norm.weight"))?,
+                ffn_norm: load_vec(g, &s, &format!("{p}.ffn_norm.weight"))?,
                 mix,
                 ffn,
                 clamp_exp: c.clamp_exp[il],
                 clamp_shared: c.clamp_shared[il],
             });
         }
-        let token_embd = if first { Some(load_w(&g, &s, "token_embd.weight")?) } else { None };
-        let out_norm = load_vec(&g, &s, "output_norm.weight")?;
+        let token_embd = if first { Some(load_w(g, &s, "token_embd.weight")?) } else { None };
+        let out_norm = load_vec(g, &s, "output_norm.weight")?;
         let mut lm_head = if !last {
             None
         } else if g.has_tensor("output.weight") {
-            Some(load_w(&g, &s, "output.weight")?)
+            Some(load_w(g, &s, "output.weight")?)
         } else {
-            Some(load_w(&g, &s, "token_embd.weight")?)
+            Some(load_w(g, &s, "token_embd.weight")?)
         };
         let n_kda = (lo..hi).filter(|&i| c.recurrent[i]).count();
         let n_mla = hi - lo - n_kda;
@@ -1245,11 +1270,11 @@ impl LingBackend {
             let d_name = format!("{p}.ffn_down_exps.weight");
             let idx = il - moe_lo;
             let need_i8 = layer_i8_need[idx];
-            let router = load_w(&g, &s, &format!("{p}.ffn_gate_inp.weight"))?;
-            let bias = load_vec(&g, &s, &format!("{p}.exp_probs_b.bias"))?;
-            let sh_gate = load_w(&g, &s, &format!("{p}.ffn_gate_shexp.weight"))?;
-            let sh_up = load_w(&g, &s, &format!("{p}.ffn_up_shexp.weight"))?;
-            let sh_down = load_w(&g, &s, &format!("{p}.ffn_down_shexp.weight"))?;
+            let router = load_w(g, &s, &format!("{p}.ffn_gate_inp.weight"))?;
+            let bias = load_vec(g, &s, &format!("{p}.exp_probs_b.bias"))?;
+            let sh_gate = load_w(g, &s, &format!("{p}.ffn_gate_shexp.weight"))?;
+            let sh_up = load_w(g, &s, &format!("{p}.ffn_up_shexp.weight"))?;
+            let sh_down = load_w(g, &s, &format!("{p}.ffn_down_shexp.weight"))?;
             let experts = if need_i8 > 0 {
                 let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
                 let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
@@ -1262,9 +1287,9 @@ impl LingBackend {
                 };
                 if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
                     budget -= need_i8;
-                    let (u_gate, gate_ty) = load_resident_i8_matrix(&g, &s, &can.k, &g_name, tmp)?;
-                    let (u_up, up_ty) = load_resident_i8_matrix(&g, &s, &can.k, &u_name, tmp)?;
-                    let (u_down, down_ty) = load_resident_i8_matrix(&g, &s, &can.k, &d_name, tmp)?;
+                    let (u_gate, gate_ty) = load_resident_i8_matrix(g, &s, &can.k, &g_name, tmp)?;
+                    let (u_up, up_ty) = load_resident_i8_matrix(g, &s, &can.k, &u_name, tmp)?;
+                    let (u_down, down_ty) = load_resident_i8_matrix(g, &s, &can.k, &d_name, tmp)?;
                     let tracker = SlotTracker::new(c.n_experts, 0, TieredSlotPolicy::default());
                     let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
                     n_res_unified += 1;
@@ -1334,18 +1359,18 @@ impl LingBackend {
                             );
                         }
                     }
-                    let (u_gate, gate_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &g_name, n_slots, tmp)?;
-                    let (u_up, up_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &u_name, n_slots, tmp)?;
-                    let (u_down, down_ty) = load_tiered_i8_matrix(&g, &ctx, &s, &can.k, &d_name, n_slots, tmp)?;
+                    let (u_gate, gate_ty) = load_tiered_i8_matrix(g, &ctx, &s, &can.k, &g_name, n_slots, tmp)?;
+                    let (u_up, up_ty) = load_tiered_i8_matrix(g, &ctx, &s, &can.k, &u_name, n_slots, tmp)?;
+                    let (u_down, down_ty) = load_tiered_i8_matrix(g, &ctx, &s, &can.k, &d_name, n_slots, tmp)?;
                     let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
                     let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
                     n_tiered += 1;
                     MoeExperts::Tiered { layer: Box::new(std::cell::RefCell::new(um)), gate_ty, up_ty, down_ty }
                 }
             } else {
-                let need_raw = (expert_bytes(&g, &g_name)?
-                    + expert_bytes(&g, &u_name)?
-                    + expert_bytes(&g, &d_name)?
+                let need_raw = (expert_bytes(g, &g_name)?
+                    + expert_bytes(g, &u_name)?
+                    + expert_bytes(g, &d_name)?
                     + (3 * c.n_experts * std::mem::size_of::<u64>())) as u64;
                 ensure!(
                     need_raw <= budget,
@@ -1360,9 +1385,9 @@ impl LingBackend {
                 budget -= need_raw;
                 n_res_raw += 1;
                 MoeExperts::ResidentRaw {
-                    gate: load_experts(&g, &s, &g_name)?,
-                    up: load_experts(&g, &s, &u_name)?,
-                    down: load_experts(&g, &s, &d_name)?,
+                    gate: load_experts(g, &s, &g_name)?,
+                    up: load_experts(g, &s, &u_name)?,
+                    down: load_experts(g, &s, &d_name)?,
                 }
             };
             let moe = MoeW { router, bias, experts, sh_gate, sh_up, sh_down };
