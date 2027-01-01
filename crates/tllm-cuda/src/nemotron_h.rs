@@ -1418,6 +1418,97 @@ fn estimate_dense_proj_bytes(ty: GgmlType, n_in: usize, n_out: usize, mx: bool, 
     base.saturating_add(frag)
 }
 
+/// VRAM headroom and slot-count plan computed when a MoE layer enters `UnifiedMoeLayer::Tiered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TieredPlan {
+    headroom: u64,
+    reserved_seqs: usize,
+    n_slots: usize,
+}
+
+/// Computes `UnifiedMoeLayer::Tiered` VRAM headroom and slot count without collapsing from
+/// `max_seqs` straight to 1-seq whenever `cur_free` sits just below `full_headroom`.
+///
+/// Priority:
+/// 1. Preserve the full `max_seqs` recurrent-state reservation when at least `min_slots`
+///    (normally `top_k`) per remaining tiered layer still fits.
+/// 2. Otherwise maximize `reserved_seqs` in `1..=max_seqs` while keeping `min_slots` per
+///    remaining tiered layer (so e.g. `B=32` never gets starved down to 1-seq).
+/// 3. Only if even `1-seq + min_slots` does not fit, keep `1-seq` and allow `n_slots < top_k`.
+#[allow(clippy::too_many_arguments)]
+fn plan_tiered_headroom(
+    cur_free: u64,
+    base_headroom: u64,
+    state_bytes_rank: u64,
+    max_seqs: usize,
+    rem_tiered: usize,
+    local_exp: usize,
+    top_k: usize,
+    slot_bytes: u64,
+    slots_override: Option<usize>,
+) -> Option<TieredPlan> {
+    let max_seqs = max_seqs.max(1);
+    let rem_tiered = rem_tiered.max(1);
+    let local_exp = local_exp.max(1);
+    let sb = slot_bytes.max(1);
+    let min_slots = match slots_override {
+        Some(ov) => ov.clamp(1, local_exp),
+        None => top_k.max(1).min(local_exp),
+    };
+    let min_pool = sb.saturating_mul(min_slots as u64).saturating_mul(rem_tiered as u64);
+    let abs_min_headroom = base_headroom.saturating_add(state_bytes_rank);
+    if cur_free <= abs_min_headroom.saturating_add(slot_bytes) {
+        return None;
+    }
+
+    let full_state = state_bytes_rank.saturating_mul(max_seqs as u64);
+    let reserved_seqs =
+        if state_bytes_rank == 0 || cur_free >= base_headroom.saturating_add(full_state).saturating_add(min_pool) {
+            max_seqs
+        } else {
+            let avail_for_state = cur_free.saturating_sub(base_headroom.saturating_add(min_pool));
+            ((avail_for_state / state_bytes_rank) as usize).clamp(1, max_seqs)
+        };
+    let headroom = base_headroom.saturating_add(state_bytes_rank.saturating_mul(reserved_seqs as u64));
+    let pool_budget = cur_free.saturating_sub(headroom);
+    let per_layer_budget = pool_budget / (rem_tiered as u64);
+    let n_slots = match slots_override {
+        Some(ov) => ov.clamp(1, local_exp),
+        None => ((per_layer_budget / sb) as usize).clamp(1, local_exp),
+    };
+    Some(TieredPlan { headroom, reserved_seqs, n_slots })
+}
+
+/// Minimum free VRAM to preserve when keeping a MoE layer resident so subsequent layers can
+/// still enter `Tiered` with full recurrent-state reservation and at least `top_k` slots/layer.
+#[allow(clippy::too_many_arguments)]
+fn tiered_res_reserve(
+    reserve: u64,
+    tiered_reserve: u64,
+    i8_scratch_est: u64,
+    state_reserve_est: u64,
+    min_kv_reserve: u64,
+    ptr_tbl_rem: u64,
+    slot_bytes: u64,
+    top_k: usize,
+    local_exp: usize,
+    rem_after_this: usize,
+) -> u64 {
+    let min_tier_slots = top_k.max(1).min(local_exp.max(1)) as u64;
+    let slot_guard = slot_bytes
+        .saturating_mul(min_tier_slots)
+        .saturating_mul(rem_after_this.max(1) as u64)
+        .max(slot_bytes.saturating_mul(2));
+    reserve.max(
+        tiered_reserve
+            .saturating_add(i8_scratch_est)
+            .saturating_add(state_reserve_est)
+            .saturating_add(min_kv_reserve)
+            .saturating_add(ptr_tbl_rem)
+            .saturating_add(slot_guard),
+    )
+}
+
 /// Estimate non-expert VRAM bytes allocated by a layer (matches `upload_dense`, including `Q8_0`
 /// conversion, `PAD`, and optional fragment copies).
 fn estimate_layer_dense_bytes(
@@ -1938,6 +2029,7 @@ impl NemotronHBackend {
         let mut ks_iter = ks.into_iter();
         let mut nks_iter = nks.into_iter();
         let mut any_tiered_moe = false;
+        let mut min_tiered_seqs = opts.max_seqs.max(1);
         for gi in 0..world {
             let ctx = &tp.ctxs[gi];
             ctx.bind_to_thread()?;
@@ -2084,7 +2176,9 @@ impl NemotronHBackend {
                 None
             };
             let state_bytes_rank = sh.state_floats(&cfg) as u64 * 4;
-            let state_reserve_est = state_bytes_rank.saturating_mul(opts.max_seqs.max(1) as u64);
+            let max_seqs_est = opts.max_seqs.max(1);
+            let state_reserve_est = state_bytes_rank.saturating_mul(max_seqs_est as u64);
+            let mut rank_tiered_seqs = max_seqs_est;
             let i8_scratch_est = {
                 let (ne, tk, moe_ff) = (cfg.n_exp.max(1), cfg.top_k.max(1), cfg.moe_ff.max(32));
                 let dec_pairs = 64 * tk;
@@ -2209,27 +2303,29 @@ impl NemotronHBackend {
                                     .saturating_add(ptr_table_bytes)
                                     .saturating_add(slot_bytes);
                                 let full_headroom = base_headroom.saturating_add(state_reserve_est);
-                                let headroom = if cur_free > full_headroom.saturating_add(slot_bytes) {
-                                    full_headroom
-                                } else {
-                                    // Tight VRAM (e.g. Q5_0 resident layers loaded earlier on a 24 GiB GPU):
-                                    // reserve 1 sequence of recurrent state so tiered fallback still succeeds.
-                                    base_headroom.saturating_add(state_bytes_rank)
+                                let Some(plan) = plan_tiered_headroom(
+                                    cur_free,
+                                    base_headroom,
+                                    state_bytes_rank,
+                                    max_seqs_est,
+                                    rem_tiered,
+                                    sh.local_exp,
+                                    cfg.top_k,
+                                    slot_bytes,
+                                    tiered_slots_override,
+                                ) else {
+                                    let min_headroom = base_headroom.saturating_add(state_bytes_rank);
+                                    bail!(
+                                        "Nemotron-H: rank {gi} layer {i} tiered experts need at least {:.1} MiB for \
+                                             1 VRAM slot + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
+                                        slot_bytes as f64 / (1u64 << 20) as f64,
+                                        min_headroom as f64 / (1u64 << 20) as f64,
+                                        cur_free as f64 / (1u64 << 20) as f64
+                                    );
                                 };
-                                ensure!(
-                                    cur_free > headroom.saturating_add(slot_bytes),
-                                    "Nemotron-H: rank {gi} layer {i} tiered experts need at least {:.1} MiB for \
-                                         1 VRAM slot + {:.1} MiB headroom, but only {:.1} MiB VRAM is free",
-                                    slot_bytes as f64 / (1u64 << 20) as f64,
-                                    headroom as f64 / (1u64 << 20) as f64,
-                                    cur_free as f64 / (1u64 << 20) as f64
-                                );
-                                let pool_budget = cur_free.saturating_sub(headroom);
-                                let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
-                                let n_slots = match tiered_slots_override {
-                                    Some(ov) => ov.clamp(1, sh.local_exp),
-                                    None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, sh.local_exp),
-                                };
+                                let headroom = plan.headroom;
+                                let n_slots = plan.n_slots;
+                                rank_tiered_seqs = rank_tiered_seqs.min(plan.reserved_seqs);
                                 if !tiered_logged {
                                     tiered_logged = true;
                                     tracing::info!(
@@ -2238,6 +2334,7 @@ impl NemotronHBackend {
                                         rem_tiered,
                                         n_slots,
                                         top_k = cfg.top_k,
+                                        reserved_seqs = plan.reserved_seqs,
                                         slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
                                         free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
                                         headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
@@ -2247,10 +2344,14 @@ impl NemotronHBackend {
                                     if headroom < full_headroom {
                                         tracing::warn!(
                                             rank = gi,
+                                            reserved_seqs = plan.reserved_seqs,
+                                            max_seqs = max_seqs_est,
                                             "Nemotron-H: reduced tiered state reservation from {:.1} MiB \
-                                                 to 1-seq ({:.1} MiB) to fit in VRAM",
+                                                 ({max_seqs_est} seqs) to {:.1} MiB ({} seqs) to fit in VRAM",
                                             state_reserve_est as f64 / (1u64 << 20) as f64,
-                                            state_bytes_rank as f64 / (1u64 << 20) as f64
+                                            state_bytes_rank.saturating_mul(plan.reserved_seqs as u64) as f64
+                                                / (1u64 << 20) as f64,
+                                            plan.reserved_seqs
                                         );
                                     }
                                     if n_slots < cfg.top_k {
@@ -2304,7 +2405,7 @@ impl NemotronHBackend {
                                 let cur_free = ctx.mem_get_info()?.0 as u64;
                                 let ptr_tbl_rem =
                                     (2 * 3 * cfg.n_exp * std::mem::size_of::<u64>() * rem_i8_from[i].max(1)) as u64;
-                                let slot_guard = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                let slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
                                     up_plan.repack_ty,
                                     up_plan.n_in,
                                     up_plan.n_out,
@@ -2312,15 +2413,18 @@ impl NemotronHBackend {
                                     dn_plan.repack_ty,
                                     dn_plan.n_in,
                                     dn_plan.n_out,
-                                )) as u64
-                                    * 2;
-                                let res_reserve = reserve.max(
-                                    tiered_reserve
-                                        .saturating_add(i8_scratch_est)
-                                        .saturating_add(state_reserve_est)
-                                        .saturating_add(min_kv_reserve)
-                                        .saturating_add(ptr_tbl_rem)
-                                        .saturating_add(slot_guard),
+                                )) as u64;
+                                let res_reserve = tiered_res_reserve(
+                                    reserve,
+                                    tiered_reserve,
+                                    i8_scratch_est,
+                                    state_reserve_est,
+                                    min_kv_reserve,
+                                    ptr_tbl_rem,
+                                    slot_bytes,
+                                    cfg.top_k,
+                                    sh.local_exp,
+                                    rem_i8_from[i].saturating_sub(1),
                                 );
                                 let fits_vram =
                                     cur_free > need_i8.saturating_add(rem_dense_after[i]).saturating_add(res_reserve);
@@ -2380,14 +2484,31 @@ impl NemotronHBackend {
                                 // otherwise fall back seamlessly to UnifiedMoeLayer::Tiered.
                                 let raw_need = layer_raw_need[i];
                                 let cur_free = ctx.mem_get_info()?.0 as u64;
-                                let raw_reserve = explicit_reserve.unwrap_or(
-                                    reserve.max(
-                                        tiered_reserve
-                                            .saturating_add(i8_scratch_est)
-                                            .saturating_add(min_kv_reserve)
-                                            .saturating_add(state_bytes_rank),
-                                    ),
-                                );
+                                let ptr_tbl_rem =
+                                    (2 * 3 * cfg.n_exp * std::mem::size_of::<u64>() * rem_i8_from[i].max(1)) as u64;
+                                let fb_slot_bytes = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    up_fb.repack_ty,
+                                    up_fb.n_in,
+                                    up_fb.n_out,
+                                ) + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
+                                    dn_fb.repack_ty,
+                                    dn_fb.n_in,
+                                    dn_fb.n_out,
+                                )) as u64;
+                                let raw_reserve = explicit_reserve.unwrap_or_else(|| {
+                                    tiered_res_reserve(
+                                        reserve,
+                                        tiered_reserve,
+                                        i8_scratch_est,
+                                        state_reserve_est,
+                                        min_kv_reserve,
+                                        ptr_tbl_rem,
+                                        fb_slot_bytes,
+                                        cfg.top_k,
+                                        sh.local_exp,
+                                        rem_i8_from[i].saturating_sub(1),
+                                    )
+                                });
                                 let fits_vram =
                                     cur_free > raw_need.saturating_add(rem_dense_after[i]).saturating_add(raw_reserve);
                                 let fits_raw = if explicit_exp_budget.is_some() {
@@ -2445,6 +2566,7 @@ impl NemotronHBackend {
             drop(i8_stage);
             if n_tiered > 0 {
                 any_tiered_moe = true;
+                min_tiered_seqs = min_tiered_seqs.min(rank_tiered_seqs);
             }
             if n_res_unified > 0 || n_tiered > 0 {
                 tracing::info!(
@@ -2496,9 +2618,17 @@ impl NemotronHBackend {
                     }
                 }
                 let extra = net_extra.saturating_add(peak_one);
+                let repack_guard = if n_tiered > 0 {
+                    tiered_reserve
+                        .saturating_add(state_bytes_rank.saturating_mul(rank_tiered_seqs as u64))
+                        .saturating_add(min_kv_reserve)
+                        .max(512u64 << 20)
+                } else {
+                    512u64 << 20
+                };
                 let fits = ctx
                     .mem_get_info()
-                    .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(512u64 << 20));
+                    .is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(repack_guard));
                 if fits {
                     let mut n_rep = 0usize;
                     let t0 = std::time::Instant::now();
@@ -2616,9 +2746,15 @@ impl NemotronHBackend {
         } else {
             opts.kv_bytes_budget / world as u64
         };
+        let tiered_kv_overhead =
+            std::env::var("TLLM_NH_TIERED_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20;
         for gi in 0..world {
             let state_bytes = shards[gi].state_floats(&cfg) * 4;
-            let reserve = state_bytes as u64 * opts.max_seqs.max(1) as u64 + (2u64 << 30);
+            let reserve = if any_tiered_moe {
+                state_bytes as u64 * min_tiered_seqs.max(1) as u64 + tiered_kv_overhead
+            } else {
+                state_bytes as u64 * opts.max_seqs.max(1) as u64 + (2u64 << 30)
+            };
             let free_budget = tp.ctxs[gi].mem_get_info().ok().map(|(f, _)| {
                 let f = (f as f64 * 0.92) as u64;
                 if same_gpu {
@@ -4870,5 +5006,103 @@ mod tests {
         assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 1856));
         assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 256));
         assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q8_0, 2688));
+    }
+
+    #[test]
+    fn tiered_headroom_preserves_batch_state_instead_of_1seq_cliff() {
+        let mib = 1u64 << 20;
+        // Cascade-3 TP1 geometry: 47.62 MiB/seq, max_seqs=64, top_k=6, local_exp=128,
+        // Q5_0 slot_bytes ~6.54 MiB, 4 remaining tiered layers.
+        let state_bytes = 49_930_240u64;
+        let slot_bytes = 6_859_776u64;
+        let base_headroom = (512 + 6 + 256) * mib + slot_bytes;
+        let max_seqs = 64;
+        let rem_tiered = 4;
+        let min_pool = slot_bytes * 6 * rem_tiered as u64;
+
+        // 1. Just below full_headroom + min_pool: previously collapsed from 64 seqs to 1-seq;
+        //    now preserves nearly all 64 sequences while keeping n_slots >= top_k.
+        let just_short = base_headroom + state_bytes * max_seqs as u64 + min_pool - 10 * mib;
+        let p = plan_tiered_headroom(
+            just_short,
+            base_headroom,
+            state_bytes,
+            max_seqs,
+            rem_tiered,
+            128,
+            6,
+            slot_bytes,
+            None,
+        )
+        .unwrap();
+        assert!(p.reserved_seqs >= 60, "expected >= 60 reserved seqs, got {}", p.reserved_seqs);
+        assert!(p.n_slots >= 6, "expected n_slots >= top_k, got {}", p.n_slots);
+        assert!(just_short - p.headroom >= min_pool);
+
+        // 2. Tight 24 GiB GPU (~1.8 GiB above base_headroom): preserves >= 32 seqs for B=32 decode.
+        let tight = base_headroom + 1800 * mib;
+        let p = plan_tiered_headroom(tight, base_headroom, state_bytes, max_seqs, rem_tiered, 128, 6, slot_bytes, None)
+            .unwrap();
+        assert!(p.reserved_seqs >= 32, "expected >= 32 reserved seqs for B=32, got {}", p.reserved_seqs);
+        assert!(p.n_slots >= 6, "expected n_slots >= top_k, got {}", p.n_slots);
+
+        // 3. Ample headroom: keeps full max_seqs and grants surplus VRAM to slots (clamped to local_exp).
+        let ample = base_headroom + state_bytes * max_seqs as u64 + 8000 * mib;
+        let p = plan_tiered_headroom(ample, base_headroom, state_bytes, max_seqs, rem_tiered, 128, 6, slot_bytes, None)
+            .unwrap();
+        assert_eq!(p.reserved_seqs, max_seqs);
+        assert_eq!(p.n_slots, 128);
+
+        // 4. Extreme tight VRAM: still succeeds with 1-seq + reduced slots, and returns None below 1-seq + 1 slot.
+        let extreme = base_headroom + state_bytes + 2 * slot_bytes;
+        let p =
+            plan_tiered_headroom(extreme, base_headroom, state_bytes, max_seqs, rem_tiered, 128, 6, slot_bytes, None)
+                .unwrap();
+        assert_eq!(p.reserved_seqs, 1);
+        assert!(p.n_slots >= 1 && p.n_slots < 6);
+        assert!(plan_tiered_headroom(
+            base_headroom + state_bytes + slot_bytes,
+            base_headroom,
+            state_bytes,
+            max_seqs,
+            rem_tiered,
+            128,
+            6,
+            slot_bytes,
+            None
+        )
+        .is_none());
+
+        // 5. Resident reserve factors in full state_reserve_est + top_k slots for remaining layers.
+        let res = tiered_res_reserve(
+            3000 * mib,
+            512 * mib,
+            6 * mib,
+            state_bytes * max_seqs as u64,
+            256 * mib,
+            0,
+            slot_bytes,
+            6,
+            128,
+            4,
+        );
+        assert!(
+            res >= 512 * mib + 6 * mib + state_bytes * max_seqs as u64 + 256 * mib + min_pool,
+            "res_reserve {res} too small to protect full state + top_k slots"
+        );
+        // TP2 case (half state_bytes, half local_exp): stays well below ~12 GiB free headroom.
+        let tp2_res = tiered_res_reserve(
+            3000 * mib,
+            512 * mib,
+            6 * mib,
+            (state_bytes / 2) * max_seqs as u64,
+            256 * mib,
+            0,
+            slot_bytes,
+            6,
+            64,
+            4,
+        );
+        assert!(tp2_res < 4000 * mib, "tp2_res unexpectedly large: {tp2_res}");
     }
 }

@@ -1072,8 +1072,16 @@ impl LingBackend {
 
         // ---- experts: resident in VRAM when they fit, else tiered via UnifiedMoeLayer --------
         let free = ctx.mem_get_info()?.0 as u64;
-        let reserve =
-            std::env::var("TLLM_LING_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000) << 20;
+        let kda_layers_stage = layers.iter().filter(|l| matches!(l.mix, Mix::Kda(_))).count();
+        let kda_seq_bytes = (kda_layers_stage as u64).saturating_mul(
+            (c.n_heads * c.kda_dim * c.kda_dim + 3 * c.d_conv.saturating_sub(1) * c.d_inner()) as u64 * 4,
+        );
+        // Reserve enough KDA recurrent state for concurrent server batches (`B=32`) so `Tiered`
+        // fallback never leaves < 1.1 GiB free and OOMs mid-batch.
+        let kda_state_reserve = kda_seq_bytes.saturating_mul(32);
+        let reserve = (std::env::var("TLLM_LING_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000)
+            << 20)
+            .max(kda_state_reserve.saturating_add(512u64 << 20));
         let mut budget = match std::env::var("TLLM_LING_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(mb) => mb << 20,
             None => free.saturating_sub(reserve),
@@ -1231,6 +1239,7 @@ impl LingBackend {
                     let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
                     // `tmp` is already allocated in `repack_tmp`; reserve only one expert's `I8tcWeight`.
                     let headroom = tiered_reserve
+                        .saturating_add(kda_state_reserve)
                         .saturating_add(dense_scratch_bytes)
                         .saturating_add(i8_scratch_bytes)
                         .saturating_add(rem_shared_router_bytes)

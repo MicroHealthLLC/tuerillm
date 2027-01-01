@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use cudarc::driver::{sys as cu, CudaContext, CudaSlice, CudaStream, CudaViewMut, DevicePtr};
+use cudarc::driver::{sys as cu, CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 
 use crate::w4_marlin::{I8MoeKernels, I8tcKind, I8tcWeight};
 
@@ -1015,17 +1015,84 @@ struct NvmeStaging {
     p2: Option<PinnedPlane>,
 }
 
-fn stage_plane(
+fn validate_h2d_copy_bounds(
+    off: usize,
+    len: usize,
+    src_len: usize,
+    dst_base: u64,
+    dst_off: usize,
+    dst_total_len: usize,
+) -> Result<Option<u64>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let end = off.checked_add(len).ok_or_else(|| anyhow::anyhow!("h2d_copy_pinned_async: src range overflow"))?;
+    if end > src_len {
+        bail!("h2d_copy_pinned_async: src range {off}..{end} out of bounds (len={src_len})");
+    }
+    let dst_end =
+        dst_off.checked_add(len).ok_or_else(|| anyhow::anyhow!("h2d_copy_pinned_async: dst range overflow"))?;
+    if dst_end > dst_total_len {
+        bail!("h2d_copy_pinned_async: dst range {dst_off}..{dst_end} out of bounds (len={dst_total_len})");
+    }
+    let dst_addr = dst_base
+        .checked_add(dst_off as u64)
+        .ok_or_else(|| anyhow::anyhow!("h2d_copy_pinned_async: device ptr overflow"))?;
+    Ok(Some(dst_addr))
+}
+
+fn h2d_copy_pinned_async(
+    h2d: &Arc<CudaStream>,
+    src: &PinnedPlane,
+    off: usize,
+    len: usize,
+    dst_base: u64,
+    dst_off: usize,
+    dst_total_len: usize,
+) -> Result<()> {
+    let Some(dst_addr) = validate_h2d_copy_bounds(off, len, src.len(), dst_base, dst_off, dst_total_len)? else {
+        return Ok(());
+    };
+    h2d.context().bind_to_thread()?;
+    let bytes = src.slice(off, len);
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked cuMemcpyHtoDAsync_v2 from PinnedPlane to VRAM on async H2D stream
+    let rc = unsafe { cu::cuMemcpyHtoDAsync_v2(dst_addr, bytes.as_ptr() as *const c_void, len, h2d.cu_stream()) };
+    if rc != cu::CUresult::CUDA_SUCCESS {
+        bail!("cuMemcpyHtoDAsync_v2 failed: {rc:?} (len={len}, dst=0x{dst_addr:x})");
+    }
+    Ok(())
+}
+
+fn copy_u64_table_to_pinned(src: &[u64], dst: &mut PinnedPlane) -> Result<()> {
+    let nbytes = src
+        .len()
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| anyhow::anyhow!("copy_u64_table_to_pinned: byte length overflow"))?;
+    if nbytes > dst.len() {
+        bail!("copy_u64_table_to_pinned: src bytes {nbytes} > pinned dst len {}", dst.len());
+    }
+    if nbytes == 0 {
+        return Ok(());
+    }
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — copy initialized u64 slice into bounds-checked PinnedPlane
+    let src_bytes = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, nbytes) };
+    dst.slice_mut(0, nbytes).copy_from_slice(src_bytes);
+    Ok(())
+}
+
+fn stage_plane_async(
     h2d: &Arc<CudaStream>,
     src: &HostBacking,
     staging: Option<&mut PinnedPlane>,
     off: usize,
     len: usize,
-    dst: &mut CudaViewMut<'_, u8>,
+    dst_base: u64,
+    dst_off: usize,
+    dst_total_len: usize,
 ) -> Result<bool> {
     match src {
         HostBacking::Pinned(p) => {
-            h2d.memcpy_htod(p.slice(off, len), dst)?;
+            h2d_copy_pinned_async(h2d, p, off, len, dst_base, dst_off, dst_total_len)?;
             Ok(false)
         }
         HostBacking::Nvme(n) => {
@@ -1035,9 +1102,30 @@ fn stage_plane(
             let st = staging
                 .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing pinned staging buffer for NVMe plane"))?;
             n.read_slice_into(off, st.slice_mut(0, len))?;
-            h2d.memcpy_htod(st.slice(0, len), dst)?;
+            h2d_copy_pinned_async(h2d, st, 0, len, dst_base, dst_off, dst_total_len)?;
             Ok(true)
         }
+    }
+}
+
+struct TieredSyncState {
+    tbl_p0_pinned: [PinnedPlane; 2],
+    tbl_p1_pinned: [PinnedPlane; 2],
+    tbl_p2_pinned: Option<[PinnedPlane; 2]>,
+    h2d_events: [Option<CudaEvent>; 2],
+}
+
+impl TieredSyncState {
+    fn new(ctx: &Arc<CudaContext>, n_experts: usize, has_p2: bool) -> Result<Self> {
+        let tbl_bytes = n_experts
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: pointer table size overflow"))?;
+        Ok(Self {
+            tbl_p0_pinned: [PinnedPlane::zeros(tbl_bytes), PinnedPlane::zeros(tbl_bytes)],
+            tbl_p1_pinned: [PinnedPlane::zeros(tbl_bytes), PinnedPlane::zeros(tbl_bytes)],
+            tbl_p2_pinned: has_p2.then(|| [PinnedPlane::zeros(tbl_bytes), PinnedPlane::zeros(tbl_bytes)]),
+            h2d_events: [ctx.new_event(None).ok(), ctx.new_event(None).ok()],
+        })
     }
 }
 
@@ -1079,6 +1167,15 @@ pub struct TieredI8Matrix {
     pub p1_ptrs: CudaSlice<u64>,
     pub p2_ptrs: Option<CudaSlice<u64>>,
     h2d: Arc<CudaStream>,
+    /// Double-buffered pinned mirrors of `p{0,1,2}_host_tbl` for true async pointer-table DMA.
+    tbl_p0_pinned: [PinnedPlane; 2],
+    tbl_p1_pinned: [PinnedPlane; 2],
+    tbl_p2_pinned: Option<[PinnedPlane; 2]>,
+    tbl_ring_idx: usize,
+    tbl_slot_used: [bool; 2],
+    h2d_events: [Option<CudaEvent>; 2],
+    last_h2d_ev_idx: std::sync::atomic::AtomicUsize,
+    h2d_pending: std::sync::atomic::AtomicBool,
 }
 
 impl TieredI8Matrix {
@@ -1104,11 +1201,6 @@ impl TieredI8Matrix {
         (eid - e_lo)
             .checked_mul(plane_bytes)
             .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: shard offset overflow for eid={eid}"))
-    }
-
-    #[inline]
-    fn local_plane_offset(&self, eid: usize, plane_bytes: usize) -> Result<usize> {
-        Self::shard_plane_offset(self.e_lo, self.e_hi, eid, plane_bytes)
     }
 }
 
@@ -1186,6 +1278,7 @@ impl UnifiedI8Matrix {
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let h2d = ctx.new_stream()?;
+        let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self::Tiered(TieredI8Matrix {
             kind,
             n_in,
@@ -1210,6 +1303,14 @@ impl UnifiedI8Matrix {
             p1_ptrs,
             p2_ptrs,
             h2d,
+            tbl_p0_pinned: sync.tbl_p0_pinned,
+            tbl_p1_pinned: sync.tbl_p1_pinned,
+            tbl_p2_pinned: sync.tbl_p2_pinned,
+            tbl_ring_idx: 0,
+            tbl_slot_used: [false; 2],
+            h2d_events: sync.h2d_events,
+            last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
+            h2d_pending: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1303,6 +1404,7 @@ impl UnifiedI8Matrix {
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let h2d = ctx.new_stream()?;
+        let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self::Tiered(TieredI8Matrix {
             kind,
             n_in,
@@ -1327,6 +1429,14 @@ impl UnifiedI8Matrix {
             p1_ptrs,
             p2_ptrs,
             h2d,
+            tbl_p0_pinned: sync.tbl_p0_pinned,
+            tbl_p1_pinned: sync.tbl_p1_pinned,
+            tbl_p2_pinned: sync.tbl_p2_pinned,
+            tbl_ring_idx: 0,
+            tbl_slot_used: [false; 2],
+            h2d_events: sync.h2d_events,
+            last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
+            h2d_pending: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1384,6 +1494,7 @@ impl UnifiedI8Matrix {
             p1: PinnedPlane::zeros(b1),
             p2: (b2 > 0).then(|| PinnedPlane::zeros(b2)),
         });
+        let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self::Tiered(TieredI8Matrix {
             kind,
             n_in,
@@ -1408,6 +1519,14 @@ impl UnifiedI8Matrix {
             p1_ptrs,
             p2_ptrs,
             h2d,
+            tbl_p0_pinned: sync.tbl_p0_pinned,
+            tbl_p1_pinned: sync.tbl_p1_pinned,
+            tbl_p2_pinned: sync.tbl_p2_pinned,
+            tbl_ring_idx: 0,
+            tbl_slot_used: [false; 2],
+            h2d_events: sync.h2d_events,
+            last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
+            h2d_pending: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1433,34 +1552,70 @@ impl UnifiedI8Matrix {
         }
     }
 
-    /// Stage `(eid, slot)` experts into VRAM over the dedicated async H2D stream and sync pointer tables.
-    /// - **`Resident`**: instant no-op.
-    /// - **`Tiered` (`Pinned`)**: direct `memcpy_htod` on the async H2D stream (zero repack).
+    /// Enqueue `(eid, slot)` H2D transfers and pointer-table uploads onto `t.h2d` without
+    /// blocking the CPU or the `compute` stream.
+    ///
+    /// Returns `Ok(true)` iff any H2D work was queued and [`Self::wait_loads`] must fence
+    /// `compute` before launching kernels that read the newly staged experts.
+    /// - **`Resident`**: instant no-op returning `Ok(false)`.
+    /// - **`Tiered` (`Pinned`)**: batches all `(eid, slot)` plane transfers and double-buffered
+    ///   pinned pointer-table uploads on `t.h2d` via `cuMemcpyHtoDAsync_v2`, then records a single
+    ///   completion event.
     /// - **`Tiered` (`Nvme`)**: reads the exact expert plane slice via [`NvmePlane::read_slice_into`]
-    ///   into a reusable single-expert pinned staging buffer and DMAs it H2D on the async stream.
-    pub fn stage_loads(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<()> {
+    ///   into a reusable single-expert pinned staging buffer and DMAs it H2D on the async stream
+    ///   (syncing `t.h2d` only before reusing the staging buffer across multiple loads).
+    pub fn stage_loads_async(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<bool> {
         let Self::Tiered(t) = self else {
-            return Ok(());
+            return Ok(false);
         };
-        if loads.is_empty() {
-            return Ok(());
+        if loads.is_empty() || !loads.iter().any(|&(eid, _)| eid < t.n_experts) {
+            return Ok(false);
         }
-        let base0 = t.slot_p0.device_ptr(compute).0;
-        let base1 = t.slot_p1.device_ptr(compute).0;
-        let base2 = t.slot_p2.as_ref().map(|p| p.device_ptr(compute).0).unwrap_or(0);
+        let ring_idx = t.tbl_ring_idx;
+        if t.tbl_slot_used[ring_idx] {
+            if let Some(ref ev) = t.h2d_events[ring_idx] {
+                if !ev.is_complete() {
+                    ev.synchronize()?;
+                }
+            } else {
+                t.h2d.synchronize()?;
+            }
+        }
+        let _ = compute;
+        let (n_experts, e_lo, e_hi, b0, b1, b2) = (t.n_experts, t.e_lo, t.e_hi, t.b0, t.b1, t.b2);
+        let dst_len0 = t.slot_p0.len();
+        let dst_len1 = t.slot_p1.len();
+        let dst_len2 = t.slot_p2.as_ref().map_or(0, CudaSlice::len);
+        let (base0, _w0) = t.slot_p0.device_ptr_mut(&t.h2d);
+        let (base1, _w1) = t.slot_p1.device_ptr_mut(&t.h2d);
+        let w2_pair = t.slot_p2.as_mut().map(|p| p.device_ptr_mut(&t.h2d));
+        let base2 = w2_pair.as_ref().map_or(0, |(ptr, _)| *ptr);
+
         let mut stage_dirty = false;
-        let mut need_sync = false;
+        let mut queued = false;
         for &(eid, slot) in loads {
-            if eid >= t.n_experts {
+            if eid >= n_experts {
                 continue;
             }
-            let off0 = t.local_plane_offset(eid, t.b0)?;
-            let off1 = t.local_plane_offset(eid, t.b1)?;
-            let off2 = if t.b2 > 0 { Some(t.local_plane_offset(eid, t.b2)?) } else { None };
+            let off0 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0)?;
+            let off1 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b1)?;
+            let off2 = if b2 > 0 { Some(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
+            let dst_off0 =
+                slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b0 overflow"))?;
+            let dst_off1 =
+                slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b1 overflow"))?;
+            let dst_off2 =
+                slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b2 overflow"))?;
+            let p0_addr = base0
+                .checked_add(dst_off0 as u64)
+                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p0 device ptr overflow"))?;
+            let p1_addr = base1
+                .checked_add(dst_off1 as u64)
+                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p1 device ptr overflow"))?;
+            let p2_addr = base2
+                .checked_add(dst_off2 as u64)
+                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p2 device ptr overflow"))?;
             // Clear any previous owner of this slot so stale pointers are never dereferenced.
-            let p0_addr = base0 + (slot * t.b0) as u64;
-            let p1_addr = base1 + (slot * t.b1) as u64;
-            let p2_addr = base2 + (slot * t.b2) as u64;
             for v in &mut t.p0_host_tbl {
                 if *v == p0_addr {
                     *v = 0;
@@ -1481,47 +1636,132 @@ impl UnifiedI8Matrix {
             if stage_dirty {
                 t.h2d.synchronize()?;
             }
-            let used_stage0 = stage_plane(
+            let used_stage0 = stage_plane_async(
                 &t.h2d,
                 &t.host_p0,
                 t.nvme_stage.as_mut().map(|st| &mut st.p0),
                 off0,
-                t.b0,
-                &mut t.slot_p0.slice_mut(slot * t.b0..(slot + 1) * t.b0),
+                b0,
+                base0,
+                dst_off0,
+                dst_len0,
             )?;
-            let used_stage1 = stage_plane(
+            let used_stage1 = stage_plane_async(
                 &t.h2d,
                 &t.host_p1,
                 t.nvme_stage.as_mut().map(|st| &mut st.p1),
                 off1,
-                t.b1,
-                &mut t.slot_p1.slice_mut(slot * t.b1..(slot + 1) * t.b1),
+                b1,
+                base1,
+                dst_off1,
+                dst_len1,
             )?;
             let mut used_stage2 = false;
-            if let (Some(hp2), Some(sp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.slot_p2, &mut t.p2_host_tbl, off2)
-            {
-                used_stage2 = stage_plane(
+            if let (Some(hp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.p2_host_tbl, off2) {
+                used_stage2 = stage_plane_async(
                     &t.h2d,
                     hp2,
                     t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
                     o2,
-                    t.b2,
-                    &mut sp2.slice_mut(slot * t.b2..(slot + 1) * t.b2),
+                    b2,
+                    base2,
+                    dst_off2,
+                    dst_len2,
                 )?;
                 tbl2[eid] = p2_addr;
             }
             stage_dirty = used_stage0 || used_stage1 || used_stage2;
-            need_sync = true;
+            queued = true;
             t.p0_host_tbl[eid] = p0_addr;
             t.p1_host_tbl[eid] = p1_addr;
         }
-        if need_sync {
+        drop(w2_pair);
+        drop(_w1);
+        drop(_w0);
+        if !queued {
+            return Ok(false);
+        }
+
+        // Upload pointer tables on `t.h2d` via double-buffered pinned mirrors so the entire
+        // weight + pointer-table batch runs asynchronously strictly in stream order.
+        copy_u64_table_to_pinned(&t.p0_host_tbl, &mut t.tbl_p0_pinned[ring_idx])?;
+        copy_u64_table_to_pinned(&t.p1_host_tbl, &mut t.tbl_p1_pinned[ring_idx])?;
+        let ptrs_bytes0 = t.p0_ptrs.num_bytes();
+        let (ptrs_base0, _wp0) = t.p0_ptrs.device_ptr_mut(&t.h2d);
+        h2d_copy_pinned_async(
+            &t.h2d,
+            &t.tbl_p0_pinned[ring_idx],
+            0,
+            t.tbl_p0_pinned[ring_idx].len(),
+            ptrs_base0,
+            0,
+            ptrs_bytes0,
+        )?;
+        let ptrs_bytes1 = t.p1_ptrs.num_bytes();
+        let (ptrs_base1, _wp1) = t.p1_ptrs.device_ptr_mut(&t.h2d);
+        h2d_copy_pinned_async(
+            &t.h2d,
+            &t.tbl_p1_pinned[ring_idx],
+            0,
+            t.tbl_p1_pinned[ring_idx].len(),
+            ptrs_base1,
+            0,
+            ptrs_bytes1,
+        )?;
+        if let (Some(tbl2), Some(pinned2), Some(d2)) = (&t.p2_host_tbl, &mut t.tbl_p2_pinned, &mut t.p2_ptrs) {
+            copy_u64_table_to_pinned(tbl2, &mut pinned2[ring_idx])?;
+            let ptrs_bytes2 = d2.num_bytes();
+            let (ptrs_base2, _wp2) = d2.device_ptr_mut(&t.h2d);
+            h2d_copy_pinned_async(&t.h2d, &pinned2[ring_idx], 0, pinned2[ring_idx].len(), ptrs_base2, 0, ptrs_bytes2)?;
+        }
+        drop(_wp1);
+        drop(_wp0);
+
+        if let Some(ref ev) = t.h2d_events[ring_idx] {
+            ev.record(&t.h2d)?;
+            t.tbl_slot_used[ring_idx] = true;
+            t.last_h2d_ev_idx.store(ring_idx, std::sync::atomic::Ordering::Release);
+            t.h2d_pending.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            t.h2d.synchronize()?;
+            t.tbl_slot_used[ring_idx] = false;
+            t.h2d_pending.store(false, std::sync::atomic::Ordering::Release);
+        }
+        t.tbl_ring_idx = 1 - ring_idx;
+        Ok(true)
+    }
+
+    /// Ensure the `compute` stream waits on GPU (via CUDA event, without blocking the CPU) for
+    /// any pending H2D batch queued by [`Self::stage_loads_async`].
+    ///
+    /// Falls back to `t.h2d.synchronize()` if no CUDA event was available.
+    pub fn wait_loads(&self, compute: &Arc<CudaStream>) -> Result<()> {
+        let Self::Tiered(t) = self else {
+            return Ok(());
+        };
+        if !t.h2d_pending.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let ev_idx = t.last_h2d_ev_idx.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(ref ev) = t.h2d_events[ev_idx] {
+            compute.wait(ev)?;
+        } else {
             t.h2d.synchronize()?;
         }
-        compute.memcpy_htod(&t.p0_host_tbl, &mut t.p0_ptrs)?;
-        compute.memcpy_htod(&t.p1_host_tbl, &mut t.p1_ptrs)?;
-        if let (Some(tbl2), Some(d2)) = (&t.p2_host_tbl, &mut t.p2_ptrs) {
-            compute.memcpy_htod(tbl2, d2)?;
+        t.h2d_pending.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Stage `(eid, slot)` experts into VRAM over the dedicated async H2D stream and fence
+    /// `compute` via a GPU event (no CPU block when CUDA events are available).
+    /// - **`Resident`**: instant no-op.
+    /// - **`Tiered` (`Pinned`)**: batched `cuMemcpyHtoDAsync_v2` transfers + async pinned pointer
+    ///   table upload + GPU-side event wait.
+    /// - **`Tiered` (`Nvme`)**: reads the exact expert plane slice via [`NvmePlane::read_slice_into`]
+    ///   into a reusable single-expert pinned staging buffer and DMAs it H2D on the async stream.
+    pub fn stage_loads(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<()> {
+        if self.stage_loads_async(compute, loads)? {
+            self.wait_loads(compute)?;
         }
         Ok(())
     }
@@ -1614,15 +1854,61 @@ impl UnifiedMoeLayer {
         self.tracker.stats()
     }
 
+    /// Enqueue `(eid, slot)` H2D transfers for `gate`, `up`, and `down` asynchronously without
+    /// blocking the CPU or `compute`. Returns `true` iff any matrix queued H2D work.
+    pub fn stage_loads_async(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<bool> {
+        if self.is_resident() || loads.is_empty() {
+            return Ok(false);
+        }
+        let mut any = false;
+        if let Some(ref mut g) = self.gate {
+            any |= g.stage_loads_async(compute, loads)?;
+        }
+        any |= self.up.stage_loads_async(compute, loads)?;
+        any |= self.down.stage_loads_async(compute, loads)?;
+        Ok(any)
+    }
+
+    /// Fence `compute` on GPU for any pending H2D transfers across `gate`, `up`, and `down`.
+    pub fn wait_loads(&self, compute: &Arc<CudaStream>) -> Result<()> {
+        if let Some(ref g) = self.gate {
+            g.wait_loads(compute)?;
+        }
+        self.up.wait_loads(compute)?;
+        self.down.wait_loads(compute)?;
+        Ok(())
+    }
+
+    /// Plan and asynchronously stage lookahead-predicted experts into non-active slots on `t.h2d`
+    /// without blocking the `compute` stream.
+    ///
+    /// Returns the number of experts queued for prefetching (`0` for resident layers, empty hints,
+    /// or when all predicted experts are already resident / no evictable slot is available).
+    pub fn prefetch_experts(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        predicted_eids: &[usize],
+        lead_ticks: u64,
+        active_now: &[usize],
+    ) -> Result<usize> {
+        if self.is_resident() || predicted_eids.is_empty() {
+            return Ok(0);
+        }
+        let loads = self.tracker.plan_prefetch(predicted_eids, lead_ticks, active_now);
+        if loads.is_empty() {
+            return Ok(0);
+        }
+        let _ = self.stage_loads_async(compute, &loads)?;
+        Ok(loads.len())
+    }
+
     fn stage_matrices(&mut self, compute: &Arc<CudaStream>, loads: &[(usize, usize)]) -> Result<()> {
         if loads.is_empty() {
             return Ok(());
         }
-        if let Some(ref mut g) = self.gate {
-            g.stage_loads(compute, loads)?;
+        if self.stage_loads_async(compute, loads)? {
+            self.wait_loads(compute)?;
         }
-        self.up.stage_loads(compute, loads)?;
-        self.down.stage_loads(compute, loads)?;
         Ok(())
     }
 
@@ -1630,9 +1916,10 @@ impl UnifiedMoeLayer {
     /// - **`Resident`**: instant no-op (no cache lookup, no decay, no DMA).
     /// - **`Tiered`**: decays frequencies, protects `predicted_next_eids` (falling back to
     ///   `self.prefetch_experts` when empty), stages Wave 1 misses over the async H2D stream,
-    ///   and stages non-active lookahead prefetches when the active set fits in a single wave.
-    ///   When `active_unique > n_slots`, `report.wave.deferred_wave` lists the remaining experts
-    ///   to be staged via [`Self::stage_deferred_wave`] (or drive automatically via [`Self::run_waves`]).
+    ///   and asynchronously prefetches non-active lookahead experts when the active set fits in a
+    ///   single wave. When `active_unique > n_slots`, `report.wave.deferred_wave` lists the
+    ///   remaining experts to be staged via [`Self::stage_deferred_wave`] (or drive automatically
+    ///   via [`Self::run_waves`]).
     pub fn stage_and_protect(
         &mut self,
         compute: &Arc<CudaStream>,
@@ -1651,11 +1938,16 @@ impl UnifiedMoeLayer {
             self.tracker.protect_experts(hints, self.prefetch_lead_ticks);
         }
         let wave = self.tracker.plan_step(&unique);
-        self.stage_matrices(compute, &wave.load)?;
+        if wave.load.is_empty() {
+            // Fence any prior async `prefetch_experts` before kernels read those slots.
+            self.wait_loads(compute)?;
+        } else {
+            self.stage_matrices(compute, &wave.load)?;
+        }
 
         let prefetched = if wave.deferred_wave.is_empty() && !hints.is_empty() {
             let loads = self.tracker.plan_prefetch(hints, self.prefetch_lead_ticks, &unique);
-            self.stage_matrices(compute, &loads)?;
+            let _ = self.stage_loads_async(compute, &loads)?;
             loads
         } else {
             Vec::new()
@@ -1723,6 +2015,42 @@ mod tests {
     fn temp_test_path(label: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("tllm_unified_moe_{}_{}_{}.bin", label, std::process::id(), seq))
+    }
+
+    #[test]
+    fn async_h2d_bounds_and_prefetch_helpers_are_safe() {
+        // Zero-length H2D copy is always a safe no-op.
+        assert_eq!(validate_h2d_copy_bounds(0, 0, 0, 0, 0, 0).unwrap(), None);
+        assert_eq!(validate_h2d_copy_bounds(64, 32, 128, 0x1000, 16, 64).unwrap(), Some(0x1010));
+        // Out-of-bounds and overflow conditions return Err instead of panicking.
+        assert!(validate_h2d_copy_bounds(100, 32, 128, 0x1000, 0, 64).is_err());
+        assert!(validate_h2d_copy_bounds(0, 32, 128, 0x1000, 48, 64).is_err());
+        assert!(validate_h2d_copy_bounds(usize::MAX, 1, 128, 0x1000, 0, 64).is_err());
+        assert!(validate_h2d_copy_bounds(0, 1, 128, 0x1000, usize::MAX, 64).is_err());
+        assert!(validate_h2d_copy_bounds(0, 1, 128, u64::MAX, 1, 64).is_err());
+
+        // Pinned pointer-table mirror copy: empty, round-trip, and short-dst rejection.
+        let mut empty_dst = PinnedPlane::zeros(0);
+        copy_u64_table_to_pinned(&[], &mut empty_dst).unwrap();
+        assert!(copy_u64_table_to_pinned(&[1], &mut empty_dst).is_err());
+
+        let tbl = [0u64, 0xDEAD_BEEF_0000_1234, 0xCAFE_BABE_5678_9ABC];
+        let mut dst = PinnedPlane::zeros(tbl.len() * std::mem::size_of::<u64>());
+        copy_u64_table_to_pinned(&tbl, &mut dst).unwrap();
+        let raw = dst.slice(0, dst.len());
+        for (i, &expected) in tbl.iter().enumerate() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&raw[i * 8..(i + 1) * 8]);
+            assert_eq!(u64::from_ne_bytes(word), expected);
+        }
+
+        // Empty / already-resident prefetch planning produces zero loads with no panics.
+        let mut tr = SlotTracker::new(4, 2, TieredSlotPolicy { gpu_only: true, ..Default::default() });
+        assert!(tr.plan_prefetch(&[], 4, &[]).is_empty());
+        let initial = tr.plan_step(&[0, 1]);
+        assert_eq!(initial.load.len(), 2);
+        assert!(tr.plan_prefetch(&[0, 1], 4, &[0, 1]).is_empty());
+        assert!(tr.plan_prefetch(&[2], 4, &[0, 1]).is_empty());
     }
 
     #[test]

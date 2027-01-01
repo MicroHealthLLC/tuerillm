@@ -1589,6 +1589,8 @@ impl Dsv4Backend {
 struct StepHost {
     rows: usize,
     start: usize,
+    /// Per-row sequence positions for multi-sequence decode batches (`len == rows`; empty for single-sequence steps).
+    starts: Vec<usize>,
     tokens: Vec<u32>,
     /// rope rows at the token positions (plain / YaRN)
     pcos: Vec<f32>,
@@ -1597,6 +1599,8 @@ struct StepHost {
     ysin: Vec<f32>,
     /// first positions of the compression blocks completed in this step, for ratio 2 (`[0]`) and ratio 1 (`[1]`)
     b0: [Vec<u32>; 2],
+    /// Owning batch row index for each entry in `b0[slot]` (populated for multi-sequence decode batches).
+    b_row: [Vec<usize>; 2],
     bcos: [Vec<f32>; 2],
     bsin: [Vec<f32>; 2],
     /// Engram table rows `[module][row * n_cols + col]`
@@ -1642,7 +1646,70 @@ impl Dsv4Backend {
                 eng_rows.push(v);
             }
         }
-        Ok(StepHost { rows, start, tokens: tokens.to_vec(), pcos, psin, ycos, ysin, b0, bcos, bsin, eng_rows })
+        Ok(StepHost {
+            rows,
+            start,
+            starts: Vec::new(),
+            tokens: tokens.to_vec(),
+            pcos,
+            psin,
+            ycos,
+            ysin,
+            b0,
+            b_row: [Vec::new(), Vec::new()],
+            bcos,
+            bsin,
+            eng_rows,
+        })
+    }
+
+    fn host_decode_batch(&mut self, items: &[ForwardItem]) -> Result<StepHost> {
+        let c = &self.cfg;
+        let rows = items.len();
+        let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
+        let tokens: Vec<u32> = items.iter().map(|it| it.tokens[0]).collect();
+        let (pcos, psin) = cs_rows(&self.plain_freqs, &starts);
+        let (ycos, ysin) = cs_rows(&self.yarn_freqs, &starts);
+        let mut b0: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut b_row: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        let mut bcos: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        let mut bsin: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for (slot, ratio) in [(0usize, 2usize), (1, 1)] {
+            if c.ratios.contains(&ratio) {
+                let mut pos = Vec::new();
+                for (r, &p) in starts.iter().enumerate() {
+                    if p % ratio == ratio - 1 {
+                        let start_blk = p + 1 - ratio;
+                        b0[slot].push(start_blk as u32);
+                        b_row[slot].push(r);
+                        pos.push(start_blk);
+                    }
+                }
+                if !pos.is_empty() {
+                    (bcos[slot], bsin[slot]) = cs_rows(&self.yarn_freqs, &pos);
+                }
+            }
+        }
+        let mut eng_rows = Vec::new();
+        if let Some(ec) = &c.engram {
+            let n_cols = ec.n_cols();
+            eng_rows = vec![Vec::with_capacity(rows * n_cols); ec.layers.len()];
+            for it in items {
+                let start = it.start_pos;
+                let tok = it.tokens[0];
+                let h = self.hist.entry(it.seq).or_default();
+                h.truncate(start);
+                h.resize(start, 0);
+                h.push(tok);
+                for (e, dst) in eng_rows.iter_mut().enumerate() {
+                    for row_id in ec.rows(e, h, start) {
+                        ensure!(row_id <= u32::MAX as usize, "Engram row {row_id} exceeds 32 bits");
+                        dst.push(row_id as u32);
+                    }
+                }
+            }
+        }
+        Ok(StepHost { rows, start: 0, starts, tokens, pcos, psin, ycos, ysin, b0, b_row, bcos, bsin, eng_rows })
     }
 
     fn ensure_seq(&mut self, seq: SeqId, target: usize) -> Result<()> {
@@ -2019,6 +2086,273 @@ impl Ctx<'_> {
             let ok_xg = self.pre(&mut sc.a_xg, &sc.xg, in_g, rows)?;
             self.mm(&l.wo_a[gi], &mut sc.yg, &sc.xg, &sc.a_xg, ok_xg, rows)?;
             let (gi32, g32, ol) = (gi as u32, g as u32, c.o_lora as u32);
+            let mut lb = self.s().launch_builder(&self.d.lk.group_scatter);
+            lb.arg(&mut sc.oa).arg(&sc.yg).arg(&gi32).arg(&g32).arg(&ol);
+            // SAFETY: `oa` holds `rows * g * o_lora`, `yg` `rows * o_lora`.
+            unsafe { lb.launch(cfg1((ol.div_ceil(256), rows as u32), 256)) }?;
+        }
+        let ok_oa = self.pre(&mut sc.a_oa, &sc.oa, g * c.o_lora, rows)?;
+        self.mm(&l.wo_b, &mut sc.att, &sc.oa, &sc.a_oa, ok_oa, rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_store_row(
+        &self,
+        cache: &mut CudaSlice<f32>,
+        a: Option<&CudaSlice<f32>>,
+        a_off: usize,
+        kvw: usize,
+        off: usize,
+        width: usize,
+        start: usize,
+    ) -> Result<()> {
+        let (kvw, off, width, start) = (kvw as u32, off as u32, width as u32, start as u32);
+        let _ga;
+        let a_ptr: u64 = match a {
+            Some(a) => {
+                let (p, g) = a.device_ptr(self.s());
+                _ga = Some(g);
+                p + (a_off * std::mem::size_of::<f32>()) as u64
+            }
+            None => {
+                _ga = None;
+                0
+            }
+        };
+        let mut lb = self.s().launch_builder(&self.d.lk.cache_store);
+        lb.arg(cache).arg(&a_ptr).arg(&kvw).arg(&off).arg(&width).arg(&start);
+        // SAFETY: `cache` holds `>= start + 1` rows of `kvw` floats; `a` holds `>= a_off + width` floats.
+        unsafe { lb.launch(cfg1((width.div_ceil(256), 1), 256)) }?;
+        Ok(())
+    }
+
+    /// Batched single-token decode attention across `B` independent sequences: all dense projections
+    /// (`wq_a`, `wq_b`, `wkv`, `comp.wkv/wgate/idx_k`, `idx.q_b/proj`, `wo_a`, `wo_b`) and RoPE/RMSNorm run once at
+    /// `M = B`; only the small per-sequence KV cache store, compression pool/write, indexer score/top-k, and
+    /// MLA attention step loop `r in 0..B`, writing directly into group-major `sc.ap` with zero D2D copies.
+    fn attention_decode_batch(
+        &self,
+        sc: &mut Scratch,
+        sts: &mut [(SeqId, SeqState)],
+        gi: usize,
+        il: usize,
+    ) -> Result<()> {
+        let c = self.c;
+        let l = &self.d.layers[il];
+        let rows = self.h.rows;
+        let starts = &self.h.starts;
+        debug_assert_eq!(starts.len(), rows);
+        let (hd, nh, rd) = (c.head_dim, c.n_head, c.rope_dim);
+        let nope = hd - rd;
+        let ratio = c.ratios[il];
+        let yarn = ratio != 0;
+        let kvw = c.kv_width(il);
+        let eps = c.eps;
+        // queries (batched M = B)
+        let ok_cur = self.pre(&mut sc.a_xn, &sc.curn, c.hidden, rows)?;
+        self.mm(&l.wq_a, &mut sc.qr, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+        let qa = l.wq_a.n_out as u32;
+        self.k.rms_norm(&mut sc.qrn, &sc.qr, &l.q_a_norm, eps, rows as u32, qa)?;
+        let ok_qrn = self.pre(&mut sc.a_qrn, &sc.qrn, l.wq_a.n_out, rows)?;
+        self.mm(&l.wq_b, &mut sc.q, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
+        {
+            let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
+            self.rope(&mut sc.q, cs, sn, hd, nope, nh, rows)?;
+        }
+        // raw kv (K = V), batched projection + norm + RoPE, per-sequence cache store
+        self.mm(&l.wkv, &mut sc.kv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+        self.k.rms_norm(&mut sc.kvn, &sc.kv, &l.kv_norm, eps, rows as u32, hd as u32)?;
+        {
+            let (cs, sn) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
+            self.rope(&mut sc.kvn, cs, sn, hd, nope, 1, rows)?;
+        }
+        for (r, &start_r) in starts.iter().enumerate() {
+            self.cache_store_row(&mut sts[r].1.kv[gi][il], Some(&sc.kvn), r * hd, kvw, 0, hd, start_r)?;
+        }
+        // compressor (batched wkv/wgate/idx_k, per-sequence pool/write only for sequences completing a block)
+        if let Some(cw) = &l.comp {
+            self.mm(&cw.wkv, &mut sc.ckv, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+            for (r, &start_r) in starts.iter().enumerate() {
+                self.cache_store_row(&mut sts[r].1.kv[gi][il], Some(&sc.ckv), r * hd, kvw, c.off_ckv(), hd, start_r)?;
+            }
+            match &cw.wgate {
+                Some(wg) => {
+                    self.mm(wg, &mut sc.csc, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+                    for (r, &start_r) in starts.iter().enumerate() {
+                        self.cache_store_row(
+                            &mut sts[r].1.kv[gi][il],
+                            Some(&sc.csc),
+                            r * hd,
+                            kvw,
+                            c.off_csc(),
+                            hd,
+                            start_r,
+                        )?;
+                    }
+                }
+                None => {
+                    for (r, &start_r) in starts.iter().enumerate() {
+                        self.cache_store_row(&mut sts[r].1.kv[gi][il], None, 0, kvw, c.off_csc(), hd, start_r)?;
+                    }
+                }
+            }
+            let slot = if ratio == 2 { 0 } else { 1 };
+            let nb = self.h.b0[slot].len();
+            if nb > 0 {
+                let (hd32, id32) = (hd as u32, c.idx_dim as u32);
+                let (kvw32, okv, osc, ratio32) = (kvw as u32, c.off_ckv() as u32, c.off_csc() as u32, ratio as u32);
+                for (ci, &r) in self.h.b_row[slot].iter().enumerate() {
+                    let (cb_base, _gcb) = sc.compbuf.device_ptr(self.s());
+                    let cb_ptr = cb_base + (ci * hd * std::mem::size_of::<f32>()) as u64;
+                    let (b0_base, _gb0) = sc.b0[slot].device_ptr(self.s());
+                    let b0_ptr = b0_base + (ci * std::mem::size_of::<u32>()) as u64;
+                    let mut lb = self.s().launch_builder(&self.d.lk.comp_pool);
+                    lb.arg(&cb_ptr).arg(&sts[r].1.kv[gi][il]).arg(&b0_ptr).arg(&kvw32).arg(&hd32).arg(&okv).arg(&osc);
+                    lb.arg(&ratio32).arg(&cw.norm).arg(&eps);
+                    // SAFETY: one block for completed block `ci` of row `r`; cache holds the staged block rows.
+                    unsafe {
+                        lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                    }?;
+                }
+                let mut ik_done = false;
+                if let Some(can) = &self.d.canon {
+                    ik_done = can.try_matmul(self.k, &cw.idx_k, &mut sc.ik, &sc.compbuf, None, nb as u32)?;
+                }
+                if !ik_done {
+                    cw.idx_k.matmul(self.k, &mut sc.ik, &sc.compbuf, None, nb as u32)?;
+                }
+                self.k.rms_norm(&mut sc.ikn, &sc.ik, &cw.idx_k_norm, eps, nb as u32, id32)?;
+                self.rope(&mut sc.ikn, &sc.bcos[slot], &sc.bsin[slot], c.idx_dim, c.idx_dim - rd, 1, nb)?;
+                self.rope(&mut sc.compbuf, &sc.bcos[slot], &sc.bsin[slot], hd, nope, 1, nb)?;
+                let (ocmp, oik) = (c.off_comp() as u32, c.off_ik() as u32);
+                for (ci, &r) in self.h.b_row[slot].iter().enumerate() {
+                    let (cb_base, _gcb) = sc.compbuf.device_ptr(self.s());
+                    let cb_ptr = cb_base + (ci * hd * std::mem::size_of::<f32>()) as u64;
+                    let (ik_base, _gik) = sc.ikn.device_ptr(self.s());
+                    let ik_ptr = ik_base + (ci * c.idx_dim * std::mem::size_of::<f32>()) as u64;
+                    let (b0_base, _gb0) = sc.b0[slot].device_ptr(self.s());
+                    let b0_ptr = b0_base + (ci * std::mem::size_of::<u32>()) as u64;
+                    let mut lb = self.s().launch_builder(&self.d.lk.comp_write);
+                    lb.arg(&mut sts[r].1.kv[gi][il])
+                        .arg(&cb_ptr)
+                        .arg(&ik_ptr)
+                        .arg(&b0_ptr)
+                        .arg(&kvw32)
+                        .arg(&hd32)
+                        .arg(&id32);
+                    lb.arg(&ocmp).arg(&oik);
+                    // SAFETY: block start is a valid row of sequence `r`'s cache; pointers address block `ci`.
+                    unsafe {
+                        lb.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                    }?;
+                }
+            }
+        }
+        // indexer top-k (batched q_b/proj/rope, per-sequence score/topk stored into row `r` of `sc.sel`/`sc.cnt`)
+        if let Some((q_b, proj)) = &l.idx {
+            let src = c.kv_src[il] as usize;
+            if let Some((bs, kb)) = c.cand.filter(|_| il >= c.cand_src) {
+                for &start_r in starts {
+                    let n_vis = (start_r + 1).checked_div(ratio).unwrap_or(0);
+                    ensure!(
+                        n_vis <= bs * kb,
+                        "deepseek41: context exceeds the candidate-block limit ({} rows)",
+                        bs * kb
+                    );
+                }
+            }
+            self.mm(q_b, &mut sc.iq, &sc.qrn, &sc.a_qrn, ok_qrn, rows)?;
+            self.mm(proj, &mut sc.iw, &sc.curn, &sc.a_xn, ok_cur, rows)?;
+            self.rope(&mut sc.iq, &sc.ycos, &sc.ysin, c.idx_dim, c.idx_dim - rd, c.idx_heads, rows)?;
+            let wscale = 1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt();
+            let (scs, kvws, oik, ratio32) =
+                (self.score_cap as u32, c.kv_width(src) as u32, c.off_ik() as u32, ratio as u32);
+            let (ih, idim) = (c.idx_heads as u32, c.idx_dim as u32);
+            let (sel_stride, tk) = (c.idx_top_k as u32, c.idx_top_k as u32);
+            for (r, &start_r) in starts.iter().enumerate() {
+                let max_vis = (start_r + 1).div_ceil(ratio);
+                let start = start_r as u32;
+                let (sc_base, _gsc) = sc.scores.device_ptr(self.s());
+                let sc_ptr = sc_base + (r * self.score_cap * std::mem::size_of::<f32>()) as u64;
+                let (iq_base, _giq) = sc.iq.device_ptr(self.s());
+                let iq_ptr = iq_base + (r * c.idx_heads * c.idx_dim * std::mem::size_of::<f32>()) as u64;
+                let (iw_base, _giw) = sc.iw.device_ptr(self.s());
+                let iw_ptr = iw_base + (r * c.idx_heads * std::mem::size_of::<f32>()) as u64;
+                {
+                    let mut lb = self.s().launch_builder(&self.d.lk.idx_score);
+                    lb.arg(&sc_ptr).arg(&iq_ptr).arg(&iw_ptr).arg(&sts[r].1.kv[gi][src]).arg(&scs).arg(&kvws).arg(&oik);
+                    lb.arg(&ratio32).arg(&ih).arg(&idim).arg(&start).arg(&wscale);
+                    let block = 32 * ih.div_ceil(32);
+                    // SAFETY: row `r` scores fit in `score_cap`; `max_vis <= score_cap`.
+                    unsafe {
+                        lb.launch(LaunchConfig {
+                            grid_dim: ((max_vis as u32).div_ceil(8).max(1), 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }?;
+                }
+                let (sel_base, _gsel) = sc.sel.device_ptr(self.s());
+                let sel_ptr = sel_base + (r * c.idx_top_k * std::mem::size_of::<u32>()) as u64;
+                let (cnt_base, _gcnt) = sc.cnt.device_ptr(self.s());
+                let cnt_ptr = cnt_base + (r * std::mem::size_of::<u32>()) as u64;
+                let mut lb = self.s().launch_builder(&self.d.lk.topk);
+                lb.arg(&sel_ptr).arg(&cnt_ptr).arg(&sc_ptr).arg(&scs).arg(&sel_stride).arg(&start);
+                lb.arg(&ratio32).arg(&tk);
+                // SAFETY: one block for row `r`; `sel` row holds `top_k` indices, `cnt` slot holds 1 count.
+                unsafe { lb.launch(cfg1((1, 1), 1024)) }?;
+            }
+        }
+        // per-sequence attention writing directly into group-major `sc.ap[g, r, hh * hd + d]`
+        {
+            let src = if ratio != 0 { c.kv_src[il] as usize } else { il };
+            let (hd32, nh32, hpg, rows32) = (hd as u32, nh as u32, (nh / c.o_groups) as u32, rows as u32);
+            let in_g = (nh / c.o_groups) * hd;
+            let half = c.rope_dim / 2;
+            let (kvo, kvs, ocmp, ratio32) = (kvw as u32, c.kv_width(src) as u32, c.off_comp() as u32, ratio as u32);
+            let (window, sel_stride, rdim) = (c.window as u32, c.idx_top_k as u32, rd as u32);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let smem = ((hd + c.window + c.idx_top_k + 32) * 4) as u32;
+            ensure!(smem <= 32768, "deepseek41: attention scratch {smem} B exceeds the kernel's shared memory");
+            let (cs_buf, sn_buf) = if yarn { (&sc.ycos, &sc.ysin) } else { (&sc.pcos, &sc.psin) };
+            for (r, &start_r) in starts.iter().enumerate() {
+                let start = start_r as u32;
+                // Offset `out` by `r * in_g` while passing stride `rows = B` and launching `grid_dim.y = 1`
+                // (`t = 0`): `dsv4_attn_f32` writes to `((g * B + 0) * hpg + hh) * hd + r * in_g`, i.e. slot `(g, r)`.
+                let (ap_base, _gap) = sc.ap.device_ptr(self.s());
+                let ap_ptr = ap_base + (r * in_g * std::mem::size_of::<f32>()) as u64;
+                let (q_base, _gq) = sc.q.device_ptr(self.s());
+                let q_ptr = q_base + (r * nh * hd * std::mem::size_of::<f32>()) as u64;
+                let (sel_base, _gsel) = sc.sel.device_ptr(self.s());
+                let sel_ptr = sel_base + (r * c.idx_top_k * std::mem::size_of::<u32>()) as u64;
+                let (cnt_base, _gcnt) = sc.cnt.device_ptr(self.s());
+                let cnt_ptr = cnt_base + (r * std::mem::size_of::<u32>()) as u64;
+                let (cs_base, _gcs) = cs_buf.device_ptr(self.s());
+                let cs_ptr = cs_base + (r * half * std::mem::size_of::<f32>()) as u64;
+                let (sn_base, _gsn) = sn_buf.device_ptr(self.s());
+                let sn_ptr = sn_base + (r * half * std::mem::size_of::<f32>()) as u64;
+                let mut lb = self.s().launch_builder(&self.d.lk.attn);
+                lb.arg(&ap_ptr).arg(&q_ptr).arg(&sts[r].1.kv[gi][il]).arg(&sts[r].1.kv[gi][src]);
+                lb.arg(&sel_ptr).arg(&cnt_ptr).arg(&l.sinks).arg(&cs_ptr).arg(&sn_ptr);
+                lb.arg(&hd32).arg(&nh32).arg(&hpg).arg(&rows32).arg(&kvo).arg(&kvs).arg(&ocmp);
+                lb.arg(&ratio32).arg(&window).arg(&start).arg(&sel_stride).arg(&rdim).arg(&scale);
+                // SAFETY: grid (heads, 1) with `t = 0`; writes disjoint slot `(g, r)` within `sc.ap`.
+                unsafe {
+                    lb.launch(LaunchConfig { grid_dim: (nh32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                }?;
+            }
+        }
+        // grouped low-rank output projection (batched M = B)
+        let g = c.o_groups;
+        let in_g = nh / g * hd;
+        for go in 0..g {
+            self.s().memcpy_dtod(
+                &sc.ap.slice(go * rows * in_g..(go + 1) * rows * in_g),
+                &mut sc.xg.slice_mut(0..rows * in_g),
+            )?;
+            let ok_xg = self.pre(&mut sc.a_xg, &sc.xg, in_g, rows)?;
+            self.mm(&l.wo_a[go], &mut sc.yg, &sc.xg, &sc.a_xg, ok_xg, rows)?;
+            let (gi32, g32, ol) = (go as u32, g as u32, c.o_lora as u32);
             let mut lb = self.s().launch_builder(&self.d.lk.group_scatter);
             lb.arg(&mut sc.oa).arg(&sc.yg).arg(&gi32).arg(&g32).arg(&ol);
             // SAFETY: `oa` holds `rows * g * o_lora`, `yg` `rows * o_lora`.
@@ -2733,6 +3067,206 @@ impl Dsv4Backend {
         Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
     }
 
+    /// True batched single-token decode across `items.len() > 1` distinct sequences (with `items.len() <= max_rows`).
+    /// Shares dense projections, hyper-connections, Engram apply, router, shared expert, `UnifiedMoeLayer`
+    /// (single PCIe H2D pass per tiered layer + `BM=16` `launch_grouped`), all-reduce, and LM head across all `B` rows.
+    fn run_decode_batch(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let rows = items.len();
+        ensure!(rows >= 1 && rows <= self.max_rows, "decode batch of {rows} rows (max {})", self.max_rows);
+        for it in items {
+            ensure!(it.tokens.len() == 1, "decode batch expects 1 token per item, got {}", it.tokens.len());
+            let t = it.tokens[0];
+            ensure!((t as usize) < self.cfg.vocab, "token {t} >= vocab {}", self.cfg.vocab);
+            ensure!(
+                it.start_pos < self.max_context,
+                "context {} exceeds the configured maximum {}",
+                it.start_pos + 1,
+                self.max_context
+            );
+            let st = self.seqs.get_mut(&it.seq).with_context(|| {
+                format!("deepseek41: sequence {} starts at {} without cached positions", it.seq, it.start_pos)
+            })?;
+            if it.start_pos > st.len {
+                bail!(
+                    "deepseek41: sequence {} has {} cached positions, asked to continue at {}",
+                    it.seq,
+                    st.len,
+                    it.start_pos
+                );
+            }
+            // rollback (speculative rejection / prefix reuse): later positions are simply overwritten
+            st.len = st.len.min(it.start_pos);
+        }
+        let host = self.host_decode_batch(items)?;
+        for it in items {
+            self.ensure_seq(it.seq, it.start_pos + 1)?;
+        }
+        let mut sts: Vec<(SeqId, SeqState)> = Vec::with_capacity(rows);
+        for it in items {
+            sts.push((it.seq, self.seqs.remove(&it.seq).context("sequence state")?));
+        }
+        let r = self.run_decode_batch_inner(&mut sts, items, &host);
+        for (seq, st) in sts {
+            self.seqs.insert(seq, st);
+        }
+        r
+    }
+
+    fn run_decode_batch_inner(
+        &mut self,
+        sts: &mut [(SeqId, SeqState)],
+        items: &[ForwardItem],
+        h: &StepHost,
+    ) -> Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let rows = h.rows;
+        let n = c.hidden;
+        let prof = self.prof;
+        let t0 = std::time::Instant::now();
+        // ---- uploads + embedding (batched M = B) --------------------------------------------
+        for gi in 0..w {
+            let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
+            let s = &d.s;
+            s.memcpy_htod(&h.tokens, &mut sc.ids_in.slice_mut(0..rows))?;
+            let half = c.rope_dim / 2;
+            for (dst, src) in
+                [(&mut sc.pcos, &h.pcos), (&mut sc.psin, &h.psin), (&mut sc.ycos, &h.ycos), (&mut sc.ysin, &h.ysin)]
+            {
+                s.memcpy_htod(src, &mut dst.slice_mut(0..rows * half))?;
+            }
+            for slot in 0..2 {
+                let nb = h.b0[slot].len();
+                if nb > 0 {
+                    s.memcpy_htod(&h.b0[slot], &mut sc.b0[slot].slice_mut(0..nb))?;
+                    s.memcpy_htod(&h.bcos[slot], &mut sc.bcos[slot].slice_mut(0..nb * half))?;
+                    s.memcpy_htod(&h.bsin[slot], &mut sc.bsin[slot].slice_mut(0..nb * half))?;
+                }
+            }
+            d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
+            for (r, it) in items.iter().enumerate() {
+                for (off, flat) in &it.embed_overrides {
+                    if *off == 0 && flat.len() >= n {
+                        s.memcpy_htod(&flat[0..n], &mut sc.x.slice_mut(r * n..(r + 1) * n))?;
+                    }
+                }
+            }
+            let n32 = n as u32;
+            let mut lb = s.launch_builder(&d.lk.embed_expand);
+            lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+            // SAFETY: `res` holds `rows * 4 * n`, `x` `rows * n` floats.
+            unsafe { lb.launch(cfg1((n32.div_ceil(256), rows as u32), 256)) }?;
+        }
+        // ---- layers (residual streams return to `res[0]` after every layer) -----------------
+        let cur = 0usize;
+        let mut ph = [0f64; 4];
+        let mut tl = std::time::Instant::now();
+        let mut lap = |d: &DevW, slot: usize, on: bool| -> Result<()> {
+            if on {
+                d.s.synchronize()?;
+                ph[slot] += tl.elapsed().as_secs_f64() * 1e3;
+                tl = std::time::Instant::now();
+            }
+            Ok(())
+        };
+        for il in 0..c.n_layers {
+            if let Some(ec) = c.engram.as_ref() {
+                if let Some(e) = ec.index_of(il) {
+                    let len = (rows * ec.n_cols() * ec.head_dim) as u32;
+                    for gi in 0..w {
+                        let ctx = Ctx { c, d: &self.devs[gi], k: &self.tp.kernels[gi], h, score_cap: self.score_cap };
+                        ctx.engram_gather(&mut self.scs[gi], &mut self.ar_emb[gi], e)?;
+                    }
+                    self.tp.all_reduce_sum(&mut self.ar_emb, len)?;
+                    for gi in 0..w {
+                        let ctx = Ctx { c, d: &self.devs[gi], k: &self.tp.kernels[gi], h, score_cap: self.score_cap };
+                        let lw = ctx.d.layers[il].engram.as_ref().context("engram weights")?;
+                        ctx.engram_apply(&mut self.scs[gi], lw, &self.ar_emb[gi], cur)?;
+                    }
+                }
+            }
+            for gi in 0..w {
+                let ctx = Ctx { c, d: &self.devs[gi], k: &self.tp.kernels[gi], h, score_cap: self.score_cap };
+                let l = &ctx.d.layers[il];
+                let sc = &mut self.scs[gi];
+                let eps = c.eps;
+                // attention sublayer
+                {
+                    let (ra, _) = sc.res.split_at_mut(1);
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
+                    if il == 0 {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
+                    } else {
+                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    }
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                ctx.attention_decode_batch(sc, sts, gi, il)?;
+                lap(ctx.d, 1, prof && gi == 0)?;
+                {
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut rb[0], &sc.att, &ra[0], &sc.mix_a, rows)?;
+                    // ffn sublayer
+                    ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
+                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                }
+                ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
+                lap(ctx.d, 0, prof && gi == 0)?;
+                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0)?;
+                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+            self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
+            for gi in 0..w {
+                let ctx = Ctx { c, d: &self.devs[gi], k: &self.tp.kernels[gi], h, score_cap: self.score_cap };
+                let sc = &mut self.scs[gi];
+                let (ra, rb) = sc.res.split_at_mut(1);
+                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            }
+            lap(&self.devs[0], 3, prof)?;
+        }
+        for (r, &start_r) in h.starts.iter().enumerate() {
+            sts[r].1.len = start_r + 1;
+        }
+        if !items.iter().any(|it| it.need_logits) {
+            for d in &self.devs {
+                d.s.synchronize()?;
+            }
+            return Ok(Vec::new());
+        }
+        // ---- head (rank 0, batched M = B) ---------------------------------------------------
+        let ctx = Ctx { c, d: &self.devs[0], k: &self.tp.kernels[0], h, score_cap: self.score_cap };
+        let sc = &mut self.scs[0];
+        ctx.hc_pre(&mut sc.head, &sc.res[cur], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows, 0)?;
+        ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows as u32, n as u32)?;
+        let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
+        let mut lm_done = false;
+        if let Some(can) = &ctx.d.canon {
+            lm_done = can.try_matmul(ctx.k, lm, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        if !lm_done {
+            lm.matmul(ctx.k, &mut sc.logits, &sc.headn, None, rows as u32)?;
+        }
+        let out = ctx.s().clone_dtoh(&sc.logits.slice(0..rows * c.vocab))?;
+        ctx.s().synchronize()?;
+        if prof {
+            eprintln!(
+                "[dsv4] decode batch of {rows} rows: {:.2} ms (hc+norm {:.2}, attention {:.2}, moe {:.2}, allreduce+post {:.2})",
+                t0.elapsed().as_secs_f64() * 1e3,
+                ph[0],
+                ph[1],
+                ph[2],
+                ph[3]
+            );
+        }
+        Ok(out
+            .chunks_exact(c.vocab)
+            .zip(items.iter())
+            .filter(|(_, it)| it.need_logits)
+            .map(|(row, _)| row.to_vec())
+            .collect())
+    }
+
     /// Run `tokens` at `start` in chunks of at most `max_rows`; `want` selects the rows of the LAST chunk (all rows of
     /// every chunk for [`Rows::All`]).
     fn run_item(&mut self, it: &ForwardItem, tokens: &[u32], start: usize, want: Rows) -> Result<Vec<Vec<f32>>> {
@@ -2769,6 +3303,30 @@ impl Backend for Dsv4Backend {
     }
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+        let all_single_decode = items.len() > 1 && {
+            let mut seen = std::collections::HashSet::with_capacity(items.len());
+            items.iter().all(|it| {
+                it.tokens.len() == 1
+                    && seen.insert(it.seq)
+                    && self.seqs.get(&it.seq).is_some_and(|st| it.start_pos <= st.len)
+            })
+        };
+        if all_single_decode {
+            let mut res = Vec::with_capacity(items.len());
+            for chunk in items.chunks(self.max_rows) {
+                if chunk.len() == 1 {
+                    let it = &chunk[0];
+                    let want = if it.need_logits { Rows::Last } else { Rows::None };
+                    let mut rows = self.run_item(it, &it.tokens, it.start_pos, want)?;
+                    if it.need_logits {
+                        res.push(rows.pop().context("no logits row")?);
+                    }
+                } else {
+                    res.extend(self.run_decode_batch(chunk)?);
+                }
+            }
+            return Ok(res);
+        }
         let mut res = Vec::new();
         for it in items {
             ensure!(!it.tokens.is_empty(), "empty chunk");
@@ -3060,6 +3618,81 @@ mod tests {
     #[test]
     fn cuda_ep2_matches_cpu_reference() {
         parity("cuda-ep2", false, 2);
+    }
+
+    #[test]
+    fn cuda_batched_decode_matches_cpu_reference() {
+        if !crate::driver_present() {
+            eprintln!("skip deepseek41 batched decode parity: no NVIDIA driver on this host");
+            return;
+        }
+        let gpus = crate::discover().unwrap_or_default();
+        if gpus.is_empty() {
+            eprintln!("skip deepseek41 batched decode parity: no GPU found");
+            return;
+        }
+        let path = tllm_wgpu::build_synthetic_deepseek41_gguf("cuda-batched-decode", false);
+        let budget = TieredBudget { vram_bytes: 0, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
+        let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
+        // max_rows = 2 exercises chunking of a 3-sequence batch (2 + 1) as well.
+        let mut gpu = Dsv4Backend::load(
+            &path,
+            DsLoadOpts { ordinals: vec![gpus[0].ordinal as usize], cc: gpus[0].cc, max_context: 256, max_rows: 2 },
+        )
+        .unwrap();
+        let prompts: Vec<(u64, Vec<u32>)> = vec![
+            (1, vec![0, 3, 5, 7, 9, 4, 8, 11, 6, 2, 11, 13, 1, 5, 19, 3, 8, 12, 21, 7]), // len 20 (even, sparse)
+            (2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]),                                        // len 9 (odd, mid-block)
+            (3, vec![2, 4, 6, 8]),                                                       // len 4 (even, short)
+        ];
+        let mut pos = vec![0usize; prompts.len()];
+        for (i, (seq, p)) in prompts.iter().enumerate() {
+            let c = cpu.forward(&[item(*seq, p.clone(), 0)]).unwrap();
+            let o = gpu.forward(&[item(*seq, p.clone(), 0)]).unwrap();
+            agree(&c[0], &o[0], &format!("prefill seq {seq}"));
+            pos[i] = p.len();
+        }
+        // Step all 3 sequences together across even/odd compression boundaries.
+        for step in 0..3u32 {
+            let batch: Vec<ForwardItem> = prompts
+                .iter()
+                .enumerate()
+                .map(|(i, (seq, _))| {
+                    let mut it = item(*seq, vec![3 + step + i as u32], pos[i]);
+                    if step == 1 && i == 1 {
+                        it.need_logits = false;
+                    }
+                    it
+                })
+                .collect();
+            let c: Vec<Vec<f32>> = batch
+                .iter()
+                .filter_map(|it| {
+                    let mut r = cpu.forward(std::slice::from_ref(it)).unwrap();
+                    it.need_logits.then(|| r.pop().unwrap())
+                })
+                .collect();
+            let o = gpu.forward(&batch).unwrap();
+            assert_eq!(o.len(), c.len(), "step {step}: logits count");
+            for (k, (cv, gv)) in c.iter().zip(&o).enumerate() {
+                agree(cv, gv, &format!("batched decode step {step} out {k}"));
+            }
+            for p in &mut pos {
+                *p += 1;
+            }
+        }
+        // Also test a single unchunked batch of 2 sequences with rollback on seq 1.
+        let rb_batch = vec![item(1, vec![10], pos[0] - 1), item(2, vec![11], pos[1])];
+        let c0 = cpu.forward(&[rb_batch[0].clone()]).unwrap();
+        let c1 = cpu.forward(&[rb_batch[1].clone()]).unwrap();
+        let o = gpu.forward(&rb_batch).unwrap();
+        assert_eq!(o.len(), 2);
+        agree(&c0[0], &o[0], "batched rollback seq 1");
+        agree(&c1[0], &o[1], "batched rollback seq 2");
+        for (seq, _) in prompts {
+            gpu.release(seq);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Real-model benchmark (ignored): `TLLM_DSV4_MODEL=<first shard> TLLM_DSV4_LAYERS=<n>
