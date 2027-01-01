@@ -106,6 +106,7 @@ pub struct MiniMaxM3Config {
     pub use_sigmoid: bool,
     pub norm_weights: bool,
     pub weights_scale: f32,
+    pub swiglu_alpha: f32,
     pub swiglu_clamp: f32,
 }
 
@@ -228,10 +229,12 @@ impl MiniMaxM3Config {
             Some(2) => true,
             _ => has_any_bias || has_any_moe,
         };
+        let swiglu_alpha = first_f64(g, "swiglu_alpha").or_else(|| gf("ffn_swiglu_alpha")).unwrap_or(1.702) as f32;
         let swiglu_clamp = first_f64(g, "swiglu_clamp")
+            .or_else(|| first_f64(g, "swiglu_limit"))
             .or_else(|| first_f64(g, "swiglu_clamp_exp"))
             .or_else(|| gf("ffn_clamp_threshold"))
-            .unwrap_or(0.0) as f32;
+            .unwrap_or(7.0) as f32;
 
         let cfg = Self {
             hidden,
@@ -264,6 +267,7 @@ impl MiniMaxM3Config {
             use_sigmoid,
             norm_weights: g.arch_key("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true),
             weights_scale: gf("expert_weights_scale").unwrap_or(1.0) as f32,
+            swiglu_alpha,
             swiglu_clamp,
         };
         cfg.validate()?;
@@ -342,8 +346,82 @@ impl MiniMaxM3Config {
 // Auxiliary PTX kernels (reused from ling_k.rs — zero new PTX needed)
 // ---------------------------------------------------------------------------------------------
 
+/// Inline PTX for `ggml_swiglu_oai(gate, up, alpha, limit)` (`LLM_FFN_SWIGLU_OAI` /
+/// `LLM_FFN_SWIGLU_OAI_MOE` in llama.cpp PR #24523):
+/// ```text
+/// g   = (limit > 0) ? min(gate, limit) : gate
+/// u   = (limit > 0) ? clamp(up, -limit, limit) : up
+/// out = (g * sigmoid(alpha * g)) * (u + 1.0)
+/// ```
+/// Strictly elementwise so `out` may alias `gate` in-place.
+const MINIMAX_SWIGLU_OAI_PTX: &str = r#"
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry minimax_swiglu_oai_f32(
+	.param .u64 p_out,
+	.param .u64 p_gate,
+	.param .u64 p_up,
+	.param .u32 p_n,
+	.param .f32 p_alpha,
+	.param .f32 p_limit
+)
+{
+	.reg .pred %p<2>;
+	.reg .u32 %r<5>;
+	.reg .u64 %rd<7>;
+	.reg .f32 %f<13>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+
+	ld.param.u64 %rd0, [p_out];
+	ld.param.u64 %rd1, [p_gate];
+	ld.param.u64 %rd2, [p_up];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	ld.param.f32 %f0, [p_alpha];
+	ld.param.f32 %f1, [p_limit];
+
+	mul.wide.u32 %rd3, %r3, 4;
+	add.u64 %rd4, %rd0, %rd3;
+	add.u64 %rd5, %rd1, %rd3;
+	add.u64 %rd6, %rd2, %rd3;
+
+	ld.global.f32 %f2, [%rd5];
+	ld.global.f32 %f3, [%rd6];
+
+	setp.gt.f32 %p1, %f1, 0f00000000;
+	@!%p1 bra SKIP_CLAMP;
+	min.f32 %f2, %f2, %f1;
+	neg.f32 %f4, %f1;
+	max.f32 %f3, %f3, %f4;
+	min.f32 %f3, %f3, %f1;
+SKIP_CLAMP:
+	neg.f32 %f5, %f0;
+	mul.f32 %f6, %f5, %f2;
+	mul.f32 %f7, %f6, 0f3FB8AA3B;
+	ex2.approx.ftz.f32 %f8, %f7;
+	add.f32 %f9, %f8, 0f3F800000;
+	rcp.rn.f32 %f10, %f9;
+	mul.f32 %f11, %f2, %f10;
+	add.f32 %f12, %f3, 0f3F800000;
+	mul.f32 %f12, %f11, %f12;
+	st.global.f32 [%rd4], %f12;
+DONE:
+	ret;
+}
+"#;
+
 struct MmKernels {
-    swiglu: CudaFunction,
+    swiglu_oai: CudaFunction,
     moe_up: CudaFunction,
     moe_down: CudaFunction,
     moe_up_q8: CudaFunction,
@@ -357,13 +435,17 @@ impl MmKernels {
     fn load(s: &Arc<CudaStream>, cc: ComputeCap) -> Result<Self> {
         let src = if cc.major >= 8 { KERNELS_PTX_SM80 } else { KERNELS_PTX };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load MiniMax-M3 PTX")?;
+        let oai_mod = s
+            .context()
+            .load_module(Ptx::from_src(MINIMAX_SWIGLU_OAI_PTX))
+            .context("JIT-load MiniMax-M3 swiglu_oai inline PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!("kernel `{n}` missing from embedded PTX: regenerate with `crates/tllm-kernels/build-ptx.sh`")
             })
         };
         Ok(Self {
-            swiglu: f("ling_swiglu_f32")?,
+            swiglu_oai: oai_mod.load_function("minimax_swiglu_oai_f32").context("load minimax_swiglu_oai_f32")?,
             moe_up: f("ling_moe_up_f32")?,
             moe_down: f("ling_moe_down_f32")?,
             moe_up_q8: f("ling_moe_up_q8_f32")?,
@@ -675,6 +757,7 @@ struct DevW {
     i8moe: Option<I8MoeKernels>,
     token_embd: QuantWeight,
     lm: Option<QuantWeight>,
+    lm_n_out: usize,
     output_norm: CudaSlice<f32>,
     layers: Vec<LayerW>,
     e_lo: usize,
@@ -978,8 +1061,33 @@ impl MiniMaxM3Backend {
             };
 
             let token_embd = load_w(g_ref, &s, "token_embd.weight")?;
+            ensure!(
+                token_embd.n_in == cfg_ref.hidden,
+                "minimax-m3: token_embd.weight n_in {} != hidden {}",
+                token_embd.n_in,
+                cfg_ref.hidden
+            );
             let mut lm =
                 if g_ref.has_tensor("output.weight") { Some(load_w(g_ref, &s, "output.weight")?) } else { None };
+            let lm_n_out = if let Some(lm_w) = lm.as_ref() {
+                ensure!(
+                    lm_w.n_in == cfg_ref.hidden,
+                    "minimax-m3: output.weight n_in {} != hidden {}",
+                    lm_w.n_in,
+                    cfg_ref.hidden
+                );
+                lm_w.n_out
+            } else {
+                token_embd.n_out
+            };
+            ensure!(lm_n_out >= cfg_ref.vocab, "minimax-m3: lm head n_out ({lm_n_out}) < vocab ({})", cfg_ref.vocab);
+            if gi == 0 && lm_n_out != cfg_ref.vocab {
+                tracing::warn!(
+                    lm_n_out,
+                    vocab = cfg_ref.vocab,
+                    "minimax-m3: lm head n_out differs from vocab; allocating padded logits buffer and slicing to vocab"
+                );
+            }
             let output_norm = load_vec(g_ref, &s, "output_norm.weight")?;
 
             let mut layers = Vec::with_capacity(cfg_ref.n_layers);
@@ -1547,6 +1655,12 @@ impl MiniMaxM3Backend {
                     }
                 }
                 drop(repack_tmp);
+                if n_res_raw > 0 && gi == 0 {
+                    tracing::warn!(
+                        raw_fallback = n_res_raw,
+                        "minimax-m3: raw-fallback MoE layers use ling_k::swiglu (missing swiglu_oai alpha=1.702 and +1 up bias)"
+                    );
+                }
                 if n_res_unified > 0 || n_tiered > 0 {
                     tracing::info!(
                         rank = gi,
@@ -1568,6 +1682,7 @@ impl MiniMaxM3Backend {
                     i8moe,
                     token_embd,
                     lm,
+                    lm_n_out,
                     output_norm,
                     layers,
                     e_lo,
@@ -1614,7 +1729,7 @@ impl MiniMaxM3Backend {
         let mut ar_ffn = Vec::with_capacity(w);
         for (gi, d) in devs.iter().enumerate() {
             bind_ctx(&d.ctx, gi)?;
-            scs.push(Self::scratch(&d.s, &cfg, &d.layers, max_rows, max_context, block_size)?);
+            scs.push(Self::scratch(&d.s, &cfg, &d.layers, d.lm_n_out, max_rows, max_context, block_size)?);
             ar_attn.push(alloc_f(&d.s, max_rows * n)?);
             ar_ffn.push(alloc_f(&d.s, max_rows * n)?);
         }
@@ -1658,6 +1773,7 @@ impl MiniMaxM3Backend {
         s: &Arc<CudaStream>,
         c: &MiniMaxM3Config,
         layers: &[LayerW],
+        lm_n_out: usize,
         r: usize,
         max_context: usize,
         block_size: usize,
@@ -1748,7 +1864,7 @@ impl MiniMaxM3Backend {
             a_mid: act(r * tk * max_n_ff)?,
             head: alloc_f(s, r * n)?,
             headn: alloc_f(s, r * n)?,
-            logits: alloc_f(s, r * c.vocab)?,
+            logits: alloc_f(s, r * lm_n_out.max(c.vocab))?,
         })
     }
 
@@ -1825,20 +1941,22 @@ impl RankCtx<'_> {
         n: usize,
         limit: f32,
     ) -> Result<()> {
+        let alpha = self.c.swiglu_alpha;
         let n32 = n as u32;
-        let mut lb = self.s().launch_builder(&self.d.mk.swiglu);
-        lb.arg(out).arg(gate).arg(up).arg(&n32).arg(&limit);
+        let mut lb = self.s().launch_builder(&self.d.mk.swiglu_oai);
+        lb.arg(out).arg(gate).arg(up).arg(&n32).arg(&alpha).arg(&limit);
         // SAFETY: buffers hold >= `n` floats.
         unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
         Ok(())
     }
 
     fn swiglu_inplace(&self, out_gate: &mut CudaSlice<f32>, up: &CudaSlice<f32>, n: usize, limit: f32) -> Result<()> {
+        let alpha = self.c.swiglu_alpha;
         let g_ptr = out_gate.device_ptr(self.s()).0;
         let n32 = n as u32;
-        let mut lb = self.s().launch_builder(&self.d.mk.swiglu);
-        lb.arg(out_gate).arg(&g_ptr).arg(up).arg(&n32).arg(&limit);
-        // SAFETY: `ling_swiglu_f32` is strictly elementwise, so aliasing `out` and `gate` is race-free.
+        let mut lb = self.s().launch_builder(&self.d.mk.swiglu_oai);
+        lb.arg(out_gate).arg(&g_ptr).arg(up).arg(&n32).arg(&alpha).arg(&limit);
+        // SAFETY: `minimax_swiglu_oai_f32` is strictly elementwise, so aliasing `out` and `gate` is race-free.
         unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
         Ok(())
     }
@@ -2994,6 +3112,7 @@ impl MiniMaxM3Backend {
         d.s.memcpy_dtod(&sc.x.slice(row0 * n..(row0 + rows_sel) * n), &mut sc.head.slice_mut(0..rows_sel * n))?;
         k.rms_norm(&mut sc.headn, &sc.head, &d.output_norm, c.eps, rows_sel as u32, n as u32)?;
         let lm = d.lm.as_ref().unwrap_or(&d.token_embd);
+        let lm_stride = d.lm_n_out;
         let mut lm_done = false;
         if let Some(can) = &d.canon {
             lm_done = can.try_matmul(k, lm, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
@@ -3001,12 +3120,12 @@ impl MiniMaxM3Backend {
         if !lm_done {
             lm.matmul(k, &mut sc.logits, &sc.headn, None, rows_sel as u32)?;
         }
-        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows_sel * c.vocab))?;
+        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows_sel * lm_stride))?;
         d.s.synchronize()?;
         if prof {
             eprintln!("[minimax-m3] step of {rows} rows: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
-        Ok(out.chunks_exact(c.vocab).map(<[f32]>::to_vec).collect())
+        Ok(out.chunks_exact(lm_stride).map(|r| r[..c.vocab].to_vec()).collect())
     }
 
     /// True batched single-token decode across `items.len() > 1` distinct sequences (with `items.len() <= max_rows`
@@ -3195,6 +3314,7 @@ impl MiniMaxM3Backend {
         let sc = &mut self.scs[0];
         k.rms_norm(&mut sc.headn, &sc.x, &d.output_norm, c.eps, rows as u32, n as u32)?;
         let lm = d.lm.as_ref().unwrap_or(&d.token_embd);
+        let lm_stride = d.lm_n_out;
         let mut lm_done = false;
         if let Some(can) = &d.canon {
             lm_done = can.try_matmul(k, lm, &mut sc.logits, &sc.headn, None, rows as u32)?;
@@ -3202,16 +3322,16 @@ impl MiniMaxM3Backend {
         if !lm_done {
             lm.matmul(k, &mut sc.logits, &sc.headn, None, rows as u32)?;
         }
-        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows * c.vocab))?;
+        let out = d.s.clone_dtoh(&sc.logits.slice(0..rows * lm_stride))?;
         d.s.synchronize()?;
         if prof {
             eprintln!("[minimax-m3] decode batch of {rows} rows: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
         Ok(out
-            .chunks_exact(c.vocab)
+            .chunks_exact(lm_stride)
             .zip(items.iter())
             .filter(|(_, it)| it.need_logits)
-            .map(|(row, _)| row.to_vec())
+            .map(|(row, _)| row[..c.vocab].to_vec())
             .collect())
     }
 
@@ -3409,6 +3529,8 @@ mod tests {
         assert!(c.use_sigmoid);
         assert!(c.norm_weights);
         assert_eq!(c.weights_scale, 2.0);
+        assert!((c.swiglu_alpha - 1.702).abs() < 1e-6);
+        assert!((c.swiglu_clamp - 7.0).abs() < 1e-6);
 
         // Scratch estimate sanity for single-GPU (64Q/4KV) and TP4 (16Q/1KV) at 32k ctx, max_rows=512.
         let s1 = estimate_minimax_m3_scratch_bytes(&c, 64, 4, 3072, 12288, 512, 32_768, 64);
