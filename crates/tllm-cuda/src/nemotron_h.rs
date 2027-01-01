@@ -2371,10 +2371,12 @@ impl NemotronHBackend {
                                 let raw_need = layer_raw_need[i];
                                 let cur_free = ctx.mem_get_info()?.0 as u64;
                                 let raw_reserve = explicit_reserve.unwrap_or(
-                                    tiered_reserve
-                                        .saturating_add(i8_scratch_est)
-                                        .saturating_add(min_kv_reserve)
-                                        .saturating_add(state_bytes_rank),
+                                    reserve.max(
+                                        tiered_reserve
+                                            .saturating_add(i8_scratch_est)
+                                            .saturating_add(min_kv_reserve)
+                                            .saturating_add(state_bytes_rank),
+                                    ),
                                 );
                                 let fits_vram =
                                     cur_free > raw_need.saturating_add(rem_dense_after[i]).saturating_add(raw_reserve);
