@@ -33,7 +33,7 @@ use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
-use crate::mla::{BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaStep};
+use crate::mla::{BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
@@ -898,7 +898,40 @@ DONE_MK:
 }
 "#;
 
-/// Any GGUF tensor dequantized as host `Vec<f32>` (used for MLA `attn_k_b` / `attn_v_b` dense absorption).
+/// Round-to-nearest-even `f32 -> bf16` raw bit conversion (matches `tp.rs::host_f32_to_bf16_bits`).
+#[inline(always)]
+fn f32_to_bf16_u16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fff + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Any GGUF tensor loaded as host `bf16` (`Vec<u16>`). Zero-conversion copy when already `GgmlType::BF16`;
+/// otherwise dequantized row-by-row with a single row scratch buffer to avoid large host `f32` allocations.
+fn host_bf16(g: &Gguf, name: &str) -> Result<Vec<u16>> {
+    let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
+    let n = t.n_elements() as usize;
+    let row = t.dims[0] as usize;
+    ensure!(row > 0 && n.is_multiple_of(row), "{name}: invalid dimensions {:?}", t.dims);
+    let raw = g.tensor_bytes(t)?;
+    if t.ty == GgmlType::BF16 {
+        ensure!(raw.len() == n * 2, "{name}: BF16 byte size {} != {}", raw.len(), n * 2);
+        return Ok(raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect());
+    }
+    let rb = t.ty.bytes_for(row as u64);
+    let mut row_f32 = vec![0.0f32; row];
+    let mut out = Vec::with_capacity(n);
+    for r in 0..n / row {
+        tllm_core::ops::dequant_gguf_row(t.ty, &raw[r * rb..(r + 1) * rb], &mut row_f32)?;
+        out.extend(row_f32.iter().copied().map(f32_to_bf16_u16));
+    }
+    Ok(out)
+}
+
+/// Any GGUF tensor dequantized as host `Vec<f32>` (fallback for unaligned MLA `attn_k_b` / `attn_v_b`).
 fn host_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensor(name).with_context(|| format!("tensor {name}"))?;
     let n = t.n_elements() as usize;
@@ -1003,7 +1036,7 @@ impl Hy4Kernels {
             moe_gemm: module.load_function("ling_moe_gemm_f32").ok(),
             swiglu: f("ling_swiglu_f32")?,
             sigmoid_mul_inplace: f("ink_sigmoid_mul_inplace_f32")?,
-            mla: MlaKernels::load(&module)?,
+            mla: MlaKernels::load_with_bf16(&module, s.context())?,
         })
     }
 }
@@ -1274,7 +1307,7 @@ impl EngramLayerW {
 
 struct MlaLayerDev {
     dims: MlaDims,
-    proj: MlaProj,
+    proj: MlaWeights,
 }
 
 enum AttnOutDev {
@@ -1900,18 +1933,6 @@ impl Hy4Backend {
                         dims.n_heads,
                         dims.q_head()
                     );
-                    let kb = host_f32(&g, &kb_name)?;
-                    let vb = host_f32(&g, &vb_name)?;
-                    ensure!(
-                        kb.len() == dims.n_heads * dims.kv_lora * dims.qk_nope,
-                        "hy_v4_flash: {kb_name} len {} mismatch",
-                        kb.len()
-                    );
-                    ensure!(
-                        vb.len() == dims.n_heads * dims.kv_lora * dims.v_dim,
-                        "hy_v4_flash: {vb_name} len {} mismatch",
-                        vb.len()
-                    );
                     let (kv_norm_dev, kv_norm_host) = load_f32_vec(&g, &s, &kv_norm_name)?;
                     ensure!(
                         kv_norm_host.len() == dims.kv_lora,
@@ -1919,20 +1940,51 @@ impl Hy4Backend {
                         kv_norm_host.len(),
                         dims.kv_lora
                     );
+                    let proj = if dims.bf16_supported() {
+                        let kb = host_bf16(&g, &kb_name)?;
+                        let vb = host_bf16(&g, &vb_name)?;
+                        ensure!(
+                            kb.len() == dims.n_heads * dims.kv_lora * dims.qk_nope,
+                            "hy_v4_flash: {kb_name} len {} mismatch",
+                            kb.len()
+                        );
+                        ensure!(
+                            vb.len() == dims.n_heads * dims.kv_lora * dims.v_dim,
+                            "hy_v4_flash: {vb_name} len {} mismatch",
+                            vb.len()
+                        );
+                        MlaWeights::Bf16(MlaProjBf16 {
+                            k_b: s.clone_htod(&kb)?,
+                            v_b: s.clone_htod(&vb)?,
+                            kv_norm: kv_norm_dev,
+                        })
+                    } else {
+                        let kb = host_f32(&g, &kb_name)?;
+                        let vb = host_f32(&g, &vb_name)?;
+                        ensure!(
+                            kb.len() == dims.n_heads * dims.kv_lora * dims.qk_nope,
+                            "hy_v4_flash: {kb_name} len {} mismatch",
+                            kb.len()
+                        );
+                        ensure!(
+                            vb.len() == dims.n_heads * dims.kv_lora * dims.v_dim,
+                            "hy_v4_flash: {vb_name} len {} mismatch",
+                            vb.len()
+                        );
+                        MlaWeights::F32(MlaProj {
+                            k_b: s.clone_htod(&kb)?,
+                            v_b: s.clone_htod(&vb)?,
+                            kv_norm: kv_norm_dev,
+                        })
+                    };
                     saw_mla_absorb = true;
                     if cfg.swa_pattern[il] {
                         saw_mla_swa = true;
                     } else {
                         saw_mla_global = true;
                     }
-                    // Keep `proj.kv_norm` as the sole device copy when absorbed MLA is active.
-                    (
-                        alloc_f(&s, 1)?,
-                        Some(MlaLayerDev {
-                            dims,
-                            proj: MlaProj { k_b: s.clone_htod(&kb)?, v_b: s.clone_htod(&vb)?, kv_norm: kv_norm_dev },
-                        }),
-                    )
+                    // Keep `proj.kv_norm()` as the sole device copy when absorbed MLA is active.
+                    (alloc_f(&s, 1)?, Some(MlaLayerDev { dims, proj }))
                 } else {
                     if attn_gate.is_some() {
                         saw_unwired_attn_gate = true;
@@ -3423,23 +3475,57 @@ impl Ctx<'_> {
                 tables: &sc.mla_tables,
                 table_stride: self.mla_tstride,
             };
-            // `mla_store_f32` normalizes only `kv_lora` (512) with `proj.kv_norm` and rotates `qk_rope` (64).
-            self.d.lk.mla.store(self.s(), &ml.dims, pool, &step, &sc.kv, ml.dims.row(), &ml.proj.kv_norm, eps)?;
+            // `mla_store_f32` normalizes only `kv_lora` (512) with `proj.kv_norm()` and rotates `qk_rope` (64).
+            self.d.lk.mla.store(self.s(), &ml.dims, pool, &step, &sc.kv, ml.dims.row(), ml.proj.kv_norm(), eps)?;
             let scale = 1.0 / (ml.dims.q_head() as f32).sqrt();
-            // `mla_qabs_f32` rotates `q_pe`; `mla_attn_f32`/`mla_attn2_f32` attend causally against the paged pool.
-            self.d.lk.mla.attend(
-                self.s(),
-                &ml.dims,
-                pool,
-                &step,
-                &ml.proj,
-                &sc.q,
-                &mut sc.mla_qv,
-                &mut sc.mla_ctx,
-                scale,
-            )?;
+            // `mla_qabs_*` rotates `q_pe`; `mla_attn_f32`/`mla_attn2_f32` attend causally against the paged pool.
             // Pass constant `20.0` per-head dummy gate so `sigmoid ~= 1.0`, then apply Hy4.1's per-element `attn_gate`.
-            self.d.lk.mla.expand_v(self.s(), &ml.dims, rows, &ml.proj, &sc.mla_ctx, &sc.mla_gate_ones, &mut sc.ap)?;
+            match &ml.proj {
+                MlaWeights::Bf16(proj) => {
+                    self.d.lk.mla.attend_bf16(
+                        self.s(),
+                        &ml.dims,
+                        pool,
+                        &step,
+                        proj,
+                        &sc.q,
+                        &mut sc.mla_qv,
+                        &mut sc.mla_ctx,
+                        scale,
+                    )?;
+                    self.d.lk.mla.expand_v_bf16(
+                        self.s(),
+                        &ml.dims,
+                        rows,
+                        proj,
+                        &sc.mla_ctx,
+                        &sc.mla_gate_ones,
+                        &mut sc.ap,
+                    )?;
+                }
+                MlaWeights::F32(proj) => {
+                    self.d.lk.mla.attend(
+                        self.s(),
+                        &ml.dims,
+                        pool,
+                        &step,
+                        proj,
+                        &sc.q,
+                        &mut sc.mla_qv,
+                        &mut sc.mla_ctx,
+                        scale,
+                    )?;
+                    self.d.lk.mla.expand_v(
+                        self.s(),
+                        &ml.dims,
+                        rows,
+                        proj,
+                        &sc.mla_ctx,
+                        &sc.mla_gate_ones,
+                        &mut sc.ap,
+                    )?;
+                }
+            }
             if let Some(ag) = &l.attn_gate {
                 self.mm(ag, &mut sc.mla_gate, &sc.curn, &sc.a_xn, ok_cur, rows)?;
                 let n_g = (rows * ml.dims.n_heads * ml.dims.v_dim) as u32;
