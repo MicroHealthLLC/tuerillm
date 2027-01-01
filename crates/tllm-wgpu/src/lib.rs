@@ -25,6 +25,8 @@ pub(crate) mod gpu_decode;
 pub(crate) mod gpu_dsv4;
 mod gpu_dsv4_shaders;
 pub(crate) mod gpu_gemma4;
+#[cfg(target_os = "macos")]
+pub(crate) mod gpu_gemma4_metal;
 mod gpu_gemma4_shaders;
 pub(crate) mod gpu_glm5;
 pub(crate) mod gpu_hy4;
@@ -44,6 +46,8 @@ pub(crate) mod gpu_sample;
 pub mod host_import;
 pub(crate) mod host_tier;
 pub(crate) mod kquant_shaders;
+#[cfg(target_os = "macos")]
+pub mod metal_concurrent;
 pub mod metal_mem;
 pub(crate) mod moe_legacy_shaders;
 pub(crate) mod moe_shaders;

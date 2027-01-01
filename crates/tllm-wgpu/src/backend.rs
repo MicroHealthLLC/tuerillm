@@ -1370,6 +1370,7 @@ impl WgpuBackend {
                 plan = plan_tiered_placement(&gguf, &cfg, plan_budget, max_single_buf)?;
             }
         }
+        crate::metal_mem::configure(0);
         let mut file_views: Option<FileViews> = None;
         if views_on && !streaming {
             let list: Vec<&tllm_gguf::TensorInfo> = gguf.tensors.iter().filter(|t| gpu_listed(&plan, t)).collect();
@@ -1416,7 +1417,7 @@ impl WgpuBackend {
         let pipelines = WgpuComputePipelines::compile(&device);
         // Apple Silicon: wire/no-copy GPU-tier weights, never more than the GPU budget (no-op elsewhere).
         // File views never wire (the OS pages the file); the cap only bounds the owned-copy fallbacks.
-        crate::metal_mem::configure(if views_on || streaming { 0 } else { effective_budget.vram_bytes });
+        crate::metal_mem::set_cap(if views_on || streaming { 0 } else { effective_budget.vram_bytes });
 
         // Upload every tensor placed in `Tier::GpuVram` directly as packed GGUF bytes.
         let mut weights = HashMap::new();

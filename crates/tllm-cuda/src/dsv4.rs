@@ -20,18 +20,22 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaEvent, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
 use tllm_core::gpu::ComputeCap;
 use tllm_core::kv::SeqId;
 use tllm_gguf::{GgmlType, Gguf, Value};
 
+use crate::dflash::PinnedHostD2h;
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
 use crate::unified_moe::{
-    PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+    dedup_eids, PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer,
+    DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -586,6 +590,106 @@ fn next_tiered_layer_idx(is_tiered: &[bool], from: usize) -> Option<usize> {
     is_tiered.iter().enumerate().skip(from).find_map(|(idx, &t)| t.then_some(idx))
 }
 
+/// Asynchronous H2D copy from a `PinnedPlane` into a `CudaSlice<T>` (falls back to synchronous
+/// `memcpy_htod` when host memory could not be page-locked).
+fn h2d_copy_async_slice<T: Copy + cudarc::driver::DeviceRepr>(
+    s: &Arc<CudaStream>,
+    src: &[T],
+    pin: &mut PinnedPlane,
+    dst: &mut CudaSlice<T>,
+) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let bytes = std::mem::size_of_val(src);
+    if pin.is_pinned() && pin.len() >= bytes {
+        let dst_host = pin.slice_mut(0, bytes);
+        // SAFETY: `src` is plain `Copy` data and `dst_host` holds `bytes` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst_host.as_mut_ptr(), bytes);
+        }
+        let _ = s.context().bind_to_thread();
+        let (dst_ptr, _g) = dst.device_ptr_mut(s);
+        // SAFETY: `dst_host` is page-locked and `dst` holds at least `src.len()` elements.
+        let res = unsafe {
+            cu::cuMemcpyHtoDAsync_v2(dst_ptr, dst_host.as_ptr() as *const core::ffi::c_void, bytes, s.cu_stream())
+        };
+        drop(_g);
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("deepseek41: cuMemcpyHtoDAsync_v2({bytes} B) failed: {res:?}");
+        }
+        Ok(())
+    } else {
+        s.memcpy_htod(src, &mut dst.slice_mut(0..src.len()))?;
+        Ok(())
+    }
+}
+
+/// Reusable per-rank state for LocalMaxxer (`hot.rs:1143-1240`) / Strata (`verify.cpp:5485-5640`)
+/// route-D2H overlap with shared-expert + ActQ8 compute, plus zero-alloc multi-wave buffers.
+struct RouteOverlap {
+    d2h_stream: Arc<CudaStream>,
+    route_done_ev: Option<CudaEvent>,
+    d2h_done_ev: Option<CudaEvent>,
+    ids_pin: PinnedHostD2h,
+    wts_pin: PinnedHostD2h,
+    wave_ids_pin: PinnedPlane,
+    wave_wts_pin: PinnedPlane,
+    wave_ids_dev: CudaSlice<u32>,
+    wave_wts_dev: CudaSlice<f32>,
+    wave_seen: Vec<u32>,
+    wave_gen: u32,
+    wave_counts: Vec<usize>,
+    wave_ids_host: Vec<u32>,
+    wave_wts_host: Vec<f32>,
+    ids_host_tmp: Vec<u32>,
+    wts_host_tmp: Vec<f32>,
+}
+
+impl RouteOverlap {
+    fn new(s: &Arc<CudaStream>, max_pairs: usize, n_experts: usize) -> Result<Self> {
+        let ctx = s.context();
+        let d2h_stream = ctx.new_stream()?;
+        let ev_flags = Some(cu::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let route_done_ev = ctx.new_event(ev_flags).ok();
+        let d2h_done_ev = ctx.new_event(ev_flags).ok();
+        let pair_bytes = max_pairs.max(1) * 4;
+        Ok(Self {
+            d2h_stream,
+            route_done_ev,
+            d2h_done_ev,
+            ids_pin: PinnedHostD2h::new(ctx, pair_bytes),
+            wts_pin: PinnedHostD2h::new(ctx, pair_bytes),
+            wave_ids_pin: PinnedPlane::zeros(pair_bytes),
+            wave_wts_pin: PinnedPlane::zeros(pair_bytes),
+            wave_ids_dev: alloc_u(s, max_pairs)?,
+            wave_wts_dev: alloc_f(s, max_pairs)?,
+            wave_seen: vec![0u32; n_experts.max(1)],
+            wave_gen: 0,
+            wave_counts: vec![0usize; n_experts.max(1)],
+            wave_ids_host: Vec::with_capacity(max_pairs),
+            wave_wts_host: Vec::with_capacity(max_pairs),
+            ids_host_tmp: Vec::with_capacity(max_pairs),
+            wts_host_tmp: Vec::with_capacity(max_pairs),
+        })
+    }
+
+    #[inline]
+    fn can_overlap(&self) -> bool {
+        self.route_done_ev.is_some() && self.d2h_done_ev.is_some() && self.ids_pin.is_available()
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> u32 {
+        self.wave_gen = self.wave_gen.wrapping_add(1);
+        if self.wave_gen == 0 {
+            self.wave_seen.fill(0);
+            self.wave_gen = 1;
+        }
+        self.wave_gen
+    }
+}
+
 /// Filter, deduplicate (preserving first-seen order), and cap predicted expert IDs
 /// to `[e_lo, e_hi)` and at most `n_slots` entries so lookahead prefetch never thrashes slots.
 fn cap_local_prefetch_eids(eids: &[usize], e_lo: usize, e_hi: usize, n_slots: usize) -> Vec<usize> {
@@ -843,6 +947,7 @@ struct Scratch {
     ntiles: CudaSlice<u32>,
     i8_tiles: Option<CudaSlice<u32>>,
     i8_up: Option<CudaSlice<f32>>,
+    route_ov: RouteOverlap,
     sh_g: CudaSlice<f32>,
     sh_u: CudaSlice<f32>,
     sh_m: CudaSlice<f32>,
@@ -878,6 +983,9 @@ pub struct Dsv4Backend {
     /// Per-GPU, per-layer deduplicated local active expert IDs from the previous step
     /// (populated only for `Tiered` layers; capped to `n_slots`) for Strata-style async H2D prefetch.
     last_active_eids: Vec<Vec<Vec<usize>>>,
+    /// Per-GPU, per-layer flag: true when the previous step overflowed `n_slots` (suppresses
+    /// speculative `il+1` prefetch to avoid PCIe ping-pong thrashing).
+    last_overflow: Vec<Vec<bool>>,
     seqs: HashMap<SeqId, SeqState>,
     hist: HashMap<SeqId, Vec<u32>>,
     plain_freqs: Vec<f64>,
@@ -1521,6 +1629,7 @@ impl Dsv4Backend {
             Some((cfg.yarn_factor, cfg.orig_ctx, cfg.beta_fast, cfg.beta_slow)),
         );
         let last_active_eids = vec![vec![Vec::new(); cfg.n_layers]; w];
+        let last_overflow = vec![vec![false; cfg.n_layers]; w];
         Ok(Self {
             cfg,
             tp,
@@ -1529,6 +1638,7 @@ impl Dsv4Backend {
             ar_ffn,
             ar_emb,
             last_active_eids,
+            last_overflow,
             seqs: HashMap::new(),
             hist: HashMap::new(),
             plain_freqs,
@@ -1617,6 +1727,7 @@ impl Dsv4Backend {
             ntiles: u(1)?,
             i8_tiles,
             i8_up,
+            route_ov: RouteOverlap::new(s, r * tk, c.n_experts)?,
             sh_g: f(r * nsh)?,
             sh_u: f(r * nsh)?,
             sh_m: f(r * nsh)?,
@@ -2476,6 +2587,7 @@ impl Ctx<'_> {
 
     /// Execute a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
     /// `M>=2` uses `BM=16` `launch_grouped`.
+    #[allow(clippy::too_many_arguments)]
     fn run_unified_resident_moe(
         &self,
         sc: &mut Scratch,
@@ -2484,6 +2596,8 @@ impl Ctx<'_> {
         out: &mut CudaSlice<f32>,
         rows: usize,
         limit: f32,
+        a_xn_ready: bool,
+        out_seeded: bool,
     ) -> Result<()> {
         let c = self.c;
         let i8m = self.d.i8moe.as_ref().context("resident unified MoE requires I8MoeKernels")?;
@@ -2491,7 +2605,9 @@ impl Ctx<'_> {
         let i8_up = sc.i8_up.as_mut().context("resident unified MoE missing i8_up scratch")?;
         let gate = um.gate.as_ref().context("deepseek41 unified MoE missing gate matrix")?;
         let n_pairs = rows * c.n_used;
-        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        if !a_xn_ready {
+            self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        }
         let max_tiles = if rows == 1 {
             0
         } else {
@@ -2531,7 +2647,9 @@ impl Ctx<'_> {
         )?;
         self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * l.n_ff, limit)?;
         self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * l.n_ff / 32) as u32)?;
-        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        if !out_seeded {
+            self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        }
         um.down.launch(
             i8m,
             self.s(),
@@ -2551,9 +2669,31 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Execute a tiered [`UnifiedMoeLayer`] via [`UnifiedMoeLayer::run_waves`]: filters to experts owned by
-    /// this EP rank (`e_lo..e_hi`), uses zero-sort `launch_m1` at `M=1` and `BM=16` `launch_grouped` at `M>=2`,
-    /// and splits cleanly into slot-sized waves when `active_unique > n_slots`.
+    fn run_shared_into(
+        &self,
+        sc: &mut Scratch,
+        l: &LayerW,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        limit: f32,
+        ok_xn: bool,
+    ) -> Result<()> {
+        let nsh = l.n_ff_shared;
+        self.mm(&l.sh_gate, &mut sc.sh_g, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.mm(&l.sh_up, &mut sc.sh_u, &sc.curn, &sc.a_xn, ok_xn, rows)?;
+        self.swiglu(&mut sc.sh_m, &sc.sh_g, &sc.sh_u, rows * nsh, limit)?;
+        let ok2 = self.pre(&mut sc.a_shm, &sc.sh_m, nsh, rows)?;
+        self.mm(&l.sh_down, out, &sc.sh_m, &sc.a_shm, ok2, rows)
+    }
+
+    /// Execute a tiered [`UnifiedMoeLayer`] with LocalMaxxer (`hot.rs:1143-1240`) / Strata
+    /// (`verify.cpp:5485-5640`) overlap:
+    /// - Queues async D2H of `sc.ids` (+ `sc.wts` at `M=1`) onto `d2h_stream` after `route_done_ev`.
+    /// - Runs `quantize_act_q8` + dense shared expert directly into `out` (on rank 0, else
+    ///   `memset_zeros(out)`) on the compute stream BEFORE synchronizing on `d2h_done_ev`.
+    /// - Filters foreign/out-of-wave experts to `u32::MAX` using reusable pinned/device buffers and
+    ///   computes exact `BM=16` tile counts for `launch_grouped`.
+    #[allow(clippy::too_many_arguments)]
     fn run_unified_tiered_moe(
         &self,
         sc: &mut Scratch,
@@ -2562,27 +2702,80 @@ impl Ctx<'_> {
         out: &mut CudaSlice<f32>,
         rows: usize,
         limit: f32,
+        rank0: bool,
         last_eids: &mut Vec<usize>,
+        last_overflow: &mut bool,
     ) -> Result<()> {
         let c = self.c;
         let i8m = self.d.i8moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
         let n_pairs = rows * c.n_used;
         let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
-        let ids_u32 = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
-        let active_eids: Vec<usize> =
-            ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
-        let mut wts_host: Option<Vec<f32>> = None;
-        self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        let want_wts_async = rows == 1 && sc.route_ov.wts_pin.is_available();
+        let overlapped = if sc.route_ov.can_overlap() {
+            let route_ev = sc.route_ov.route_done_ev.as_ref().unwrap();
+            let d2h_ev = sc.route_ov.d2h_done_ev.as_ref().unwrap();
+            route_ev.record(self.s())?;
+            sc.route_ov.d2h_stream.wait(route_ev)?;
+            sc.route_ov.ids_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.ids, 0, n_pairs, 0)?;
+            if want_wts_async {
+                sc.route_ov.wts_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
+            }
+            d2h_ev.record(&sc.route_ov.d2h_stream)?;
+            true
+        } else {
+            false
+        };
+
+        // Run activation quantization + shared expert (or zero-init) BEFORE waiting on D2H.
+        let xn_q8_ok = c.hidden.is_multiple_of(32);
+        if xn_q8_ok {
+            self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        }
+        if rank0 {
+            self.run_shared_into(sc, l, out, rows, limit, rows == 1 && xn_q8_ok)?;
+        } else {
+            self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        }
+
+        if overlapped {
+            sc.route_ov.d2h_done_ev.as_ref().unwrap().synchronize()?;
+            sc.route_ov.ids_host_tmp.clear();
+            // SAFETY: `d2h_done_ev` completed after `copy_from_slice_async` into `ids_pin`.
+            let src = unsafe { sc.route_ov.ids_pin.slice::<u32>(0, n_pairs) };
+            sc.route_ov.ids_host_tmp.extend_from_slice(src);
+            if want_wts_async {
+                sc.route_ov.wts_host_tmp.clear();
+                // SAFETY: `d2h_done_ev` completed after `copy_from_slice_async` into `wts_pin`.
+                let wsrc = unsafe { sc.route_ov.wts_pin.slice::<f32>(0, n_pairs) };
+                sc.route_ov.wts_host_tmp.extend_from_slice(wsrc);
+            }
+        } else {
+            sc.route_ov.ids_host_tmp = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+        }
+
+        let mut active_eids = Vec::with_capacity(n_pairs);
+        for &eid in &sc.route_ov.ids_host_tmp {
+            let e = eid as usize;
+            if (e_lo..e_hi).contains(&e) {
+                active_eids.push(e);
+            }
+        }
         if active_eids.is_empty() {
             last_eids.clear();
+            *last_overflow = false;
             return Ok(());
         }
-        // Quantize activations after the route readback sync so `clone_dtoh` waits only on routing
-        // and non-empty ranks overlap Q8 quantization with host LRU planning + async H2D staging.
-        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        if !xn_q8_ok {
+            self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+        }
 
+        let mut wts_loaded = want_wts_async && overlapped;
         let mut um = unified.borrow_mut();
-        *last_eids = cap_local_prefetch_eids(&active_eids, e_lo, e_hi, um.tracker.n_slots());
+        let n_slots = um.tracker.n_slots();
+        let unique = dedup_eids(&active_eids);
+        *last_overflow = unique.len() > n_slots;
+        *last_eids = if *last_overflow { Vec::new() } else { cap_local_prefetch_eids(&unique, e_lo, e_hi, n_slots) };
+
         let mut first_wave = true;
         um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
             let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
@@ -2643,36 +2836,49 @@ impl Ctx<'_> {
                         true,
                     )?;
                 } else {
-                    if wts_host.is_none() {
-                        wts_host = Some(self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?);
+                    if !wts_loaded {
+                        sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                        wts_loaded = true;
                     }
-                    let w_all = wts_host.as_deref().unwrap_or(&[]);
-                    let mut in_wave = vec![false; c.n_experts];
+                    let gen = sc.route_ov.next_gen();
                     for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                        if e < c.n_experts {
-                            in_wave[e] = true;
+                        if e < sc.route_ov.wave_seen.len() {
+                            sc.route_ov.wave_seen[e] = gen;
                         }
                     }
-                    let mut wave_ids = Vec::with_capacity(n_pairs);
-                    let mut wave_wts = Vec::with_capacity(n_pairs);
-                    for (p, &eid) in ids_u32.iter().enumerate() {
+                    sc.route_ov.wave_ids_host.clear();
+                    sc.route_ov.wave_wts_host.clear();
+                    for (p, &eid) in sc.route_ov.ids_host_tmp.iter().enumerate() {
                         let e = eid as usize;
-                        if (e_lo..e_hi).contains(&e) && in_wave[e] {
-                            wave_ids.push(eid);
-                            wave_wts.push(w_all[p]);
+                        if (e_lo..e_hi).contains(&e)
+                            && e < sc.route_ov.wave_seen.len()
+                            && sc.route_ov.wave_seen[e] == gen
+                        {
+                            sc.route_ov.wave_ids_host.push(eid);
+                            sc.route_ov.wave_wts_host.push(sc.route_ov.wts_host_tmp[p]);
                         }
                     }
-                    if !wave_ids.is_empty() {
-                        let wave_k = wave_ids.len();
-                        let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
-                        let wave_wts_dev = self.s().clone_htod(&wave_wts)?;
+                    if !sc.route_ov.wave_ids_host.is_empty() {
+                        let wave_k = sc.route_ov.wave_ids_host.len();
+                        h2d_copy_async_slice(
+                            self.s(),
+                            &sc.route_ov.wave_ids_host,
+                            &mut sc.route_ov.wave_ids_pin,
+                            &mut sc.route_ov.wave_ids_dev,
+                        )?;
+                        h2d_copy_async_slice(
+                            self.s(),
+                            &sc.route_ov.wave_wts_host,
+                            &mut sc.route_ov.wave_wts_pin,
+                            &mut sc.route_ov.wave_wts_dev,
+                        )?;
                         gate.launch(
                             i8m,
                             self.s(),
                             1,
                             &mut sc.mid,
                             &sc.a_xn,
-                            &wave_ids_dev,
+                            &sc.route_ov.wave_ids_dev,
                             i8_tiles,
                             &sc.ntiles,
                             &sc.order,
@@ -2688,7 +2894,7 @@ impl Ctx<'_> {
                             1,
                             i8_up,
                             &sc.a_xn,
-                            &wave_ids_dev,
+                            &sc.route_ov.wave_ids_dev,
                             i8_tiles,
                             &sc.ntiles,
                             &sc.order,
@@ -2706,11 +2912,11 @@ impl Ctx<'_> {
                             1,
                             out,
                             &sc.a_mid,
-                            &wave_ids_dev,
+                            &sc.route_ov.wave_ids_dev,
                             i8_tiles,
                             &sc.ntiles,
                             &sc.order,
-                            Some(&wave_wts_dev),
+                            Some(&sc.route_ov.wave_wts_dev),
                             wave_k,
                             0,
                             true,
@@ -2719,50 +2925,71 @@ impl Ctx<'_> {
                     }
                 }
             } else {
-                let max_tiles = if !multi_wave {
-                    i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
-                } else {
-                    let mut in_wave = vec![false; c.n_experts];
-                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                        if e < c.n_experts {
-                            in_wave[e] = true;
+                // Filter foreign (and out-of-wave) experts to `u32::MAX` into reusable pinned/device
+                // buffers and compute exact `BM=16` tile count to skip empty CTAs on `gate`/`up`/`down`.
+                let gen = sc.route_ov.next_gen();
+                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                    if e < sc.route_ov.wave_seen.len() {
+                        sc.route_ov.wave_seen[e] = gen;
+                        sc.route_ov.wave_counts[e] = 0;
+                    }
+                }
+                sc.route_ov.wave_ids_host.clear();
+                let mut max_pair = 0usize;
+                let mut any_pair = false;
+                for (p, &eid) in sc.route_ov.ids_host_tmp.iter().enumerate() {
+                    let e = eid as usize;
+                    if (e_lo..e_hi).contains(&e) && e < sc.route_ov.wave_seen.len() && sc.route_ov.wave_seen[e] == gen {
+                        sc.route_ov.wave_ids_host.push(eid);
+                        sc.route_ov.wave_counts[e] += 1;
+                        max_pair = p;
+                        any_pair = true;
+                    } else {
+                        sc.route_ov.wave_ids_host.push(u32::MAX);
+                    }
+                }
+                let mut exact_tiles = 0usize;
+                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                    if e < sc.route_ov.wave_counts.len() {
+                        let cnt = sc.route_ov.wave_counts[e];
+                        if cnt > 0 {
+                            exact_tiles += cnt.div_ceil(16);
+                            sc.route_ov.wave_counts[e] = 0;
                         }
                     }
-                    let wave_ids: Vec<u32> = ids_u32
-                        .iter()
-                        .map(|&eid| {
-                            let e = eid as usize;
-                            if (e_lo..e_hi).contains(&e) && in_wave[e] {
-                                eid
-                            } else {
-                                u32::MAX
-                            }
-                        })
-                        .collect();
-                    let wave_ids_dev = self.s().clone_htod(&wave_ids)?;
-                    i8m.sort_pairs(
-                        self.s(),
-                        &mut sc.order,
-                        i8_tiles,
-                        &mut sc.ntiles,
-                        &wave_ids_dev,
-                        c.n_experts,
-                        n_pairs,
-                    )?
-                };
+                }
+                if !any_pair || exact_tiles == 0 {
+                    return Ok(());
+                }
+                let active_span = (max_pair + 1) * l.n_ff;
+                h2d_copy_async_slice(
+                    self.s(),
+                    &sc.route_ov.wave_ids_host,
+                    &mut sc.route_ov.wave_ids_pin,
+                    &mut sc.route_ov.wave_ids_dev,
+                )?;
+                let _ = i8m.sort_pairs(
+                    self.s(),
+                    &mut sc.order,
+                    i8_tiles,
+                    &mut sc.ntiles,
+                    &sc.route_ov.wave_ids_dev,
+                    c.n_experts,
+                    n_pairs,
+                )?;
                 gate.launch(
                     i8m,
                     self.s(),
                     rows,
                     &mut sc.mid,
                     &sc.a_xn,
-                    &sc.ids,
+                    &sc.route_ov.wave_ids_dev,
                     i8_tiles,
                     &sc.ntiles,
                     &sc.order,
                     None,
                     c.n_used,
-                    max_tiles,
+                    exact_tiles,
                     false,
                     false,
                 )?;
@@ -2772,37 +2999,36 @@ impl Ctx<'_> {
                     rows,
                     i8_up,
                     &sc.a_xn,
-                    &sc.ids,
+                    &sc.route_ov.wave_ids_dev,
                     i8_tiles,
                     &sc.ntiles,
                     &sc.order,
                     None,
                     c.n_used,
-                    max_tiles,
+                    exact_tiles,
                     false,
                     false,
                 )?;
-                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * l.n_ff, limit)?;
-                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * l.n_ff / 32) as u32)?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, active_span, limit)?;
+                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (active_span / 32) as u32)?;
                 um_ref.down.launch(
                     i8m,
                     self.s(),
                     rows,
                     out,
                     &sc.a_mid,
-                    &sc.ids,
+                    &sc.route_ov.wave_ids_dev,
                     i8_tiles,
                     &sc.ntiles,
                     &sc.order,
                     Some(&sc.wts),
                     c.n_used,
-                    max_tiles,
+                    exact_tiles,
                     true,
                     true,
                 )?;
             }
-            // Wait for this wave's kernels before any next wave's async H2D overwrites VRAM slots
-            // (and before temporary `wave_ids_dev` / `wave_wts_dev` drop on a multi-wave step).
+            // Wait for this wave's kernels before any next wave's async H2D overwrites VRAM slots.
             if multi_wave {
                 self.s().synchronize()?;
             }
@@ -2819,6 +3045,7 @@ impl Ctx<'_> {
         out: &mut CudaSlice<f32>,
         rank0: bool,
         last_eids: &mut Vec<usize>,
+        last_overflow: &mut bool,
     ) -> Result<()> {
         let c = self.c;
         let rows = self.h.rows;
@@ -2837,10 +3064,22 @@ impl Ctx<'_> {
         match &l.experts {
             MoeExperts::Pending => bail!("deepseek41: MoE layer experts not initialized"),
             MoeExperts::ResidentUnified(um) => {
-                self.run_unified_resident_moe(sc, l, um, out, rows, limit)?;
+                let a_xn_ready = c.hidden.is_multiple_of(32);
+                if a_xn_ready {
+                    self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+                }
+                let out_seeded = if rank0 {
+                    self.run_shared_into(sc, l, out, rows, limit, rows == 1 && a_xn_ready)?;
+                    true
+                } else {
+                    false
+                };
+                self.run_unified_resident_moe(sc, l, um, out, rows, limit, a_xn_ready, out_seeded)?;
+                return Ok(());
             }
             MoeExperts::Tiered { layer: unified, .. } => {
-                self.run_unified_tiered_moe(sc, l, unified, out, rows, limit, last_eids)?;
+                self.run_unified_tiered_moe(sc, l, unified, out, rows, limit, rank0, last_eids, last_overflow)?;
+                return Ok(());
             }
             MoeExperts::ResidentRaw { gate, up, down } => {
                 let grouped =
@@ -2946,10 +3185,10 @@ impl Dsv4Backend {
     /// Enqueue non-blocking async H2D prefetch for `il` (if it is `Tiered`) using the previous
     /// step's deduplicated local active experts capped to `n_slots`. Zero-op for `Resident` layers
     /// or when no previous local expert IDs have been recorded yet.
-    fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize]) -> Result<()> {
+    fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize], last_overflow: bool) -> Result<()> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| std::env::var("TLLM_DSV4_PREFETCH").map_or(true, |v| v != "0"));
-        if !enabled || last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
+        if !enabled || last_overflow || last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
             return Ok(());
         }
         let MoeExperts::Tiered { layer: unified, .. } = &d.layers[il].experts else {
@@ -3074,7 +3313,7 @@ impl Dsv4Backend {
                 let sc = &mut self.scs[gi];
                 let eps = c.eps;
                 if il == 0 && ctx.d.tiered_layers.first().copied().unwrap_or(false) {
-                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0])?;
+                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0], self.last_overflow[gi][0])?;
                 }
                 // attention sublayer
                 {
@@ -3099,9 +3338,21 @@ impl Dsv4Backend {
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
-                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0, &mut self.last_active_eids[gi][il])?;
+                ctx.moe(
+                    sc,
+                    l,
+                    &mut self.ar_ffn[gi],
+                    gi == 0,
+                    &mut self.last_active_eids[gi][il],
+                    &mut self.last_overflow[gi][il],
+                )?;
                 if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
-                    Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                    Self::prefetch_tiered_layer(
+                        &self.devs[gi],
+                        il + 1,
+                        &self.last_active_eids[gi][il + 1],
+                        self.last_overflow[gi][il + 1],
+                    )?;
                 }
                 lap(ctx.d, 2, prof && gi == 0)?;
             }
@@ -3274,7 +3525,7 @@ impl Dsv4Backend {
                 let sc = &mut self.scs[gi];
                 let eps = c.eps;
                 if il == 0 && ctx.d.tiered_layers.first().copied().unwrap_or(false) {
-                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0])?;
+                    Self::prefetch_tiered_layer(ctx.d, 0, &self.last_active_eids[gi][0], self.last_overflow[gi][0])?;
                 }
                 // attention sublayer
                 {
@@ -3299,9 +3550,21 @@ impl Dsv4Backend {
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
-                ctx.moe(sc, l, &mut self.ar_ffn[gi], gi == 0, &mut self.last_active_eids[gi][il])?;
+                ctx.moe(
+                    sc,
+                    l,
+                    &mut self.ar_ffn[gi],
+                    gi == 0,
+                    &mut self.last_active_eids[gi][il],
+                    &mut self.last_overflow[gi][il],
+                )?;
                 if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
-                    Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                    Self::prefetch_tiered_layer(
+                        &self.devs[gi],
+                        il + 1,
+                        &self.last_active_eids[gi][il + 1],
+                        self.last_overflow[gi][il + 1],
+                    )?;
                 }
                 lap(ctx.d, 2, prof && gi == 0)?;
             }

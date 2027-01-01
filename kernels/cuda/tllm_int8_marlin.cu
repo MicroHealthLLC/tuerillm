@@ -1505,19 +1505,34 @@ extern "C" __global__ __launch_bounds__(128, 8) void tllm_i8_m1_iq2q4(
 
 /* ============================================================================================
  * 6. TLLM-INT8 NVFP4 (`1.000x` exact raw VRAM: 4.50 bpw = 4.00 bpw Q + 0.50 bpw raw UE4M3!)
- *    - Exact doubled E2M1 LUT via 1-op `lut16_s8x4` (`{0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}`).
- *    - Exact `0.5 * ue4m3` scale decoded in `f32` (zero FP16 bias, zero `D` plane!).
+ *    - Exact doubled E2M1 decode (`{0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}`) via branchless
+ *      2-PRMT + MSB sign-extend PRMT + LOP3 (adapted from Niko1221/Strata, MIT, iq_kernels.cu:2026-2077).
+ *    - Exact `0.5 * ue4m3` scale decoded branchlessly in `f32` with zero I2F (zero FP16 bias, zero `D` plane!).
  *    - Covers `Dory2 4B NVFP4` (208/208 quantized matrices -> 2x Tensor-Core throughput!).
  * ============================================================================================ */
 __device__ __forceinline__ uint32_t nvfp4_nibs_to_s8(uint32_t q) {
-    return lut16_s8x4(q, 0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu);
+    /*
+     * Branchless E2M1x4 (low nibble of each byte) -> doubled s8x4 decode.
+     * Adapted from Niko1221/Strata (MIT, iq_kernels.cu:2026-2077).
+     */
+    uint32_t sel = (q & 0x7u) | (((q >> 8) & 0x7u) << 4) | (((q >> 16) & 0x7u) << 8) | (((q >> 24) & 0x7u) << 12);
+    uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    uint32_t sm;
+    // Inline PTX preserves selector bit 3 (0x8 = sign-replicate bit 7); CUDA `__byte_perm` strips `& 0x7777`!
+    asm("prmt.b32 %0, %1, %2, 0xba98;" : "=r"(sm) : "r"(q << 4), "r"(0u));
+    return (pos & ~sm) | (neg & sm);
 }
 __device__ __forceinline__ float i8_ue4m3_half(uint32_t x) {
-    if (x == 0u || x == 0x7Fu) return 0.0f;
-    uint32_t e = (x >> 3) & 0xFu, m = x & 7u;
-    float r = (e == 0u) ? (float(m) * (1.0f / 512.0f))
-                        : __int_as_float((int)((e + 120u) << 23)) * (1.0f + float(m) * 0.125f);
-    return r * 0.5f;
+    /*
+     * Branchless zero-I2F UE4M3 -> 0.5 * f32 decode (bit-exact for all x in 0..255; 0x00, 0x7F -> 0.0f).
+     * Adapted from Niko1221/Strata (MIT, iq_kernels.cu:2026-2077).
+     */
+    uint32_t u = (x & 0x7Fu) << 20;
+    bool is_sub = (x & 0x78u) == 0u;
+    float r = __uint_as_float(u + (is_sub ? 0x3C000000u : 0x3B800000u))
+            - (is_sub ? (1.0f / 128.0f) : 0.0f);
+    return (x == 0x7Fu) ? 0.0f : r;
 }
 __device__ __forceinline__ uint32_t ld_nvfp4_4nibs(const uint8_t* qp, int t) {
     /* Low nibbles of bytes 0..7 are elems 0..7; high nibbles of bytes 0..7 are elems 8..15. */
@@ -1574,9 +1589,18 @@ extern "C" __global__ void tllm_repack_nvfp4_i8tc(
 }
 
 __device__ __forceinline__ uint32_t nvfp4_p16_to_s8(uint32_t p16) {
-    /* Expand 4 packed 4-bit nibbles (16b) -> 4 s8 bytes (32b). */
-    uint32_t b4 = (p16 & 0xFu) | (((p16 >> 4) & 0xFu) << 8) | (((p16 >> 8) & 0xFu) << 16) | (((p16 >> 12) & 0xFu) << 24);
-    return nvfp4_nibs_to_s8(b4);
+    /*
+     * Branchless 4 packed 4-bit E2M1 nibbles (16b) -> 4 doubled s8 bytes (32b).
+     * Uses p16 nibbles directly for PRMT LUT lookups and PRMT MSB sign-extend (0x9D8C).
+     * Adapted from Niko1221/Strata (MIT, iq_kernels.cu:2026-2077).
+     */
+    uint32_t sel = p16 & 0x7777u;
+    uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    uint32_t sm;
+    // Inline PTX preserves selector bit 3 (0x8 = sign-replicate bit 7); CUDA `__byte_perm` strips `& 0x7777`!
+    asm("prmt.b32 %0, %1, %2, 0x9d8c;" : "=r"(sm) : "r"(p16), "r"(p16 << 4));
+    return (pos & ~sm) | (neg & sm);
 }
 
 extern "C" __global__ __launch_bounds__(128, 5) void tllm_i8tc_nvfp4_m16_at(

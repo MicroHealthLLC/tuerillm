@@ -313,6 +313,8 @@ pub(crate) struct Gemma4GpuDecoder {
     sampler: Option<GpuSampler>,
     sample_req: Option<SampleReq>,
     sample_out: Option<SampleCandidates>,
+    #[cfg(target_os = "macos")]
+    metal: Option<crate::gpu_gemma4_metal::MetalGemma4>,
 }
 
 fn check_buf_limit(bytes: usize, limit: u64, what: &str) -> Result<()> {
@@ -571,6 +573,8 @@ impl Gemma4GpuDecoder {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        #[cfg(target_os = "macos")]
+        let metal = crate::gpu_gemma4_metal::MetalGemma4::new(&desc, accel, chunk_cap);
         Some(Self {
             dims,
             base: Pipes::new(device),
@@ -591,25 +595,44 @@ impl Gemma4GpuDecoder {
                 .then(|| GpuSampler::new(device, desc.vocab_unpadded)),
             sample_req: None,
             sample_out: None,
+            #[cfg(target_os = "macos")]
+            metal,
             desc,
         })
     }
 
     pub(crate) fn can_sample(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &self.metal {
+            return m.can_sample();
+        }
         self.sampler.is_some()
     }
 
     pub(crate) fn set_sample_request(&mut self, req: Option<SampleReq>) {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            m.set_sample_request(req);
+            return;
+        }
         self.sample_req = req;
         self.sample_out = None;
     }
 
     pub(crate) fn take_sample_result(&mut self) -> Option<SampleCandidates> {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            return m.take_sample_result();
+        }
         self.sample_req = None;
         self.sample_out.take()
     }
 
     pub(crate) fn read_logits_row(&self, accel: &WgpuAccel) -> Result<Vec<f32>> {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &self.metal {
+            return m.read_logits_row();
+        }
         let n = self.desc.vocab_unpadded;
         let mut enc =
             accel.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("g4_logits_row") });
@@ -619,11 +642,21 @@ impl Gemma4GpuDecoder {
     }
 
     pub(crate) fn free_seq(&mut self, seq: SeqId) {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            m.free_seq(seq);
+            return;
+        }
         self.seqs.remove(&seq);
     }
 
     /// The cache rows past `new_len` are simply overwritten by the next forward: only the length moves.
     pub(crate) fn truncate_seq(&mut self, seq: SeqId, new_len: usize) {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            m.truncate_seq(seq, new_len);
+            return;
+        }
         if let Some(gs) = self.seqs.get_mut(&seq) {
             gs.len = gs.len.min(new_len);
         }
@@ -716,6 +749,10 @@ impl Gemma4GpuDecoder {
     ) -> Result<Vec<Vec<f32>>> {
         if tokens.is_empty() {
             return Ok(vec![]);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            return m.forward_tokens(inner, seq, tokens, start_pos, need_logits, all_logits, overrides);
         }
         let per_token = all_logits && need_logits && tokens.len() > 1;
         let cap = if per_token { self.chunk_cap.min(self.dims.logit_rows) } else { self.chunk_cap };

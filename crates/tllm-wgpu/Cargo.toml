@@ -25,9 +25,24 @@ naga = { version = "29", features = ["wgsl-in"] }
 # Apple-Silicon unified-memory handling (no-copy weight buffers, wiring); versions match wgpu-hal 29's (objc2 stack).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLBuffer", "MTLDevice", "MTLResource", "MTLAllocation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
 libc = "0.2"
 
 # Vulkan host-pointer import (`host_import`): wgpu-hal 29 exposes raw Vulkan handles through `ash`.

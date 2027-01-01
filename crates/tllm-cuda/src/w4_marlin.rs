@@ -1855,3 +1855,15 @@ impl Fp8Kernels {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i8sb_bytes_exceed_raw_superblocks() {
+        assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q4K, 256, 64) > 144 * 64);
+        assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q5K, 256, 64) > 176 * 64);
+        assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q6K, 256, 64) > 210 * 64);
+    }
+}

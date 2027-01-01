@@ -50,7 +50,8 @@ static NO_COPY: AtomicU64 = AtomicU64::new(0);
 static SLAB: AtomicU64 = AtomicU64::new(0);
 static WIRED: AtomicU64 = AtomicU64::new(0);
 
-/// Reset the counters and set the wiring cap (the GPU memory budget). Call once per model load.
+/// Reset the counters and set the wiring cap (the GPU memory budget). Call once per model load
+/// before creating `FileViews` or uploading weights.
 pub(crate) fn configure(cap_bytes: u64) {
     CAP.store(cap_bytes, Ordering::Relaxed);
     NO_COPY.store(0, Ordering::Relaxed);
@@ -58,6 +59,11 @@ pub(crate) fn configure(cap_bytes: u64) {
     WIRED.store(0, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     mac::clear_residency();
+}
+
+/// Update the wiring cap without dropping already-registered `MTLBuffer` handles (e.g. `FileViews`).
+pub(crate) fn set_cap(cap_bytes: u64) {
+    CAP.store(cap_bytes, Ordering::Relaxed);
 }
 
 /// Counters for the engine report (`None` when this OS has no Apple path).
@@ -85,6 +91,27 @@ pub(crate) fn recommended_working_set(device: &wgpu::Device) -> Option<u64> {
     // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
     let raw = mac::raw_device(device)?;
     Some(objc2_metal::MTLDevice::recommendedMaxWorkingSetSize(&*raw) as u64).filter(|&v| v > 0)
+}
+
+/// Extract the retained `MTLBuffer` created by [`wrap_mmap_range`] or [`upload_weight`] for `buf`.
+///
+/// Returns `None` if `buf` was created via the fallback `wgpu` copy path or another backend.
+#[cfg(target_os = "macos")]
+pub(crate) fn raw_buffer(
+    buf: &wgpu::Buffer,
+) -> Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>> {
+    mac::lookup_raw(buf)
+}
+
+/// Allocate a unified-memory `MTLBuffer` (`MTLResourceOptions::StorageModeShared`) of at least
+/// `len` bytes (clamped to 16 bytes so Metal never returns `nil`).
+#[cfg(target_os = "macos")]
+pub(crate) fn alloc_shared(
+    device: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>,
+    len: usize,
+    label: &str,
+) -> anyhow::Result<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>> {
+    mac::alloc_shared(device, len, label)
 }
 
 /// Whether [`wrap_mmap_range`] can work on `device` (Metal on macOS, not disabled by `TLLM_WGPU_NO_METAL_NOCOPY`).
@@ -303,9 +330,50 @@ mod mac {
         REG.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    /// Drop all allocations from every active residency set and stop their renewal threads.
-    /// Called from [`super::configure`] at each model load so previous weights do not stay pinned.
+    struct SendMtlBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory raw buffer retention
+    // Retained `MTLBuffer` handles are immutable references to GPU-shared allocations; Metal command
+    // encoding synchronizes access across threads.
+    unsafe impl Send for SendMtlBuffer {}
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory raw buffer retention
+    unsafe impl Sync for SendMtlBuffer {}
+
+    fn raw_buffers() -> &'static Mutex<HashMap<wgpu::Buffer, SendMtlBuffer>> {
+        static MAP: OnceLock<Mutex<HashMap<wgpu::Buffer, SendMtlBuffer>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn register_raw(buf: &wgpu::Buffer, raw: Retained<ProtocolObject<dyn MTLBuffer>>) {
+        let mut map = raw_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(buf.clone(), SendMtlBuffer(raw));
+    }
+
+    pub(super) fn lookup_raw(buf: &wgpu::Buffer) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let map = raw_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(buf).map(|b| b.0.clone())
+    }
+
+    pub(super) fn alloc_shared(
+        device: &ProtocolObject<dyn MTLDevice>,
+        len: usize,
+        label: &str,
+    ) -> anyhow::Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let bytes = len.max(16);
+        autoreleasepool(|_| {
+            let raw = device
+                .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| anyhow::anyhow!("metal: newBufferWithLength({bytes}) returned nil for '{label}'"))?;
+            raw.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+            Ok(raw)
+        })
+    }
+
+    /// Drop all allocations from every active residency set, clear retained raw buffer sidecars,
+    /// and stop renewal threads. Called from [`super::configure`] at each model load so previous
+    /// weights do not stay pinned.
     pub(super) fn clear_residency() {
+        raw_buffers().lock().unwrap_or_else(|e| e.into_inner()).clear();
         let sets: Vec<Arc<Residency>> = {
             let map = registry().lock().unwrap_or_else(|e| e.into_inner());
             map.values().cloned().collect()
@@ -445,6 +513,7 @@ mod mac {
             )
         }?;
         raw.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+        let raw_keep = raw.clone();
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, len as u64) };
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
@@ -459,6 +528,7 @@ mod mac {
                 },
             )
         };
+        register_raw(&buf, raw_keep);
         NO_COPY.fetch_add(len as u64, Ordering::Relaxed);
         Some(buf)
     }
@@ -539,6 +609,7 @@ mod mac {
         if wired {
             residency_for(&raw_dev).add(&raw);
         }
+        let raw_keep = raw.clone();
         // The hal buffer reports the 4-byte padded tensor size; the MTLBuffer itself spans whole pages.
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Metal HAL FFI for Apple Silicon unified-memory zero-copy buffer mapping
         let hal = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, padded as u64) };
@@ -554,6 +625,7 @@ mod mac {
                 },
             )
         };
+        register_raw(&buf, raw_keep);
         if in_place {
             NO_COPY.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         } else {

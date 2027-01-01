@@ -613,7 +613,16 @@ impl QuantWeight {
         if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
             && crate::w4_marlin::W4MarlinKernels::supports_i8tc(self.ty, self.n_in)
         {
-            let rep = if crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
+            // `I8sb` stores each weight in a single contiguous `p0 > raw` (`148 > 144` for `Q4_K`,
+            // `180 > 176` for `Q5_K`, `212 > 210` for `Q6_K`), which cannot reuse freed raw slots in
+            // the stream-ordered pool and causes ~3.8 GiB slab fragmentation on tight cards like
+            // `Ripple-65B TP2` (64 vs 1,321 KV blocks). Auto-enable only with >= 6 GiB headroom unless
+            // explicitly forced via `TLLM_I8TC_SB=force`.
+            let sb_forced = std::env::var("TLLM_I8TC_SB").is_ok_and(|v| v == "force");
+            let sb_headroom =
+                sb_forced || stream.context().mem_get_info().is_ok_and(|(free, _)| free >= (6u64 << 30) as usize);
+            let rep = if sb_headroom
+                && crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
                 && crate::w4_marlin::W4MarlinKernels::supports_i8sb(self.ty, self.n_in)
             {
                 w4k.repack_i8sb_dense(stream, self.ty, &self.bytes, self.n_in, self.n_out)?
