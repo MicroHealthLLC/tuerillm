@@ -5008,9 +5008,9 @@ mod tests {
             estimate_dense_proj_bytes(GgmlType::F32, 30, 16, false, true),
             GgmlType::F32.bytes_for(30 * 16) as u64 + PAD as u64
         );
-        // Q5_K / Q6_K must not be accepted as native I8MoeKernels formats.
-        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q5K, 256));
-        assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q6K, 256));
+        // Phase 18 added native Q5_K / Q6_K I8MoeKernels (21/21 sub-BF16 formats, 0 spills).
+        assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q5K, 256));
+        assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q6K, 256));
         assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 2688));
         assert!(!crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 1856));
         assert!(crate::w4_marlin::W4MarlinKernels::supports_i8_moe(GgmlType::Q4K, 256));

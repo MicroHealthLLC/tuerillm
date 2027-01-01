@@ -755,28 +755,30 @@ impl W4MarlinKernels {
         split_k: usize,
     ) -> Result<()> {
         if m == 1 && (w.kind as usize) < self.i8_m1x.len() {
-            static M1X_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            // Default ON for `m1x2` (`cols_per_cta == 32`, +18.6% Ripple-65B TP2 B=1, neutral on
+            // Gemma 4 Q4_K_M / Dory2 NVFP4); opt-in via `TLLM_I8TC_M1X=1` for `m1x4_q8_0`
+            // (Gemma 4 Q8_0: 95.4 vs 96.2 default). `TLLM_I8TC_M1X=0` disables all split-CTA m=1.
+            static M1X_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
             static M1X_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *M1X_ON.get_or_init(|| std::env::var("TLLM_I8TC_M1X").is_ok_and(|v| v != "0")) {
-                if let Some((ref f, cols_per_cta, smem)) = self.i8_m1x[w.kind as usize] {
-                    let gx = w.n_pad / cols_per_cta;
-                    if gx >= 48 || *M1X_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1X_ALL").is_ok_and(|v| v != "0")) {
-                        let cfg = LaunchConfig {
-                            grid_dim: (gx as u32, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: smem,
-                        };
-                        let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
-                        let mut lb = s.launch_builder(f);
-                        lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
-                        if let Some(ref p2) = w.p2 {
-                            lb.arg(p2);
-                        }
-                        lb.arg(&k_i).arg(&n_i);
-                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
-                        unsafe { lb.launch(cfg) }?;
-                        return Ok(());
+            let env = *M1X_ENV.get_or_init(|| std::env::var("TLLM_I8TC_M1X").ok().map(|v| v != "0"));
+            if let Some((ref f, cols_per_cta, smem)) = self.i8_m1x[w.kind as usize] {
+                let enabled = env.unwrap_or(cols_per_cta == 32);
+                let gx = w.n_pad / cols_per_cta;
+                if enabled
+                    && (gx >= 48 || *M1X_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1X_ALL").is_ok_and(|v| v != "0")))
+                {
+                    let cfg =
+                        LaunchConfig { grid_dim: (gx as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: smem };
+                    let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
+                    let mut lb = s.launch_builder(f);
+                    lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
+                    if let Some(ref p2) = w.p2 {
+                        lb.arg(p2);
                     }
+                    lb.arg(&k_i).arg(&n_i);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(());
                 }
             }
         }
