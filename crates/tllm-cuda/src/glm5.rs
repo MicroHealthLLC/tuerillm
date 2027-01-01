@@ -911,6 +911,8 @@ struct DevW {
     output_norm: CudaSlice<f32>,
     /// Constant `+20.0` gate buffer used when an MLA layer omits `attn_gate.weight` (`sigmoid(20) ≈ 1`).
     ones_gate: CudaSlice<f32>,
+    /// Constant `[max_rows, 24]` mix table (`pre = [w, w, w, w]`) for `HcHeadMode::{Mean, Sum}`.
+    hc_head_mix: CudaSlice<f32>,
     layers: Vec<LayerW>,
     e_lo: usize,
     e_hi: usize,
@@ -1018,6 +1020,48 @@ pub struct Glm5LoadOpts {
     pub block_size: usize,
 }
 
+/// Controls whether hyper-connection `H_pre` feeds the current sublayer (`Immediate`, matching
+/// `GLM-5.3-Flash`) or lags by one sublayer (`Staggered`, matching `dsv4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HcMode {
+    Immediate,
+    Staggered,
+}
+
+impl HcMode {
+    fn from_env() -> Self {
+        match std::env::var("TLLM_GLM5_HC_MODE").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("staggered") | Some("lagged") | Some("dsv4") => Self::Staggered,
+            _ => Self::Immediate,
+        }
+    }
+}
+
+/// Controls how the 4 hyper-connection streams collapse into `output_norm` when no `output_hc_*`
+/// tensor exists. Note: `dsv4_hc_pre_f32` with `mix = null` reads stream 0 only, NOT mean/sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HcHeadMode {
+    Mean,
+    Sum,
+    Stream0,
+    LastMix,
+}
+
+impl HcHeadMode {
+    fn from_env(hc_mode: HcMode) -> Self {
+        match std::env::var("TLLM_GLM5_HC_HEAD").ok().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("mean") | Some("avg") => Self::Mean,
+            Some("sum") => Self::Sum,
+            Some("stream0") | Some("s0") | Some("none") => Self::Stream0,
+            Some("last") | Some("last_mix") | Some("lastmix") => Self::LastMix,
+            _ => match hc_mode {
+                HcMode::Immediate => Self::Mean,
+                HcMode::Staggered => Self::LastMix,
+            },
+        }
+    }
+}
+
 /// CUDA backend for GLM-5.3-Flash (`glm5-next` / `glm5_next`).
 pub struct Glm5Backend {
     cfg: Glm5Config,
@@ -1034,6 +1078,8 @@ pub struct Glm5Backend {
     block_size: usize,
     table_stride: usize,
     score_cap: usize,
+    hc_mode: HcMode,
+    hc_head: HcHeadMode,
     prof: bool,
 }
 
@@ -1178,6 +1224,8 @@ impl Glm5Backend {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_else(|| table_stride.max(64));
+        let hc_mode = HcMode::from_env();
+        let hc_head = HcHeadMode::from_env(hc_mode);
 
         let tp = TpGroup::new(&opts.ordinals)?;
         let min_total_vram =
@@ -1215,6 +1263,14 @@ impl Glm5Backend {
             let output_norm = load_vec(&g, &s, "output_norm.weight")?;
             let ones_gate_host = vec![20.0f32; max_rows * cfg.mla.n_heads];
             let ones_gate = s.clone_htod(&ones_gate_host)?;
+            let mut hc_head_mix_host = vec![0.0f32; max_rows * 24];
+            let head_w = if hc_head == HcHeadMode::Sum { 1.0f32 } else { 0.25f32 };
+            for r in 0..max_rows {
+                for s_idx in 0..cfg.hc {
+                    hc_head_mix_host[r * 24 + s_idx] = head_w;
+                }
+            }
+            let hc_head_mix = s.clone_htod(&hc_head_mix_host)?;
 
             let mut layers = Vec::with_capacity(cfg.n_layers);
             let mut max_qa = 0usize;
@@ -1876,6 +1932,7 @@ impl Glm5Backend {
                     lm,
                     output_norm,
                     ones_gate,
+                    hc_head_mix,
                     layers,
                     e_lo,
                     e_hi,
@@ -1927,6 +1984,7 @@ impl Glm5Backend {
 
         tracing::info!(
             "glm5: loaded on {w} GPU(s) in {:.1}s ({}L [{} KDA + {} DSA MLA], {} dense + {} MoE, {} experts top-{}+{}; \
+             HC: mode={hc_mode:?} head={hc_head:?}; \
              MoE: {total_res_unified} resident-unified, {total_tiered} tiered, {total_res_raw} raw-fallback)",
             t0.elapsed().as_secs_f32(),
             cfg.n_layers,
@@ -1959,6 +2017,8 @@ impl Glm5Backend {
             block_size,
             table_stride,
             score_cap,
+            hc_mode,
+            hc_head,
             prof: std::env::var_os("TLLM_GLM5_PROF").is_some(),
         })
     }
@@ -3269,10 +3329,12 @@ impl Glm5Backend {
                 {
                     let (ra, _) = sc.res.split_at_mut(1);
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
-                    if il == 0 {
-                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
-                    } else {
-                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    match self.hc_mode {
+                        HcMode::Immediate => ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_a), rows, 0)?,
+                        HcMode::Staggered if il == 0 => ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?,
+                        HcMode::Staggered => {
+                            ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                        }
                     }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
@@ -3292,7 +3354,10 @@ impl Glm5Backend {
                     let (ra, rb) = sc.res.split_at_mut(1);
                     ctx.hc_post(&mut rb[0], &sc.mix_out, &ra[0], &sc.mix_a, rows)?;
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
-                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                    match self.hc_mode {
+                        HcMode::Immediate => ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_f[il % 2]), rows, 0)?,
+                        HcMode::Staggered => ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?,
+                    }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
@@ -3344,7 +3409,15 @@ impl Glm5Backend {
             score_cap: self.score_cap,
         };
         let sc = &mut self.scs[0];
-        ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows_sel, row0)?;
+        match self.hc_head {
+            HcHeadMode::Mean | HcHeadMode::Sum => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&ctx.d.hc_head_mix), rows_sel, row0)?;
+            }
+            HcHeadMode::Stream0 => ctx.hc_pre(&mut sc.head, &sc.res[0], None, rows_sel, row0)?,
+            HcHeadMode::LastMix => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows_sel, row0)?;
+            }
+        }
         ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows_sel as u32, n as u32)?;
         let ok_h = ctx.pre(&mut sc.a_xn, &sc.headn, n, rows_sel)?;
         let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
@@ -3511,10 +3584,12 @@ impl Glm5Backend {
                 {
                     let (ra, _) = sc.res.split_at_mut(1);
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], rows)?;
-                    if il == 0 {
-                        ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?;
-                    } else {
-                        ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                    match self.hc_mode {
+                        HcMode::Immediate => ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_a), rows, 0)?,
+                        HcMode::Staggered if il == 0 => ctx.hc_pre(&mut sc.cur, &ra[0], None, rows, 0)?,
+                        HcMode::Staggered => {
+                            ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), rows, 0)?;
+                        }
                     }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, rows as u32, n as u32)?;
@@ -3533,7 +3608,10 @@ impl Glm5Backend {
                     let (ra, rb) = sc.res.split_at_mut(1);
                     ctx.hc_post(&mut rb[0], &sc.mix_out, &ra[0], &sc.mix_a, rows)?;
                     ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], rows)?;
-                    ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?;
+                    match self.hc_mode {
+                        HcMode::Immediate => ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_f[il % 2]), rows, 0)?,
+                        HcMode::Staggered => ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), rows, 0)?,
+                    }
                 }
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
@@ -3585,7 +3663,15 @@ impl Glm5Backend {
             score_cap: self.score_cap,
         };
         let sc = &mut self.scs[0];
-        ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows, 0)?;
+        match self.hc_head {
+            HcHeadMode::Mean | HcHeadMode::Sum => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&ctx.d.hc_head_mix), rows, 0)?;
+            }
+            HcHeadMode::Stream0 => ctx.hc_pre(&mut sc.head, &sc.res[0], None, rows, 0)?,
+            HcHeadMode::LastMix => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), rows, 0)?;
+            }
+        }
         ctx.k.rms_norm(&mut sc.headn, &sc.head, &ctx.d.output_norm, c.eps, rows as u32, n as u32)?;
         let ok_h = ctx.pre(&mut sc.a_xn, &sc.headn, n, rows)?;
         let lm = ctx.d.lm.as_ref().unwrap_or(&ctx.d.token_embd);
