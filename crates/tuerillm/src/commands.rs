@@ -1421,6 +1421,11 @@ fn runtime_from(
     // On Desktop Mode in `auto`/`on`, enable zero-VRAM n-gram prompt-lookup fallback alongside
     // neural drafters (`propose_draft` runs first; when no draft GGUF is loaded, `ngram` activates
     // automatically with adaptive-K shrinking and zero overhead when there is no n-gram match).
+    // On Desktop Mode in `auto`/`on`, enable zero-VRAM lossless `SharedSuffixDrafter` prompt-lookup
+    // fallback alongside neural drafters (`propose_draft` runs first; `TLLM_SUFFIX_DRAFT=0` falls
+    // back to plain n-gram). On Server Mode, keep `ngram` opt-in (`--speculative ngram`, which
+    // measured +56% JSON / +12% code on Gemma 4 Q8_0) so non-repetitive B=5 batches avoid
+    // speculative verify probe overhead (measured -19% on Cascade-3 B=5).
     let ngram_spec_tokens = if spec_mode_str == "ngram" {
         spec_tok_cnt
     } else if is_desktop_runtime && matches!(spec_mode_str.as_str(), "auto" | "on") {

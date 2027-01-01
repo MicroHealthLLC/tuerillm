@@ -292,6 +292,15 @@ struct Dims {
     logit_rows: usize,
 }
 
+/// Output for one row of a multi-user batched single-token decode step.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum BatchOut {
+    /// Device-reduced greedy argmax token ID and logit value (or top-K candidate record).
+    Candidates(SampleCandidates),
+    /// Full unpadded logits row (when sampling was not requested or fell outside device reduction).
+    Full(Vec<f32>),
+}
+
 pub(crate) struct Gemma4GpuDecoder {
     desc: Gemma4Desc,
     dims: Dims,
@@ -639,6 +648,33 @@ impl Gemma4GpuDecoder {
         enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.staging_logits, 0, (n * 4) as u64);
         accel.queue.submit(Some(enc.finish()));
         read_staging(&accel.device, &self.s.staging_logits, n)
+    }
+
+    pub(crate) fn read_logits_row_at(&self, accel: &WgpuAccel, row: usize) -> Result<Vec<f32>> {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &self.metal {
+            return m.read_logits_row_at(row);
+        }
+        let _ = row;
+        self.read_logits_row(accel)
+    }
+
+    /// Multi-user batched single-token decode on the native Metal `ConcurrentEncoder` fast path.
+    ///
+    /// Returns `Ok(None)` without mutating KV state when disabled via `TLLM_G4_NO_METAL_BATCH=1`,
+    /// on non-Metal backends, when `items.len() < 2`, or when any item lacks an existing sequence
+    /// with enough KV capacity (caller falls back cleanly to sequential execution).
+    pub(crate) fn forward_decode_batch(
+        &mut self,
+        inner: &mut CpuGgufBackend,
+        items: &[(SeqId, u32, usize, Option<SampleReq>)],
+    ) -> Result<Option<Vec<BatchOut>>> {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.metal {
+            return m.forward_decode_batch(inner, items);
+        }
+        let _ = (inner, items);
+        Ok(None)
     }
 
     pub(crate) fn free_seq(&mut self, seq: SeqId) {

@@ -362,6 +362,7 @@ pub enum I8tcKind {
     Q4_0,
     Iq4Nl,
     Mxfp4,
+    Q5_1,
 }
 
 /// GPU-resident `TLLM-INT8` weight matrix (`mma.m16n8k{32,16}.s8`, reads `ActQ8` directly!).
@@ -519,11 +520,12 @@ pub struct W4MarlinKernels {
     i8_rep_q4_0: CudaFunction,
     i8_rep_iq4nl: CudaFunction,
     i8_rep_mxfp4: CudaFunction,
-    i8_m1: [CudaFunction; 20],
-    i8_m1x: [Option<(CudaFunction, usize, u32)>; 20],
+    i8_rep_q5_1: CudaFunction,
+    i8_m1: [CudaFunction; 21],
+    i8_m1x: [Option<(CudaFunction, usize, u32)>; 21],
     i8_m1x4_k: [CudaFunction; 3],
-    i8_m16: [CudaFunction; 20],
-    i8_m32: [CudaFunction; 20],
+    i8_m16: [CudaFunction; 21],
+    i8_m32: [CudaFunction; 21],
     i8_rep_sb: [CudaFunction; 3],
     i8_sb_m1: [CudaFunction; 3],
     i8_sb_m16: [CudaFunction; 3],
@@ -603,6 +605,7 @@ impl W4MarlinKernels {
             i8_rep_q4_0: m_i8.load_function("tllm_repack_q4_0_i8tc")?,
             i8_rep_iq4nl: m_i8.load_function("tllm_repack_iq4nl_i8tc")?,
             i8_rep_mxfp4: m_i8.load_function("tllm_repack_mxfp4_i8tc")?,
+            i8_rep_q5_1: m_i8.load_function("tllm_repack_q5_1_i8tc")?,
             i8_m1: [
                 m_i8.load_function("tllm_i8_m1_q8_0")?,
                 m_i8.load_function("tllm_i8_m1_q4k")?,
@@ -624,8 +627,9 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8_m1_q4_0")?,
                 m_i8.load_function("tllm_i8_m1_iq4nl")?,
                 m_i8.load_function("tllm_i8_m1_mxfp4")?,
+                m_i8.load_function("tllm_i8_m1_q5_1")?,
             ],
-            // Split-CTA zero-atomic `m=1` kernels: `(fn, cols_per_cta, shared_mem_bytes)` (20/20 coverage).
+            // Split-CTA zero-atomic `m=1` kernels: `(fn, cols_per_cta, shared_mem_bytes)` (21/21 coverage).
             i8_m1x: [
                 Some((m_i8.load_function("tllm_i8_m1x4_q8_0")?, 16, 7 * 16 * 4)),
                 Some((m_i8.load_function("tllm_i8_m1x2_q4k")?, 32, 7 * 32 * 4)),
@@ -647,6 +651,7 @@ impl W4MarlinKernels {
                 Some((m_i8.load_function("tllm_i8_m1x2_q4_0")?, 32, 7 * 32 * 4)),
                 Some((m_i8.load_function("tllm_i8_m1x2_iq4nl")?, 32, 7 * 32 * 4)),
                 Some((m_i8.load_function("tllm_i8_m1x2_mxfp4")?, 32, 7 * 32 * 4)),
+                Some((m_i8.load_function("tllm_i8_m1x2_q5_1")?, 32, 7 * 32 * 4)),
             ],
             i8_m1x4_k: [
                 m_i8.load_function("tllm_i8_m1x4_q4k")?,
@@ -674,6 +679,7 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_q4_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_iq4nl_m16_at")?,
                 m_i8.load_function("tllm_i8tc_mxfp4_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q5_1_m16_at")?,
             ],
             i8_m32: [
                 m_i8.load_function("tllm_i8tc_q8_0_m32_at")?,
@@ -696,6 +702,7 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_q4_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_iq4nl_m16_at")?,
                 m_i8.load_function("tllm_i8tc_mxfp4_m16_at")?,
+                m_i8.load_function("tllm_i8tc_q5_1_m32_at")?,
             ],
             i8_rep_sb: [
                 m_i8.load_function("tllm_repack_q4k_i8sb")?,
@@ -769,7 +776,7 @@ impl W4MarlinKernels {
     /// True when direct single-pass GPU GGUF -> `TLLM-INT8` repack is implemented for `(ty, n_in)`.
     pub fn supports_i8tc(ty: GgmlType, n_in: usize) -> bool {
         match ty {
-            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4NL | GgmlType::MXFP4 => {
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::IQ4NL | GgmlType::MXFP4 => {
                 n_in.is_multiple_of(32)
             }
             GgmlType::Q2_0 => n_in.is_multiple_of(64),
@@ -792,9 +799,9 @@ impl W4MarlinKernels {
         }
     }
 
-    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (21/21 GGUF formats, full parity with `I8tcKind`).
+    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (21/21 MoE GGUF formats; `Q5_1` is dense-only).
     pub fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
-        Self::supports_i8tc(ty, n_in)
+        !matches!(ty, GgmlType::Q5_1) && Self::supports_i8tc(ty, n_in)
     }
 
     /// Exact byte size of `TLLM-INT8` representation for `(ty, n_in, n_out)`.
@@ -807,6 +814,7 @@ impl W4MarlinKernels {
             GgmlType::Q2_0 => kg * nb * (32 * 16) + (kg / 2) * nb * (8 * 16),
             GgmlType::NVFP4 | GgmlType::Q4_0 | GgmlType::IQ4NL => kg * nb * (64 * 16 + 8 * 16),
             GgmlType::Q5_0 => kg * nb * (64 * 16 + 32 * 8 + 8 * 16),
+            GgmlType::Q5_1 => kg * nb * (64 * 16 + 32 * 8 + 16 * 16),
             GgmlType::MXFP4 => kg * nb * (64 * 16 + 8 * 8),
             GgmlType::Q2K => kg * nb * (32 * 16 + 8 * 16) + sb * nb * (16 * 16),
             GgmlType::Q3K => kg * nb * (32 * 16 + 32 * 8 + 8 * 16) + sb * nb * (8 * 16),
@@ -881,6 +889,7 @@ impl W4MarlinKernels {
             GgmlType::Q2_0 => (I8tcKind::Q2_0, &self.i8_rep_q2_0, kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
             GgmlType::NVFP4 => (I8tcKind::Nvfp4, &self.i8_rep_nvfp4, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
             GgmlType::Q5_0 => (I8tcKind::Q5_0, &self.i8_rep_q5_0, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, 0),
+            GgmlType::Q5_1 => (I8tcKind::Q5_1, &self.i8_rep_q5_1, kg * nb * (64 * 16 + 32 * 8), kg * nb * 16 * 16, 0),
             GgmlType::Q1_0 => (I8tcKind::Q1_0, &self.i8_rep_q1_0, kg * nb * 32 * 8, (kg / 4) * nb * 8 * 16, 0),
             GgmlType::Q5K => {
                 (I8tcKind::Q5K, &self.i8_rep_q5k, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, sb * nb * 16 * 16)
@@ -1865,5 +1874,202 @@ mod tests {
         assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q4K, 256, 64) > 144 * 64);
         assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q5K, 256, 64) > 176 * 64);
         assert!(W4MarlinKernels::i8sb_bytes(GgmlType::Q6K, 256, 64) > 210 * 64);
+    }
+
+    #[test]
+    fn q5_1_layout_bytes_and_gating() {
+        assert!(W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 32));
+        assert!(W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 2048));
+        assert!(!W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 16));
+        assert!(!W4MarlinKernels::supports_i8_moe(GgmlType::Q5_1, 2048));
+        // Exact 1.000x raw GGUF VRAM: 24 B / 32 elems vs 34 B / 32 elems for Q8_0 fallback.
+        let q5_1 = W4MarlinKernels::i8tc_bytes(GgmlType::Q5_1, 2048, 64);
+        let q8_0 = W4MarlinKernels::i8tc_bytes(GgmlType::Q8_0, 2048, 64);
+        assert_eq!(q5_1, (2048 / 32) * 64 * 24);
+        assert_eq!(q8_0 - q5_1, (2048 / 32) * 64 * 10);
+        // Non-multiple-of-64 N_out pads cleanly to 64.
+        assert_eq!(W4MarlinKernels::i8tc_bytes(GgmlType::Q5_1, 64, 1), 2 * 64 * 24);
+    }
+
+    #[test]
+    fn q5_1_repack_and_dot_bit_exact() {
+        fn q5_hi_u8(h4: u32) -> u32 {
+            (h4.wrapping_mul(0x0020_4081) & 0x0101_0101) << 4
+        }
+        fn f16_to_f32(bits: u16) -> f32 {
+            let s = ((bits >> 15) & 1) as u32;
+            let e = ((bits >> 10) & 0x1F) as i32;
+            let f = (bits & 0x3FF) as u32;
+            let out = if e == 0 {
+                if f == 0 {
+                    s << 31
+                } else {
+                    let mut mant = f;
+                    let mut exp = -14i32;
+                    while (mant & 0x400) == 0 {
+                        mant <<= 1;
+                        exp -= 1;
+                    }
+                    mant &= 0x3FF;
+                    (s << 31) | (((exp + 127) as u32) << 23) | (mant << 13)
+                }
+            } else if e == 31 {
+                (s << 31) | 0x7F80_0000 | (f << 13)
+            } else {
+                (s << 31) | (((e - 15 + 127) as u32) << 23) | (f << 13)
+            };
+            f32::from_bits(out)
+        }
+        fn dp4a_u8s8(wu: u32, a_s: u32) -> i32 {
+            let mut acc = 0i32;
+            for b in 0..4 {
+                let w = ((wu >> (b * 8)) & 0xFF) as u8 as i32;
+                let x = ((a_s >> (b * 8)) & 0xFF) as u8 as i8 as i32;
+                acc += w * x;
+            }
+            acc
+        }
+
+        // Test 64 rows x 32 cols (1 full kg=0, nb=0 tile) with diverse d, m (incl. negative & zero),
+        // qh (all 32 bits), qs (0..255), and signed int8 ActQ8 activations.
+        let n_real = 53usize;
+        let n_pad = 64usize;
+        let mut src = vec![0u8; n_real * 24];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+        let d_lut: [u16; 8] = [0x0000, 0x3C00, 0xBC00, 0x3800, 0x3400, 0x2E66, 0x4000, 0x3555];
+        let m_lut: [u16; 8] = [0x0000, 0xC000, 0x3E00, 0xB800, 0x4200, 0xAC00, 0x319A, 0xB400];
+        for r in 0..n_real {
+            let sp = &mut src[r * 24..(r + 1) * 24];
+            let d = d_lut[r % d_lut.len()];
+            let m = m_lut[(r * 3 + 1) % m_lut.len()];
+            let qh = next_u32();
+            sp[0..2].copy_from_slice(&d.to_le_bytes());
+            sp[2..4].copy_from_slice(&m.to_le_bytes());
+            sp[4..8].copy_from_slice(&qh.to_le_bytes());
+            for i in 0..16 {
+                sp[8 + i] = (next_u32() & 0xFF) as u8;
+            }
+        }
+        let mut xq = [0i8; 32];
+        for v in &mut xq {
+            *v = ((next_u32() % 255) as i32 - 127) as i8;
+        }
+        let da = 0.03125f32;
+        let sa: i32 = xq.iter().map(|&v| v as i32).sum();
+
+        // Simulate `tllm_repack_q5_1_i8tc` into `q_plane[64][4]`, `h_plane[32][2]`, `dm_plane[16][4]`.
+        let mut q_plane = [[0u32; 4]; 64];
+        let mut h_plane = [[0u32; 2]; 32];
+        let mut dm_plane = [[0u32; 4]; 16];
+        for lane in 0..32usize {
+            let grp = lane >> 2;
+            let t = lane & 3;
+            let mut w = [0u32; 8];
+            let mut hb = [0u8; 8];
+            for j in 0..8usize {
+                let row = j * 8 + grp;
+                if row < n_real {
+                    let sp = &src[row * 24..(row + 1) * 24];
+                    let qh = u32::from_le_bytes([sp[4], sp[5], sp[6], sp[7]]);
+                    hb[j] = (((qh >> (t * 4)) & 0xF) | (((qh >> (16 + t * 4)) & 0xF) << 4)) as u8;
+                    let mut pk = 0u32;
+                    for e in 0..4usize {
+                        pk |= (sp[8 + t * 4 + e] as u32) << (e * 8);
+                    }
+                    w[j] = pk;
+                }
+            }
+            q_plane[lane] = [w[0], w[1], w[2], w[3]];
+            q_plane[lane + 32] = [w[4], w[5], w[6], w[7]];
+            h_plane[lane] =
+                [u32::from_le_bytes([hb[0], hb[1], hb[2], hb[3]]), u32::from_le_bytes([hb[4], hb[5], hb[6], hb[7]])];
+            if t == 0 {
+                let mut dm = [0u32; 8];
+                for j in 0..8usize {
+                    let row = j * 8 + grp;
+                    if row < n_real {
+                        let sp = &src[row * 24..(row + 1) * 24];
+                        dm[j] = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]);
+                    }
+                }
+                dm_plane[grp * 2] = [dm[0], dm[1], dm[2], dm[3]];
+                dm_plane[grp * 2 + 1] = [dm[4], dm[5], dm[6], dm[7]];
+            }
+        }
+
+        // Verify `m1` / `m16` / `m32` and `m1x2` dot formulas against exact `dequant_q5_1` for all 64 cols.
+        for row in 0..n_pad {
+            let grp = row & 7;
+            let j = row >> 3;
+            let jp = j >> 2;
+            let jk = j & 3;
+            let dmw = dm_plane[grp * 2 + jp][jk];
+            let dw = f16_to_f32((dmw & 0xFFFF) as u16);
+            let mw = f16_to_f32((dmw >> 16) as u16);
+
+            let mut d_sum = 0i32;
+            let mut m1x2_sum = 0.0f32;
+            for t in 0..4usize {
+                let lane = grp * 4 + t;
+                let u = q_plane[lane + jp * 32][jk];
+                let h8 = (h_plane[lane][jp] >> (jk * 8)) & 0xFF;
+                let b0 = (u & 0x0F0F_0F0F) | q5_hi_u8(h8 & 0xF);
+                let b1 = ((u >> 4) & 0x0F0F_0F0F) | q5_hi_u8(h8 >> 4);
+                let a0 = u32::from_le_bytes([
+                    xq[t * 4] as u8,
+                    xq[t * 4 + 1] as u8,
+                    xq[t * 4 + 2] as u8,
+                    xq[t * 4 + 3] as u8,
+                ]);
+                let a2 = u32::from_le_bytes([
+                    xq[16 + t * 4] as u8,
+                    xq[16 + t * 4 + 1] as u8,
+                    xq[16 + t * 4 + 2] as u8,
+                    xq[16 + t * 4 + 3] as u8,
+                ]);
+                let d_t = dp4a_u8s8(b1, a2) + dp4a_u8s8(b0, a0);
+                d_sum += d_t;
+                let mut term = (d_t as f32) * dw;
+                if t == 0 {
+                    term = (sa as f32).mul_add(mw, term);
+                }
+                m1x2_sum += term * da;
+            }
+            let got_m1 = ((d_sum as f32).mul_add(dw, (sa as f32) * mw)) * da;
+
+            // Exact dequant_q5_1 reference directly from raw GGUF bytes.
+            let mut ref_q_sum = 0i32;
+            let mut ref_x_sum = 0i32;
+            let mut ref_dot = 0.0f32;
+            if row < n_real {
+                let sp = &src[row * 24..(row + 1) * 24];
+                let rd = f16_to_f32(u16::from_le_bytes([sp[0], sp[1]]));
+                let rm = f16_to_f32(u16::from_le_bytes([sp[2], sp[3]]));
+                let rqh = u32::from_le_bytes([sp[4], sp[5], sp[6], sp[7]]);
+                for i in 0..32usize {
+                    let q4 = if i < 16 { sp[8 + i] & 0xF } else { sp[8 + i - 16] >> 4 };
+                    let q5 = (q4 as u32) | (((rqh >> i) & 1) << 4);
+                    assert!(q5 < 32);
+                    let w = rd * (q5 as f32) + rm;
+                    let x = da * (xq[i] as f32);
+                    ref_q_sum += (q5 as i32) * (xq[i] as i32);
+                    ref_x_sum += xq[i] as i32;
+                    ref_dot += w * x;
+                }
+            }
+            assert_eq!(d_sum, ref_q_sum, "int32 dp4a mismatch at row {row}");
+            if row < n_real {
+                assert_eq!(sa, ref_x_sum);
+            }
+            let tol = 1e-4f32 * (1.0 + ref_dot.abs());
+            assert!((got_m1 - ref_dot).abs() <= tol, "m1 mismatch row {row}: {got_m1} vs {ref_dot}");
+            assert!((m1x2_sum - ref_dot).abs() <= tol, "m1x2 mismatch row {row}: {m1x2_sum} vs {ref_dot}");
+        }
     }
 }

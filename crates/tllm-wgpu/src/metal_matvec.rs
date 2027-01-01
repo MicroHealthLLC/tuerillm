@@ -1,0 +1,1877 @@
+//! Reusable native `objc2-metal` MSL matvec, batch-matvec, and fused SwiGLU/GeGLU library.
+//!
+//! Adapted from Magnitude (`magnitudedev/magnitude`, Apache-2.0):
+//! * `inference/seismic/native-library/metal/gemv.h:369-470` — simdgroup GEMV
+//!   (`LANES ∈ {8, 16, 32}`, zero threadgroup barriers in the K-loop, `simd_sum` /
+//!   `simd_shuffle_xor` butterfly reduction, single per-block header load).
+//! * `inference/seismic/native-library/metal/projection.h:5543-5922` — multi-row `matvec_batch`
+//!   keeping each decoded weight block in registers across up to 8 activation rows (`nr <= 8`).
+//! * `inference/seismic/native-library/metal/packets.h:127-147` — exact `byte_floats` /
+//!   `unsigned_bytes` (`| 0x64006400u`) unpacking primitive.
+//! * `inference/seismic/backends/metal/src/profile.rs:522-545` — safe-math MSL compilation via
+//!   [`crate::metal_concurrent::compile_safe_msl_library`] (`MTLMathMode::Safe` + `Precise`).
+//!
+//! Decodes directly from raw GGUF AoS blocks with zero repacking across the 14 formats used by
+//! the priority model roster: `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, `Q3_K`, `Q4_0`, `Q5_0`, `Q5_1`,
+//! `Q8_0`, `IQ4_NL`, `MXFP4`, `BF16`, `F16`, and `F32`.
+//!
+//! Every MSL kernel uses scalar `uint tid [[thread_index_in_threadgroup]]` alongside
+//! `uint3 wg [[threadgroup_position_in_grid]]` (never `[[thread_position_in_threadgroup]]`).
+
+use bytemuck::{Pod, Zeroable};
+use tllm_gguf::GgmlType;
+
+#[cfg(target_os = "macos")]
+use anyhow::{bail, Result};
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
+use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLDevice, MTLLibrary};
+
+#[cfg(target_os = "macos")]
+use crate::metal_concurrent::{compile_safe_msl_library, create_compute_pipeline, ConcurrentEncoder};
+
+/// Maximum activation rows handled per threadgroup in the multi-row batch kernels.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const BATCH_ROWS: usize = 8;
+
+/// All 14 GGUF formats covered by the reusable native Metal MSL matvec library.
+pub(crate) const SUPPORTED_TYPES: [GgmlType; 14] = [
+    GgmlType::Q4K,
+    GgmlType::Q5K,
+    GgmlType::Q6K,
+    GgmlType::Q2K,
+    GgmlType::Q3K,
+    GgmlType::Q4_0,
+    GgmlType::Q5_0,
+    GgmlType::Q5_1,
+    GgmlType::Q8_0,
+    GgmlType::IQ4NL,
+    GgmlType::MXFP4,
+    GgmlType::BF16,
+    GgmlType::F16,
+    GgmlType::F32,
+];
+
+/// Inline parameter block (`[[buffer(3)]]`) for matvec and batch-matvec kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct MatvecParams {
+    pub n_in: u32,
+    pub n_out: u32,
+    pub n_rows: u32,
+    pub byte_off: u32,
+    pub out_off: u32,
+    pub row_bytes: u32,
+}
+
+/// Inline parameter block (`[[buffer(4)]]`) for fused gate+up+activation kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct GateUpParams {
+    pub n_in: u32,
+    pub n_out: u32,
+    pub n_rows: u32,
+    pub byte_off_g: u32,
+    pub byte_off_u: u32,
+    pub out_off: u32,
+    pub row_bytes: u32,
+    /// `0` = SiLU (`SwiGLU`), `1` = GeLU-tanh (`GeGLU`).
+    pub act: u32,
+}
+
+/// Fused activation kind for `gate_up` kernels.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateUpAct {
+    Silu = 0,
+    Gelu = 1,
+}
+
+/// Kernel name slug for a supported [`GgmlType`].
+pub(crate) fn type_slug(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4K => "q4k",
+        GgmlType::Q5K => "q5k",
+        GgmlType::Q6K => "q6k",
+        GgmlType::Q2K => "q2k",
+        GgmlType::Q3K => "q3k",
+        GgmlType::Q4_0 => "q4_0",
+        GgmlType::Q5_0 => "q5_0",
+        GgmlType::Q5_1 => "q5_1",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::IQ4NL => "iq4nl",
+        GgmlType::MXFP4 => "mxfp4",
+        GgmlType::BF16 => "bf16",
+        GgmlType::F16 => "f16",
+        GgmlType::F32 => "f32",
+        _ => return None,
+    })
+}
+
+/// Byte stride of one row of `n_in` elements in `ty`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn row_bytes_for(ty: GgmlType, n_in: usize) -> usize {
+    ty.bytes_for(n_in as u64)
+}
+
+/// Whether `(ty, n_in, byte_off)` satisfies the alignment and block-size preconditions of the
+/// native MSL matvec kernels.
+///
+/// `F32` accepts any `n_in > 0` with `byte_off % 4 == 0` (routing unaligned shapes to the scalar
+/// fallback kernel automatically).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_supported_type(ty: GgmlType, n_in: usize, byte_off: u64) -> bool {
+    if n_in == 0 {
+        return false;
+    }
+    match ty {
+        GgmlType::Q4K | GgmlType::Q5K => n_in.is_multiple_of(256) && byte_off.is_multiple_of(16),
+        GgmlType::Q2K => n_in.is_multiple_of(256) && byte_off.is_multiple_of(4),
+        GgmlType::Q6K | GgmlType::Q3K => n_in.is_multiple_of(256) && byte_off.is_multiple_of(2),
+        GgmlType::Q8_0 | GgmlType::Q5_1 => n_in.is_multiple_of(32) && byte_off.is_multiple_of(4),
+        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4NL => n_in.is_multiple_of(32) && byte_off.is_multiple_of(2),
+        GgmlType::MXFP4 => n_in.is_multiple_of(32),
+        GgmlType::BF16 | GgmlType::F16 => n_in.is_multiple_of(4) && byte_off.is_multiple_of(4),
+        GgmlType::F32 => byte_off.is_multiple_of(4),
+        _ => false,
+    }
+}
+
+/// Select `(lanes_per_row, rows_per_threadgroup)` for single-row (`B=1`) matvec and gate+up.
+///
+/// Always returns `lanes ∈ {8, 16, 32}` and `rows_per_tg = 128 / lanes ∈ {16, 8, 4}`.
+/// On Apple Silicon (e.g. 76-core M2 Ultra), 256-element K-quant super-blocks at `n_in = 2560`
+/// (10 blocks) suffer 33% tail waste under `l32`; `l8` gives balanced iterations, 16 rows/TG, and
+/// coalesced reads.
+pub(crate) fn select_lanes(ty: GgmlType, n_in: usize, n_out: usize) -> (usize, usize) {
+    let n_blocks = match ty {
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K => n_in / 256,
+        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::MXFP4 => {
+            n_in / 32
+        }
+        GgmlType::BF16 | GgmlType::F16 => n_in / 8,
+        GgmlType::F32 => n_in / 4,
+        _ => 1,
+    };
+    if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K) && n_out >= 1024 {
+        return (8, 16);
+    }
+    if ty == GgmlType::Q8_0 && n_blocks >= 16 && !n_blocks.is_multiple_of(32) && n_blocks.is_multiple_of(16) {
+        return (16, 8);
+    }
+    if n_in >= 2048 && n_blocks >= 8 {
+        (32, 4)
+    } else if n_in >= 1024 && n_blocks >= 4 {
+        (16, 8)
+    } else {
+        (8, 16)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct TypePipes {
+    l8: usize,
+    l16: usize,
+    l32: usize,
+    batch: usize,
+    gu_l8: usize,
+    gu_l16: usize,
+    gu_l32: usize,
+    gu_batch: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl TypePipes {
+    #[inline]
+    fn for_lanes(&self, lanes: usize) -> usize {
+        match lanes {
+            8 => self.l8,
+            16 => self.l16,
+            _ => self.l32,
+        }
+    }
+
+    #[inline]
+    fn gu_for_lanes(&self, lanes: usize) -> usize {
+        match lanes {
+            8 => self.gu_l8,
+            16 => self.gu_l16,
+            _ => self.gu_l32,
+        }
+    }
+}
+
+/// Compiled `MTLComputePipelineState` table for all 14 GGUF formats (macOS only).
+#[cfg(target_os = "macos")]
+pub(crate) struct MatvecPipelines {
+    all: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    by_type: [TypePipes; 14],
+    f32_scalar: usize,
+    f32_scalar_batch: usize,
+    f32_scalar_gu: usize,
+    f32_scalar_gu_batch: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl MatvecPipelines {
+    fn add_pipe(
+        device: &ProtocolObject<dyn MTLDevice>,
+        lib: &ProtocolObject<dyn MTLLibrary>,
+        all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+        entry: &str,
+    ) -> Result<usize> {
+        let pipe = create_compute_pipeline(device, lib, entry)?;
+        let width = pipe.threadExecutionWidth();
+        if width != 32 {
+            bail!("metal_matvec: unexpected threadExecutionWidth {width} for '{entry}' (expected 32)");
+        }
+        let idx = all.len();
+        all.push(pipe);
+        Ok(idx)
+    }
+
+    fn slot_of(ty: GgmlType) -> Option<usize> {
+        SUPPORTED_TYPES.iter().position(|&t| t == ty)
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        &self.all[idx]
+    }
+}
+
+/// Compile the reusable native Metal MSL matvec library with `MTLMathMode::Safe` + `Precise`.
+#[cfg(target_os = "macos")]
+pub(crate) fn compile_matvec_library(device: &ProtocolObject<dyn MTLDevice>) -> Result<MatvecPipelines> {
+    let src = build_matvec_msl();
+    let lib = compile_safe_msl_library(device, &src)?;
+    let mut all = Vec::with_capacity(SUPPORTED_TYPES.len() * 8 + 4);
+    let mut slots = Vec::with_capacity(SUPPORTED_TYPES.len());
+    for ty in SUPPORTED_TYPES {
+        let slug = type_slug(ty).expect("SUPPORTED_TYPES entries have slugs");
+        let p = format!("mmv_{slug}");
+        slots.push(TypePipes {
+            l8: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_l8"))?,
+            l16: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_l16"))?,
+            l32: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_l32"))?,
+            batch: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_batch"))?,
+            gu_l8: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_gu_l8"))?,
+            gu_l16: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_gu_l16"))?,
+            gu_l32: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_gu_l32"))?,
+            gu_batch: MatvecPipelines::add_pipe(device, &lib, &mut all, &format!("{p}_gu_batch"))?,
+        });
+    }
+    let by_type: [TypePipes; 14] =
+        slots.try_into().unwrap_or_else(|_| unreachable!("SUPPORTED_TYPES has exactly 14 entries"));
+    let f32_scalar = MatvecPipelines::add_pipe(device, &lib, &mut all, "mmv_f32_scalar")?;
+    let f32_scalar_batch = MatvecPipelines::add_pipe(device, &lib, &mut all, "mmv_f32_scalar_batch")?;
+    let f32_scalar_gu = MatvecPipelines::add_pipe(device, &lib, &mut all, "mmv_f32_scalar_gu")?;
+    let f32_scalar_gu_batch = MatvecPipelines::add_pipe(device, &lib, &mut all, "mmv_f32_scalar_gu_batch")?;
+    Ok(MatvecPipelines { all, by_type, f32_scalar, f32_scalar_batch, f32_scalar_gu, f32_scalar_gu_batch })
+}
+
+/// Dispatch single-row (`B=1`) matvec: `out[out_off..out_off+n_out] = W * x[x_off..x_off+n_in]`.
+///
+/// # Safety
+///
+/// Caller must ensure `w`, `x`, and `out` outlive the command buffer, offsets satisfy Metal buffer
+/// alignment requirements (`x_off` 16-byte aligned for vectorized paths, `w_bind_off` 256-byte
+/// aligned), and slices are in bounds.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dispatch_matvec(
+    ce: &mut ConcurrentEncoder,
+    pipes: &MatvecPipelines,
+    ty: GgmlType,
+    w: &ProtocolObject<dyn MTLBuffer>,
+    w_bind_off: usize,
+    w_rem_off: u32,
+    x: &ProtocolObject<dyn MTLBuffer>,
+    x_off: usize,
+    out: &ProtocolObject<dyn MTLBuffer>,
+    out_off: usize,
+    n_in: usize,
+    n_out: usize,
+) -> Result<()> {
+    if n_out == 0 {
+        return Ok(());
+    }
+    let abs_off = w_bind_off as u64 + w_rem_off as u64;
+    if !is_supported_type(ty, n_in, abs_off) {
+        bail!("metal_matvec: unsupported matvec shape/alignment ({ty:?}, n_in={n_in}, off={abs_off})");
+    }
+    let Some(slot) = MatvecPipelines::slot_of(ty) else {
+        bail!("metal_matvec: unsupported weight type {ty:?}");
+    };
+    let (pipe_idx, rows_per_tg) = if ty == GgmlType::F32
+        && (!n_in.is_multiple_of(4) || !abs_off.is_multiple_of(16) || !x_off.is_multiple_of(16))
+    {
+        (pipes.f32_scalar, 4)
+    } else {
+        let (lanes, rpt) = select_lanes(ty, n_in, n_out);
+        (pipes.by_type[slot].for_lanes(lanes), rpt)
+    };
+    let params = MatvecParams {
+        n_in: n_in as u32,
+        n_out: n_out as u32,
+        n_rows: 1,
+        byte_off: w_rem_off,
+        out_off: out_off as u32,
+        row_bytes: row_bytes_for(ty, n_in) as u32,
+    };
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer lifetimes and bounds
+    unsafe {
+        ce.dispatch_threadgroups(
+            pipes.get(pipe_idx),
+            &[(w, w_bind_off), (x, x_off), (out, 0)],
+            Some((bytemuck::bytes_of(&params), 3)),
+            (n_out.div_ceil(rows_per_tg), 1, 1),
+            (128, 1, 1),
+        )
+    }
+}
+
+/// Dispatch multi-row matvec: `out[out_off + r * n_out + o] = dot(W[o, :], x[r, :])` for `r < n_rows`.
+///
+/// Automatically delegates `n_rows == 1` to [`dispatch_matvec`]. For `n_rows >= 2`, each weight
+/// block is decoded once and reused across up to [`BATCH_ROWS`] (8) activation rows.
+///
+/// # Safety
+///
+/// Same preconditions as [`dispatch_matvec`].
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dispatch_matvec_batch(
+    ce: &mut ConcurrentEncoder,
+    pipes: &MatvecPipelines,
+    ty: GgmlType,
+    w: &ProtocolObject<dyn MTLBuffer>,
+    w_bind_off: usize,
+    w_rem_off: u32,
+    x: &ProtocolObject<dyn MTLBuffer>,
+    x_off: usize,
+    out: &ProtocolObject<dyn MTLBuffer>,
+    out_off: usize,
+    n_in: usize,
+    n_out: usize,
+    n_rows: usize,
+) -> Result<()> {
+    if n_out == 0 || n_rows == 0 {
+        return Ok(());
+    }
+    if n_rows == 1 {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — forwards caller preconditions
+        return unsafe {
+            dispatch_matvec(ce, pipes, ty, w, w_bind_off, w_rem_off, x, x_off, out, out_off, n_in, n_out)
+        };
+    }
+    let abs_off = w_bind_off as u64 + w_rem_off as u64;
+    if !is_supported_type(ty, n_in, abs_off) {
+        bail!("metal_matvec: unsupported batch matvec shape/alignment ({ty:?}, n_in={n_in}, off={abs_off})");
+    }
+    let Some(slot) = MatvecPipelines::slot_of(ty) else {
+        bail!("metal_matvec: unsupported weight type {ty:?}");
+    };
+    let (pipe_idx, rows_per_tg) = if ty == GgmlType::F32
+        && (!n_in.is_multiple_of(4) || !abs_off.is_multiple_of(16) || !x_off.is_multiple_of(16))
+    {
+        (pipes.f32_scalar_batch, 4)
+    } else {
+        (pipes.by_type[slot].batch, BATCH_ROWS)
+    };
+    let params = MatvecParams {
+        n_in: n_in as u32,
+        n_out: n_out as u32,
+        n_rows: n_rows as u32,
+        byte_off: w_rem_off,
+        out_off: out_off as u32,
+        row_bytes: row_bytes_for(ty, n_in) as u32,
+    };
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer lifetimes and bounds
+    unsafe {
+        ce.dispatch_threadgroups(
+            pipes.get(pipe_idx),
+            &[(w, w_bind_off), (x, x_off), (out, 0)],
+            Some((bytemuck::bytes_of(&params), 3)),
+            (n_out.div_ceil(rows_per_tg), 1, n_rows.div_ceil(BATCH_ROWS)),
+            (128, 1, 1),
+        )
+    }
+}
+
+/// Dispatch fused SwiGLU projection: `out = silu(W_gate * x) * (W_up * x)`.
+///
+/// # Safety
+///
+/// Caller must ensure `wg`, `wu`, `x`, and `out` outlive the command buffer, offsets satisfy Metal
+/// buffer alignment requirements, and slices are in bounds.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dispatch_gate_up_silu(
+    ce: &mut ConcurrentEncoder,
+    pipes: &MatvecPipelines,
+    ty: GgmlType,
+    wg: &ProtocolObject<dyn MTLBuffer>,
+    wg_bind_off: usize,
+    wg_rem_off: u32,
+    wu: &ProtocolObject<dyn MTLBuffer>,
+    wu_bind_off: usize,
+    wu_rem_off: u32,
+    x: &ProtocolObject<dyn MTLBuffer>,
+    x_off: usize,
+    out: &ProtocolObject<dyn MTLBuffer>,
+    out_off: usize,
+    n_in: usize,
+    n_out: usize,
+    n_rows: usize,
+) -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — forwards caller preconditions
+    unsafe {
+        dispatch_gate_up_inner(
+            ce,
+            pipes,
+            ty,
+            GateUpAct::Silu,
+            wg,
+            wg_bind_off,
+            wg_rem_off,
+            wu,
+            wu_bind_off,
+            wu_rem_off,
+            x,
+            x_off,
+            out,
+            out_off,
+            n_in,
+            n_out,
+            n_rows,
+        )
+    }
+}
+
+/// Dispatch fused GeGLU (tanh-GELU) projection: `out = gelu_tanh(W_gate * x) * (W_up * x)`.
+///
+/// # Safety
+///
+/// Caller must ensure `wg`, `wu`, `x`, and `out` outlive the command buffer, offsets satisfy Metal
+/// buffer alignment requirements, and slices are in bounds.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dispatch_gate_up_gelu(
+    ce: &mut ConcurrentEncoder,
+    pipes: &MatvecPipelines,
+    ty: GgmlType,
+    wg: &ProtocolObject<dyn MTLBuffer>,
+    wg_bind_off: usize,
+    wg_rem_off: u32,
+    wu: &ProtocolObject<dyn MTLBuffer>,
+    wu_bind_off: usize,
+    wu_rem_off: u32,
+    x: &ProtocolObject<dyn MTLBuffer>,
+    x_off: usize,
+    out: &ProtocolObject<dyn MTLBuffer>,
+    out_off: usize,
+    n_in: usize,
+    n_out: usize,
+    n_rows: usize,
+) -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — forwards caller preconditions
+    unsafe {
+        dispatch_gate_up_inner(
+            ce,
+            pipes,
+            ty,
+            GateUpAct::Gelu,
+            wg,
+            wg_bind_off,
+            wg_rem_off,
+            wu,
+            wu_bind_off,
+            wu_rem_off,
+            x,
+            x_off,
+            out,
+            out_off,
+            n_in,
+            n_out,
+            n_rows,
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_gate_up_inner(
+    ce: &mut ConcurrentEncoder,
+    pipes: &MatvecPipelines,
+    ty: GgmlType,
+    act: GateUpAct,
+    wg: &ProtocolObject<dyn MTLBuffer>,
+    wg_bind_off: usize,
+    wg_rem_off: u32,
+    wu: &ProtocolObject<dyn MTLBuffer>,
+    wu_bind_off: usize,
+    wu_rem_off: u32,
+    x: &ProtocolObject<dyn MTLBuffer>,
+    x_off: usize,
+    out: &ProtocolObject<dyn MTLBuffer>,
+    out_off: usize,
+    n_in: usize,
+    n_out: usize,
+    n_rows: usize,
+) -> Result<()> {
+    if n_out == 0 || n_rows == 0 {
+        return Ok(());
+    }
+    let off_g = wg_bind_off as u64 + wg_rem_off as u64;
+    let off_u = wu_bind_off as u64 + wu_rem_off as u64;
+    if !is_supported_type(ty, n_in, off_g) || !is_supported_type(ty, n_in, off_u) {
+        bail!("metal_matvec: unsupported gate_up shape/alignment ({ty:?}, n_in={n_in}, off_g={off_g}, off_u={off_u})");
+    }
+    let Some(slot) = MatvecPipelines::slot_of(ty) else {
+        bail!("metal_matvec: unsupported weight type {ty:?}");
+    };
+    let use_f32_scalar = ty == GgmlType::F32
+        && (!n_in.is_multiple_of(4)
+            || !off_g.is_multiple_of(16)
+            || !off_u.is_multiple_of(16)
+            || !x_off.is_multiple_of(16));
+    let (pipe_idx, rows_per_tg, z_groups) = if n_rows >= 2 {
+        let (idx, rpt) =
+            if use_f32_scalar { (pipes.f32_scalar_gu_batch, 4) } else { (pipes.by_type[slot].gu_batch, BATCH_ROWS) };
+        (idx, rpt, n_rows.div_ceil(BATCH_ROWS))
+    } else if use_f32_scalar {
+        (pipes.f32_scalar_gu, 4, 1)
+    } else {
+        let (lanes, rpt) = select_lanes(ty, n_in, n_out);
+        (pipes.by_type[slot].gu_for_lanes(lanes), rpt, 1)
+    };
+    let params = GateUpParams {
+        n_in: n_in as u32,
+        n_out: n_out as u32,
+        n_rows: n_rows as u32,
+        byte_off_g: wg_rem_off,
+        byte_off_u: wu_rem_off,
+        out_off: out_off as u32,
+        row_bytes: row_bytes_for(ty, n_in) as u32,
+        act: act as u32,
+    };
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — caller guarantees Metal buffer lifetimes and bounds
+    unsafe {
+        ce.dispatch_threadgroups(
+            pipes.get(pipe_idx),
+            &[(wg, wg_bind_off), (wu, wu_bind_off), (x, x_off), (out, 0)],
+            Some((bytemuck::bytes_of(&params), 4)),
+            (n_out.div_ceil(rows_per_tg), 1, z_groups),
+            (128, 1, 1),
+        )
+    }
+}
+
+/// Exact `byte_floats` / `unsigned_bytes` primitive (shared with `metal_concurrent` on macOS).
+#[cfg(not(target_os = "macos"))]
+const BYTE_FLOATS_MSL_FALLBACK: &str = r#"inline float4 byte_floats(uint word, half offset) {
+    half2 even = as_type<half2>((word & 0x00ff00ffu) | 0x64006400u) - half2(offset);
+    half2 odd = as_type<half2>(((word >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(offset);
+    return float4(even.x, odd.x, even.y, odd.y);
+}
+inline float4 unsigned_bytes(uint word) { return byte_floats(word, 1024.0h); }
+"#;
+
+const MSL_PREAMBLE: &str = r#"
+struct MatvecParams {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint byte_off;
+    uint out_off;
+    uint row_bytes;
+};
+
+struct GateUpParams {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint byte_off_g;
+    uint byte_off_u;
+    uint out_off;
+    uint row_bytes;
+    uint act;
+};
+
+inline float4 signed_bytes(uint word) { return byte_floats(word ^ 0x80808080u, 1152.0h); }
+inline float4 q4_bytes(uint word)     { return byte_floats(word, 1032.0h); }
+inline float4 q5_bytes(uint word)     { return byte_floats(word, 1040.0h); }
+inline float4 q3_bytes(uint word)     { return byte_floats(word, 1028.0h); }
+inline float4 q6_bytes(uint word)     { return byte_floats(word, 1056.0h); }
+
+inline float silu_f32(float g) {
+    return g / (1.0f + exp(-g));
+}
+
+inline float gelu_tanh_f32(float g) {
+    float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+    return 0.5f * g * (1.0f + tanh(inner));
+}
+
+inline float apply_gate_act(float g, float u, uint act) {
+    return ((act == 0u) ? silu_f32(g) : gelu_tanh_f32(g)) * u;
+}
+
+inline uint sc_byte(uint k, uint s0, uint s1, uint s2) {
+    uint w = (k < 4u) ? s0 : ((k < 8u) ? s1 : s2);
+    return (w >> ((k & 3u) * 8u)) & 0xffu;
+}
+
+inline uint2 q4k_sc_mn(uint k, uint s0, uint s1, uint s2) {
+    uint q0 = sc_byte(k, s0, s1, s2);
+    uint q4 = sc_byte(k + 4u, s0, s1, s2);
+    if (k < 4u) {
+        return uint2(q0 & 63u, q4 & 63u);
+    }
+    uint qm = sc_byte(k - 4u, s0, s1, s2);
+    return uint2((q4 & 0x0fu) | ((qm >> 6u) << 4u), (q4 >> 4u) | ((q0 >> 6u) << 4u));
+}
+
+inline uint qh_spread(uint t) {
+    return ((t & 1u) | ((t & 2u) << 7u) | ((t & 4u) << 14u) | ((t & 8u) << 21u)) << 4u;
+}
+
+inline uint load_u32_1b(const device uchar* base, ulong off) {
+    const device uchar* p = base + off;
+    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+inline uint load_u32_2b(const device uchar* base, ulong off) {
+    const device ushort* p = reinterpret_cast<const device ushort*>(base + off);
+    return uint(p[0]) | (uint(p[1]) << 16u);
+}
+
+inline float load_f16_2b(const device uchar* base, ulong off) {
+    return float(*reinterpret_cast<const device half*>(base + off));
+}
+
+// OCP MXFP4 E8M0 scale halved (because E2M1 LUT stores doubled integers 0,1,2,3,4,6,8,12).
+inline float e8m0_half(uint e) {
+    if (e == 0u) {
+        return as_type<float>(0x00400000u) * 0.5f;
+    }
+    return as_type<float>(e << 23u) * 0.5f;
+}
+
+// Branchless doubled E2M1 LUT matching `tllm_core::ops::MXFP4_VALUES * 2.0`.
+inline float mxfp4_kv(uint n) {
+    uint m = n & 7u;
+    uint w = select(0x03020100u, 0x0c080604u, (m & 4u) != 0u);
+    float v = float((w >> ((m & 3u) * 8u)) & 0xffu);
+    return select(v, -v, (n & 8u) != 0u);
+}
+
+inline float4 mxfp4_kv4(uint w) {
+    return float4(mxfp4_kv(w), mxfp4_kv(w >> 8u), mxfp4_kv(w >> 16u), mxfp4_kv(w >> 24u));
+}
+
+// Non-linear 4-bit lookup table matching `tllm_core::ops::KVALUES_IQ4NL`.
+constant float IQ4NL_LUT[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+       1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+};
+
+inline float4 iq4nl_vec4(uint w) {
+    return float4(
+        IQ4NL_LUT[w & 0x0fu],
+        IQ4NL_LUT[(w >> 8u) & 0x0fu],
+        IQ4NL_LUT[(w >> 16u) & 0x0fu],
+        IQ4NL_LUT[(w >> 24u) & 0x0fu]);
+}
+
+template <uint LANES>
+inline float reduce_lanes(float v) {
+    if (LANES == 32u) {
+        return simd_sum(v);
+    }
+    if (LANES >= 16u) v += simd_shuffle_xor(v, ushort(8));
+    if (LANES >= 8u)  v += simd_shuffle_xor(v, ushort(4));
+    v += simd_shuffle_xor(v, ushort(2));
+    v += simd_shuffle_xor(v, ushort(1));
+    return v;
+}
+"#;
+
+/// Build the complete native Metal MSL source string covering all 14 [`SUPPORTED_TYPES`].
+pub(crate) fn build_matvec_msl() -> String {
+    let mut s = String::with_capacity(64 * 1024);
+    s.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+    #[cfg(target_os = "macos")]
+    s.push_str(crate::metal_concurrent::METAL_BYTE_FLOATS_MSL);
+    #[cfg(not(target_os = "macos"))]
+    s.push_str(BYTE_FLOATS_MSL_FALLBACK);
+    s.push_str(MSL_PREAMBLE);
+
+    for &ty in &SUPPORTED_TYPES {
+        let slug = type_slug(ty).expect("SUPPORTED_TYPES entries have slugs");
+        let body_fn = row_dot_body_fn(ty);
+        for &lanes in &[8usize, 16, 32] {
+            push_single_and_gu_kernels(&mut s, slug, lanes, &body_fn(lanes));
+        }
+        push_batch_and_gu_batch_kernels(&mut s, slug, &batch_dot_body(ty));
+    }
+
+    s.push_str(MSL_F32_SCALAR_FALLBACKS);
+    s
+}
+
+type RowDotBodyFn = Box<dyn Fn(usize) -> String>;
+
+fn push_single_and_gu_kernels(s: &mut String, slug: &str, lanes: usize, body: &str) {
+    let rpt = 128 / lanes;
+    s.push_str(&format!(
+        r#"
+inline float mmv_row_dot_{slug}_l{lanes}(
+    const device uchar* w,
+    ulong row_off,
+    const device float4* x4,
+    uint n_in,
+    uint lane)
+{{
+    float acc = 0.0f;
+{body}
+    return acc;
+}}
+
+kernel void mmv_{slug}_l{lanes}(
+    const device uchar* w [[buffer(0)]],
+    const device float4* x4 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{{
+    uint sub = tid / {lanes}u;
+    uint lane = tid % {lanes}u;
+    uint row = wg.x * {rpt}u + sub;
+    bool valid = (row < p.n_out);
+    float acc = 0.0f;
+    if (valid) {{
+        ulong row_off = ulong(p.byte_off) + ulong(row) * ulong(p.row_bytes);
+        acc = mmv_row_dot_{slug}_l{lanes}(w, row_off, x4, p.n_in, lane);
+    }}
+    acc = reduce_lanes<{lanes}u>(acc);
+    if (valid && lane == 0u) out[p.out_off + row] = acc;
+}}
+
+kernel void mmv_{slug}_gu_l{lanes}(
+    const device uchar* wg_buf [[buffer(0)]],
+    const device uchar* wu_buf [[buffer(1)]],
+    const device float4* x4 [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GateUpParams& p [[buffer(4)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{{
+    uint sub = tid / {lanes}u;
+    uint lane = tid % {lanes}u;
+    uint row = wg.x * {rpt}u + sub;
+    bool valid = (row < p.n_out);
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (valid) {{
+        ulong r_stride = ulong(row) * ulong(p.row_bytes);
+        acc_g = mmv_row_dot_{slug}_l{lanes}(wg_buf, ulong(p.byte_off_g) + r_stride, x4, p.n_in, lane);
+        acc_u = mmv_row_dot_{slug}_l{lanes}(wu_buf, ulong(p.byte_off_u) + r_stride, x4, p.n_in, lane);
+    }}
+    acc_g = reduce_lanes<{lanes}u>(acc_g);
+    acc_u = reduce_lanes<{lanes}u>(acc_u);
+    if (valid && lane == 0u) out[p.out_off + row] = apply_gate_act(acc_g, acc_u, p.act);
+}}
+"#
+    ));
+}
+
+fn push_batch_and_gu_batch_kernels(s: &mut String, slug: &str, body: &str) {
+    s.push_str(&format!(
+        r#"
+inline void mmv_row_dot_{slug}_b8(
+    const device uchar* w,
+    ulong row_off,
+    const device float4* x4,
+    uint n_in,
+    uint lane,
+    uint r0,
+    uint nr,
+    thread float* acc)
+{{
+    uint stride4 = n_in >> 2u;
+{body}
+}}
+
+kernel void mmv_{slug}_batch(
+    const device uchar* w [[buffer(0)]],
+    const device float4* x4 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{{
+    uint sub = tid >> 4u;
+    uint lane = tid & 15u;
+    uint row = wg.x * 8u + sub;
+    bool valid = (row < p.n_out);
+    uint r0 = wg.z * 8u;
+    uint nr = min(8u, p.n_rows - r0);
+    float acc[8] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    if (valid) {{
+        ulong row_off = ulong(p.byte_off) + ulong(row) * ulong(p.row_bytes);
+        mmv_row_dot_{slug}_b8(w, row_off, x4, p.n_in, lane, r0, nr, acc);
+    }}
+    for (uint r = 0u; r < nr; ++r) {{
+        float v = reduce_lanes<16u>(acc[r]);
+        if (valid && lane == 0u) out[ulong(p.out_off) + ulong(r0 + r) * ulong(p.n_out) + ulong(row)] = v;
+    }}
+}}
+
+kernel void mmv_{slug}_gu_batch(
+    const device uchar* wg_buf [[buffer(0)]],
+    const device uchar* wu_buf [[buffer(1)]],
+    const device float4* x4 [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GateUpParams& p [[buffer(4)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{{
+    uint sub = tid >> 4u;
+    uint lane = tid & 15u;
+    uint row = wg.x * 8u + sub;
+    bool valid = (row < p.n_out);
+    uint r0 = wg.z * 8u;
+    uint nr = min(8u, p.n_rows - r0);
+    float acc_g[8] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    float acc_u[8] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+    if (valid) {{
+        ulong r_stride = ulong(row) * ulong(p.row_bytes);
+        mmv_row_dot_{slug}_b8(wg_buf, ulong(p.byte_off_g) + r_stride, x4, p.n_in, lane, r0, nr, acc_g);
+        mmv_row_dot_{slug}_b8(wu_buf, ulong(p.byte_off_u) + r_stride, x4, p.n_in, lane, r0, nr, acc_u);
+    }}
+    for (uint r = 0u; r < nr; ++r) {{
+        float vg = reduce_lanes<16u>(acc_g[r]);
+        float vu = reduce_lanes<16u>(acc_u[r]);
+        if (valid && lane == 0u) out[ulong(p.out_off) + ulong(r0 + r) * ulong(p.n_out) + ulong(row)] = apply_gate_act(vg, vu, p.act);
+    }}
+}}
+"#
+    ));
+}
+
+fn row_dot_body_fn(ty: GgmlType) -> RowDotBodyFn {
+    match ty {
+        GgmlType::Q4K => Box::new(q4k_row_dot),
+        GgmlType::Q5K => Box::new(q5k_row_dot),
+        GgmlType::Q6K => Box::new(q6k_row_dot),
+        GgmlType::Q2K => Box::new(q2k_row_dot),
+        GgmlType::Q3K => Box::new(q3k_row_dot),
+        GgmlType::Q4_0 => Box::new(q4_0_row_dot),
+        GgmlType::Q5_0 => Box::new(q5_0_row_dot),
+        GgmlType::Q5_1 => Box::new(q5_1_row_dot),
+        GgmlType::Q8_0 => Box::new(q8_0_row_dot),
+        GgmlType::IQ4NL => Box::new(iq4nl_row_dot),
+        GgmlType::MXFP4 => Box::new(mxfp4_row_dot),
+        GgmlType::BF16 => Box::new(bf16_row_dot),
+        GgmlType::F16 => Box::new(f16_row_dot),
+        GgmlType::F32 => Box::new(f32_row_dot),
+        _ => unreachable!("unsupported type in row_dot_body_fn"),
+    }
+}
+
+fn q4k_row_dot(lanes: usize) -> String {
+    if lanes == 8 {
+        r#"    uint n_blocks = n_in >> 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    uint c = lane >> 1u;
+    uint sh0 = 2u * c, sh1 = sh0 + 1u;
+    uint v0 = 0u, xo = c * 16u + (lane & 1u) * 4u;
+    for (uint b = 0u; b < n_blocks; ++b, v0 += 9u, xo += 64u) {
+        uint4 hdr = row_w4[v0];
+        uint4 qv = row_w4[v0 + 1u + lane];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(sh0, hdr.y, hdr.z, hdr.w);
+        uint2 bb = q4k_sc_mn(sh1, hdr.y, hdr.z, hdr.w);
+        float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+        float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+        float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0)
+                  + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
+                  + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2)
+                  + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
+        float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0)
+                  + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
+                  + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2)
+                  + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
+        acc += (d * float(a.x)) * dql - (dm * float(a.y)) * dot(xl0 + xl1 + xl2 + xl3, one)
+             + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * dot(xh0 + xh1 + xh2 + xh3, one);
+    }"#
+        .to_string()
+    } else {
+        format!(
+            r#"    uint n_blocks = n_in >> 8u;
+    uint n_items = n_blocks * 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint it = lane; it < n_items; it += {lanes}u) {{
+        uint b = it >> 3u, j = it & 7u, v0 = b * 9u, c = j >> 1u;
+        uint4 hdr = row_w4[v0];
+        uint4 qv = row_w4[v0 + 1u + j];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(2u * c, hdr.y, hdr.z, hdr.w);
+        uint2 bb = q4k_sc_mn(2u * c + 1u, hdr.y, hdr.z, hdr.w);
+        uint xo = b * 64u + c * 16u + (j & 1u) * 4u;
+        float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+        float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+        float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0)
+                  + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
+                  + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2)
+                  + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
+        float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0)
+                  + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
+                  + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2)
+                  + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
+        acc += (d * float(a.x)) * dql - (dm * float(a.y)) * dot(xl0 + xl1 + xl2 + xl3, one)
+             + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * dot(xh0 + xh1 + xh2 + xh3, one);
+    }}"#
+        )
+    }
+}
+
+fn q5k_row_dot(lanes: usize) -> String {
+    if lanes == 8 {
+        r#"    uint n_blocks = n_in >> 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    const uint m = 0x0f0f0f0fu, hm = 0x01010101u;
+    uint c = lane >> 1u, sh = 2u * c, shh = sh + 1u, hv_off = 1u + (lane & 1u);
+    uint v0 = 0u, xo = c * 16u + (lane & 1u) * 4u;
+    for (uint b = 0u; b < n_blocks; ++b, v0 += 11u, xo += 64u) {
+        uint4 hdr = row_w4[v0];
+        uint4 hv = row_w4[v0 + hv_off];
+        uint4 qv = row_w4[v0 + 3u + lane];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(sh, hdr.y, hdr.z, hdr.w);
+        uint2 bb = q4k_sc_mn(shh, hdr.y, hdr.z, hdr.w);
+        float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+        float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+        float dql = dot(unsigned_bytes((qv.x & m) | (((hv.x >> sh) & hm) << 4u)), xl0)
+                  + dot(unsigned_bytes((qv.y & m) | (((hv.y >> sh) & hm) << 4u)), xl1)
+                  + dot(unsigned_bytes((qv.z & m) | (((hv.z >> sh) & hm) << 4u)), xl2)
+                  + dot(unsigned_bytes((qv.w & m) | (((hv.w >> sh) & hm) << 4u)), xl3);
+        float dqh = dot(unsigned_bytes(((qv.x >> 4u) & m) | (((hv.x >> shh) & hm) << 4u)), xh0)
+                  + dot(unsigned_bytes(((qv.y >> 4u) & m) | (((hv.y >> shh) & hm) << 4u)), xh1)
+                  + dot(unsigned_bytes(((qv.z >> 4u) & m) | (((hv.z >> shh) & hm) << 4u)), xh2)
+                  + dot(unsigned_bytes(((qv.w >> 4u) & m) | (((hv.w >> shh) & hm) << 4u)), xh3);
+        acc += (d * float(a.x)) * dql - (dm * float(a.y)) * dot(xl0 + xl1 + xl2 + xl3, one)
+             + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * dot(xh0 + xh1 + xh2 + xh3, one);
+    }"#
+        .to_string()
+    } else {
+        format!(
+            r#"    uint n_blocks = n_in >> 8u;
+    uint n_items = n_blocks * 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    const uint m = 0x0f0f0f0fu, hm = 0x01010101u;
+    for (uint it = lane; it < n_items; it += {lanes}u) {{
+        uint b = it >> 3u, j = it & 7u, v0 = b * 11u, c = j >> 1u;
+        uint sh = 2u * c, shh = sh + 1u;
+        uint4 hdr = row_w4[v0];
+        uint4 hv = row_w4[v0 + 1u + (j & 1u)];
+        uint4 qv = row_w4[v0 + 3u + j];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(sh, hdr.y, hdr.z, hdr.w);
+        uint2 bb = q4k_sc_mn(shh, hdr.y, hdr.z, hdr.w);
+        uint xo = b * 64u + c * 16u + (j & 1u) * 4u;
+        float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+        float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+        float dql = dot(unsigned_bytes((qv.x & m) | (((hv.x >> sh) & hm) << 4u)), xl0)
+                  + dot(unsigned_bytes((qv.y & m) | (((hv.y >> sh) & hm) << 4u)), xl1)
+                  + dot(unsigned_bytes((qv.z & m) | (((hv.z >> sh) & hm) << 4u)), xl2)
+                  + dot(unsigned_bytes((qv.w & m) | (((hv.w >> sh) & hm) << 4u)), xl3);
+        float dqh = dot(unsigned_bytes(((qv.x >> 4u) & m) | (((hv.x >> shh) & hm) << 4u)), xh0)
+                  + dot(unsigned_bytes(((qv.y >> 4u) & m) | (((hv.y >> shh) & hm) << 4u)), xh1)
+                  + dot(unsigned_bytes(((qv.z >> 4u) & m) | (((hv.z >> shh) & hm) << 4u)), xh2)
+                  + dot(unsigned_bytes(((qv.w >> 4u) & m) | (((hv.w >> shh) & hm) << 4u)), xh3);
+        acc += (d * float(a.x)) * dql - (dm * float(a.y)) * dot(xl0 + xl1 + xl2 + xl3, one)
+             + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * dot(xh0 + xh1 + xh2 + xh3, one);
+    }}"#
+        )
+    }
+}
+
+fn q6k_row_dot(lanes: usize) -> String {
+    if lanes == 8 {
+        r#"    uint n_blocks = n_in >> 8u;
+    uint lane_b = lane >> 2u, j = lane & 3u, half_idx = j >> 1u, is_idx = j & 1u;
+    ulong b = row_off + ulong(lane_b) * 210ul;
+    uint xo = lane_b * 64u + half_idx * 32u + is_idx * 4u;
+    for (uint b_idx = lane_b; b_idx < n_blocks; b_idx += 2u, b += 420ul, xo += 128u) {
+        float d = load_f16_2b(w, b + 208ul);
+        const device char* sc_ptr = reinterpret_cast<const device char*>(w + b + 192ul + ulong(half_idx) * 8ul);
+        float ds0 = d * float(sc_ptr[is_idx + 0u]), ds2 = d * float(sc_ptr[is_idx + 2u]);
+        float ds4 = d * float(sc_ptr[is_idx + 4u]), ds6 = d * float(sc_ptr[is_idx + 6u]);
+        ulong ql_base = b + ulong(half_idx) * 64ul + ulong(is_idx) * 16ul;
+        ulong qh_base = b + 128ul + ulong(half_idx) * 32ul + ulong(is_idx) * 16ul;
+        float p0 = 0.0f, p2 = 0.0f, p4 = 0.0f, p6 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint ql0 = load_u32_2b(w, ql_base + ulong(i) * 4ul);
+            uint ql32 = load_u32_2b(w, ql_base + 32ul + ulong(i) * 4ul);
+            uint qhw = load_u32_2b(w, qh_base + ulong(i) * 4ul);
+            p0 += dot(q6_bytes((ql0 & 0x0f0f0f0fu) | ((qhw & 0x03030303u) << 4u)), x4[xo + i]);
+            p2 += dot(q6_bytes((ql32 & 0x0f0f0f0fu) | (((qhw >> 2u) & 0x03030303u) << 4u)), x4[xo + 8u + i]);
+            p4 += dot(q6_bytes(((ql0 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 4u) & 0x03030303u) << 4u)), x4[xo + 16u + i]);
+            p6 += dot(q6_bytes(((ql32 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 6u) & 0x03030303u) << 4u)), x4[xo + 24u + i]);
+        }
+        acc += ds0 * p0 + ds2 * p2 + ds4 * p4 + ds6 * p6;
+    }"#
+        .to_string()
+    } else {
+        format!(
+            r#"    uint n_blocks = n_in >> 8u;
+    uint n_items = n_blocks * 4u;
+    for (uint it = lane; it < n_items; it += {lanes}u) {{
+        uint b_idx = it >> 2u, j = it & 3u, half_idx = j >> 1u, is_idx = j & 1u;
+        ulong b = row_off + ulong(b_idx) * 210ul;
+        float d = load_f16_2b(w, b + 208ul);
+        const device char* sc_ptr = reinterpret_cast<const device char*>(w + b + 192ul + ulong(half_idx) * 8ul);
+        float ds0 = d * float(sc_ptr[is_idx + 0u]), ds2 = d * float(sc_ptr[is_idx + 2u]);
+        float ds4 = d * float(sc_ptr[is_idx + 4u]), ds6 = d * float(sc_ptr[is_idx + 6u]);
+        ulong ql_base = b + ulong(half_idx) * 64ul + ulong(is_idx) * 16ul;
+        ulong qh_base = b + 128ul + ulong(half_idx) * 32ul + ulong(is_idx) * 16ul;
+        uint xo = b_idx * 64u + half_idx * 32u + is_idx * 4u;
+        float p0 = 0.0f, p2 = 0.0f, p4 = 0.0f, p6 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint ql0 = load_u32_2b(w, ql_base + ulong(i) * 4ul);
+            uint ql32 = load_u32_2b(w, ql_base + 32ul + ulong(i) * 4ul);
+            uint qhw = load_u32_2b(w, qh_base + ulong(i) * 4ul);
+            p0 += dot(q6_bytes((ql0 & 0x0f0f0f0fu) | ((qhw & 0x03030303u) << 4u)), x4[xo + i]);
+            p2 += dot(q6_bytes((ql32 & 0x0f0f0f0fu) | (((qhw >> 2u) & 0x03030303u) << 4u)), x4[xo + 8u + i]);
+            p4 += dot(q6_bytes(((ql0 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 4u) & 0x03030303u) << 4u)), x4[xo + 16u + i]);
+            p6 += dot(q6_bytes(((ql32 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 6u) & 0x03030303u) << 4u)), x4[xo + 24u + i]);
+        }}
+        acc += ds0 * p0 + ds2 * p2 + ds4 * p4 + ds6 * p6;
+    }}"#
+        )
+    }
+}
+
+fn q2k_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 8u;
+    uint n_items = n_blocks * 8u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint it = lane; it < n_items; it += {lanes}u) {{
+        uint b_idx = it >> 3u, j = it & 7u;
+        uint bw = b_idx * 21u;
+        uint h = j >> 2u, jj = j & 3u, sh = jj * 2u;
+        half2 dm = as_type<half2>(w_u32[bw + 20u]);
+        float d = float(dm.x), dmin = float(dm.y);
+        uint is0 = h * 8u + jj * 2u;
+        uint sw = w_u32[bw + (is0 >> 2u)] >> ((is0 & 3u) * 8u);
+        uint qbase = bw + 4u + h * 8u;
+        uint xo = b_idx * 64u + h * 32u + jj * 8u;
+        for (uint g = 0u; g < 2u; ++g) {{
+            uint sc = (sw >> (g * 8u)) & 0xffu;
+            float dl = d * float(sc & 15u);
+            float ml = dmin * float(sc >> 4u);
+            float dq = 0.0f, sx = 0.0f;
+            for (uint i = 0u; i < 4u; ++i) {{
+                uint wv = w_u32[qbase + g * 4u + i];
+                float4 xv = x4[xo + g * 4u + i];
+                dq += dot(unsigned_bytes((wv >> sh) & 0x03030303u), xv);
+                sx += dot(xv, one);
+            }}
+            acc += dl * dq - ml * sx;
+        }}
+    }}"#
+    )
+}
+
+fn q3k_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 8u;
+    uint n_items = n_blocks * 8u;
+    for (uint it = lane; it < n_items; it += {lanes}u) {{
+        uint b_idx = it >> 3u, j = it & 7u;
+        ulong b = row_off + ulong(b_idx) * 110ul;
+        uint h = j >> 2u, jj = j & 3u, sh = jj * 2u, bi = h * 4u + jj;
+        float d = load_f16_2b(w, b + 108ul);
+        uint a0 = load_u32_2b(w, b + 96ul);
+        uint a1 = load_u32_2b(w, b + 100ul);
+        uint tmp = load_u32_2b(w, b + 104ul);
+        uint is0 = h * 8u + jj * 2u;
+        uint kw = is0 >> 2u;
+        uint uw = ((select(a0, a1, (kw & 1u) == 1u) >> ((kw >> 1u) * 4u)) & 0x0f0f0f0fu)
+                | (((tmp >> (kw * 2u)) & 0x03030303u) << 4u);
+        uint sw = uw >> ((is0 & 3u) * 8u);
+        ulong qbase = b + 32ul + ulong(h) * 32ul;
+        uint xo = b_idx * 64u + h * 32u + jj * 8u;
+        for (uint g = 0u; g < 2u; ++g) {{
+            float dl = d * (float((sw >> (g * 8u)) & 0xffu) - 32.0f);
+            float dq = 0.0f;
+            for (uint i = 0u; i < 4u; ++i) {{
+                uint wi = g * 4u + i;
+                uint qw = load_u32_2b(w, qbase + ulong(wi) * 4ul);
+                uint hw = load_u32_2b(w, b + ulong(wi) * 4ul);
+                uint t = ((qw >> sh) & 0x03030303u) | (((hw >> bi) & 0x01010101u) << 2u);
+                dq += dot(q3_bytes(t), x4[xo + wi]);
+            }}
+            acc += dl * dq;
+        }}
+    }}"#
+    )
+}
+
+fn q4_0_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        ulong b = row_off + ulong(b_idx) * 18ul;
+        float d = load_f16_2b(w, b);
+        uint xb = b_idx * 8u;
+        float s0 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint wv = load_u32_2b(w, b + 2ul + ulong(i) * 4ul);
+            s0 += dot(q4_bytes(wv & 0x0f0f0f0fu), x4[xb + i])
+                + dot(q4_bytes((wv >> 4u) & 0x0f0f0f0fu), x4[xb + 4u + i]);
+        }}
+        acc += d * s0;
+    }}"#
+    )
+}
+
+fn q5_0_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        ulong b = row_off + ulong(b_idx) * 22ul;
+        float d = load_f16_2b(w, b);
+        uint qh = load_u32_2b(w, b + 2ul);
+        uint xb = b_idx * 8u;
+        float s0 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint wv = load_u32_2b(w, b + 6ul + ulong(i) * 4ul);
+            uint e = i * 4u;
+            uint q0 = (wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu);
+            uint q1 = ((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu);
+            s0 += dot(q5_bytes(q0), x4[xb + i]) + dot(q5_bytes(q1), x4[xb + 4u + i]);
+        }}
+        acc += d * s0;
+    }}"#
+    )
+}
+
+fn q5_1_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        uint bw = b_idx * 6u;
+        half2 dm = as_type<half2>(w_u32[bw]);
+        float d = float(dm.x), mn = float(dm.y);
+        uint qh = w_u32[bw + 1u];
+        uint xb = b_idx * 8u;
+        float s0 = 0.0f, sx = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint wv = w_u32[bw + 2u + i];
+            uint e = i * 4u;
+            uint q0 = (wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu);
+            uint q1 = ((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu);
+            float4 x0 = x4[xb + i], x1 = x4[xb + 4u + i];
+            s0 += dot(unsigned_bytes(q0), x0) + dot(unsigned_bytes(q1), x1);
+            sx += dot(x0 + x1, one);
+        }}
+        acc += d * s0 + mn * sx;
+    }}"#
+    )
+}
+
+fn q8_0_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w);
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        ulong b = row_off + ulong(b_idx) * 34ul;
+        ulong wb = b >> 2ul;
+        bool odd = (b & 2ul) != 0ul;
+        uint w0 = w_u32[wb], w1 = w_u32[wb + 1ul], w2 = w_u32[wb + 2ul], w3 = w_u32[wb + 3ul];
+        uint w4 = w_u32[wb + 4ul], w5 = w_u32[wb + 5ul], w6 = w_u32[wb + 6ul], w7 = w_u32[wb + 7ul];
+        uint w8 = w_u32[wb + 8ul];
+        float d = float(as_type<half>(ushort(odd ? (w0 >> 16u) : (w0 & 0xffffu))));
+        uint xb = b_idx * 8u;
+        float s0 = dot(signed_bytes(odd ? w1 : ((w0 >> 16u) | (w1 << 16u))), x4[xb])
+                 + dot(signed_bytes(odd ? w2 : ((w1 >> 16u) | (w2 << 16u))), x4[xb + 1u])
+                 + dot(signed_bytes(odd ? w3 : ((w2 >> 16u) | (w3 << 16u))), x4[xb + 2u])
+                 + dot(signed_bytes(odd ? w4 : ((w3 >> 16u) | (w4 << 16u))), x4[xb + 3u])
+                 + dot(signed_bytes(odd ? w5 : ((w4 >> 16u) | (w5 << 16u))), x4[xb + 4u])
+                 + dot(signed_bytes(odd ? w6 : ((w5 >> 16u) | (w6 << 16u))), x4[xb + 5u])
+                 + dot(signed_bytes(odd ? w7 : ((w6 >> 16u) | (w7 << 16u))), x4[xb + 6u])
+                 + dot(signed_bytes(odd ? w8 : ((w7 >> 16u) | (w8 << 16u))), x4[xb + 7u]);
+        acc += d * s0;
+    }}"#
+    )
+}
+
+fn iq4nl_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        ulong b = row_off + ulong(b_idx) * 18ul;
+        float d = load_f16_2b(w, b);
+        uint xb = b_idx * 8u;
+        float s0 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint wv = load_u32_2b(w, b + 2ul + ulong(i) * 4ul);
+            s0 += dot(iq4nl_vec4(wv & 0x0f0f0f0fu), x4[xb + i])
+                + dot(iq4nl_vec4((wv >> 4u) & 0x0f0f0f0fu), x4[xb + 4u + i]);
+        }}
+        acc += d * s0;
+    }}"#
+    )
+}
+
+fn mxfp4_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
+        ulong b = row_off + ulong(b_idx) * 17ul;
+        float d = e8m0_half(uint(w[b]));
+        uint xb = b_idx * 8u;
+        float s0 = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {{
+            uint wv = load_u32_1b(w, b + 1ul + ulong(i) * 4ul);
+            s0 += dot(mxfp4_kv4(wv & 0x0f0f0f0fu), x4[xb + i])
+                + dot(mxfp4_kv4((wv >> 4u) & 0x0f0f0f0fu), x4[xb + 4u + i]);
+        }}
+        acc += d * s0;
+    }}"#
+    )
+}
+
+fn bf16_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n4 = n_in >> 2u;
+    const device uint* row_u = reinterpret_cast<const device uint*>(w + row_off);
+    for (uint i = lane; i < n4; i += {lanes}u) {{
+        uint w0 = row_u[i * 2u], w1 = row_u[i * 2u + 1u];
+        float4 q = float4(
+            as_type<float>((w0 & 0xffffu) << 16u),
+            as_type<float>(w0 & 0xffff0000u),
+            as_type<float>((w1 & 0xffffu) << 16u),
+            as_type<float>(w1 & 0xffff0000u));
+        acc += dot(q, x4[i]);
+    }}"#
+    )
+}
+
+fn f16_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n4 = n_in >> 2u;
+    const device uint* row_u = reinterpret_cast<const device uint*>(w + row_off);
+    for (uint i = lane; i < n4; i += {lanes}u) {{
+        half2 h0 = as_type<half2>(row_u[i * 2u]);
+        half2 h1 = as_type<half2>(row_u[i * 2u + 1u]);
+        acc += dot(float4(h0.x, h0.y, h1.x, h1.y), x4[i]);
+    }}"#
+    )
+}
+
+fn f32_row_dot(lanes: usize) -> String {
+    format!(
+        r#"    uint n4 = n_in >> 2u;
+    const device float4* row_f4 = reinterpret_cast<const device float4*>(w + row_off);
+    for (uint i = lane; i < n4; i += {lanes}u) {{
+        acc += dot(row_f4[i], x4[i]);
+    }}"#
+    )
+}
+
+fn batch_dot_body(ty: GgmlType) -> String {
+    match ty {
+        GgmlType::Q4K => r#"    uint n_blocks = n_in >> 8u, n_items = n_blocks * 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint it = lane; it < n_items; it += 16u) {
+        uint b = it >> 3u, j = it & 7u, v0 = b * 9u, c = j >> 1u;
+        uint4 hdr = row_w4[v0];
+        uint4 qv = row_w4[v0 + 1u + j];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(2u * c, hdr.y, hdr.z, hdr.w);
+        uint2 bb = q4k_sc_mn(2u * c + 1u, hdr.y, hdr.z, hdr.w);
+        float kl = d * float(a.x), ml = dm * float(a.y), kh = d * float(bb.x), mh = dm * float(bb.y);
+        float4 ql0 = unsigned_bytes(qv.x & 0x0f0f0f0fu), ql1 = unsigned_bytes(qv.y & 0x0f0f0f0fu);
+        float4 ql2 = unsigned_bytes(qv.z & 0x0f0f0f0fu), ql3 = unsigned_bytes(qv.w & 0x0f0f0f0fu);
+        float4 qh0 = unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), qh1 = unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu);
+        float4 qh2 = unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), qh3 = unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu);
+        uint xo_base = b * 64u + c * 16u + (j & 1u) * 4u;
+        for (uint r = 0u; r < nr; ++r) {
+            uint xo = (r0 + r) * stride4 + xo_base;
+            float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+            float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+            acc[r] += kl * (dot(ql0, xl0) + dot(ql1, xl1) + dot(ql2, xl2) + dot(ql3, xl3))
+                    - ml * dot(xl0 + xl1 + xl2 + xl3, one)
+                    + kh * (dot(qh0, xh0) + dot(qh1, xh1) + dot(qh2, xh2) + dot(qh3, xh3))
+                    - mh * dot(xh0 + xh1 + xh2 + xh3, one);
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q5K => r#"    uint n_blocks = n_in >> 8u, n_items = n_blocks * 8u;
+    const device uint4* row_w4 = reinterpret_cast<const device uint4*>(w + row_off);
+    const float4 one = float4(1.0f);
+    const uint m = 0x0f0f0f0fu, hm = 0x01010101u;
+    for (uint it = lane; it < n_items; it += 16u) {
+        uint b = it >> 3u, j = it & 7u, v0 = b * 11u, c = j >> 1u;
+        uint sh = 2u * c, shh = sh + 1u;
+        uint4 hdr = row_w4[v0], hv = row_w4[v0 + 1u + (j & 1u)], qv = row_w4[v0 + 3u + j];
+        half2 dd = as_type<half2>(hdr.x);
+        float d = float(dd.x), dm = float(dd.y);
+        uint2 a = q4k_sc_mn(sh, hdr.y, hdr.z, hdr.w), bb = q4k_sc_mn(shh, hdr.y, hdr.z, hdr.w);
+        float kl = d * float(a.x), ml = dm * float(a.y), kh = d * float(bb.x), mh = dm * float(bb.y);
+        float4 ql0 = unsigned_bytes((qv.x & m) | (((hv.x >> sh) & hm) << 4u));
+        float4 ql1 = unsigned_bytes((qv.y & m) | (((hv.y >> sh) & hm) << 4u));
+        float4 ql2 = unsigned_bytes((qv.z & m) | (((hv.z >> sh) & hm) << 4u));
+        float4 ql3 = unsigned_bytes((qv.w & m) | (((hv.w >> sh) & hm) << 4u));
+        float4 qh0 = unsigned_bytes(((qv.x >> 4u) & m) | (((hv.x >> shh) & hm) << 4u));
+        float4 qh1 = unsigned_bytes(((qv.y >> 4u) & m) | (((hv.y >> shh) & hm) << 4u));
+        float4 qh2 = unsigned_bytes(((qv.z >> 4u) & m) | (((hv.z >> shh) & hm) << 4u));
+        float4 qh3 = unsigned_bytes(((qv.w >> 4u) & m) | (((hv.w >> shh) & hm) << 4u));
+        uint xo_base = b * 64u + c * 16u + (j & 1u) * 4u;
+        for (uint r = 0u; r < nr; ++r) {
+            uint xo = (r0 + r) * stride4 + xo_base;
+            float4 xl0 = x4[xo], xl1 = x4[xo + 1u], xl2 = x4[xo + 2u], xl3 = x4[xo + 3u];
+            float4 xh0 = x4[xo + 8u], xh1 = x4[xo + 9u], xh2 = x4[xo + 10u], xh3 = x4[xo + 11u];
+            acc[r] += kl * (dot(ql0, xl0) + dot(ql1, xl1) + dot(ql2, xl2) + dot(ql3, xl3))
+                    - ml * dot(xl0 + xl1 + xl2 + xl3, one)
+                    + kh * (dot(qh0, xh0) + dot(qh1, xh1) + dot(qh2, xh2) + dot(qh3, xh3))
+                    - mh * dot(xh0 + xh1 + xh2 + xh3, one);
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q6K => r#"    uint n_blocks = n_in >> 8u, n_items = n_blocks * 4u;
+    for (uint it = lane; it < n_items; it += 16u) {
+        uint b_idx = it >> 2u, j = it & 3u, half_idx = j >> 1u, is_idx = j & 1u;
+        ulong b = row_off + ulong(b_idx) * 210ul;
+        float d = load_f16_2b(w, b + 208ul);
+        const device char* sc_ptr = reinterpret_cast<const device char*>(w + b + 192ul + ulong(half_idx) * 8ul);
+        float ds0 = d * float(sc_ptr[is_idx + 0u]), ds2 = d * float(sc_ptr[is_idx + 2u]);
+        float ds4 = d * float(sc_ptr[is_idx + 4u]), ds6 = d * float(sc_ptr[is_idx + 6u]);
+        ulong ql_base = b + ulong(half_idx) * 64ul + ulong(is_idx) * 16ul;
+        ulong qh_base = b + 128ul + ulong(half_idx) * 32ul + ulong(is_idx) * 16ul;
+        uint xo_base = b_idx * 64u + half_idx * 32u + is_idx * 4u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint ql0 = load_u32_2b(w, ql_base + ulong(i) * 4ul);
+            uint ql32 = load_u32_2b(w, ql_base + 32ul + ulong(i) * 4ul);
+            uint qhw = load_u32_2b(w, qh_base + ulong(i) * 4ul);
+            float4 q1 = ds0 * q6_bytes((ql0 & 0x0f0f0f0fu) | ((qhw & 0x03030303u) << 4u));
+            float4 q2 = ds2 * q6_bytes((ql32 & 0x0f0f0f0fu) | (((qhw >> 2u) & 0x03030303u) << 4u));
+            float4 q3 = ds4 * q6_bytes(((ql0 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 4u) & 0x03030303u) << 4u));
+            float4 q4 = ds6 * q6_bytes(((ql32 >> 4u) & 0x0f0f0f0fu) | (((qhw >> 6u) & 0x03030303u) << 4u));
+            for (uint r = 0u; r < nr; ++r) {
+                uint xo = (r0 + r) * stride4 + xo_base + i;
+                acc[r] += dot(q1, x4[xo]) + dot(q2, x4[xo + 8u]) + dot(q3, x4[xo + 16u]) + dot(q4, x4[xo + 24u]);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q2K => r#"    uint n_blocks = n_in >> 8u, n_items = n_blocks * 8u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint it = lane; it < n_items; it += 16u) {
+        uint b_idx = it >> 3u, j = it & 7u, bw = b_idx * 21u;
+        uint h = j >> 2u, jj = j & 3u, sh = jj * 2u;
+        half2 dm = as_type<half2>(w_u32[bw + 20u]);
+        float d = float(dm.x), dmin = float(dm.y);
+        uint is0 = h * 8u + jj * 2u;
+        uint sw = w_u32[bw + (is0 >> 2u)] >> ((is0 & 3u) * 8u);
+        uint qbase = bw + 4u + h * 8u;
+        uint xo_base = b_idx * 64u + h * 32u + jj * 8u;
+        for (uint g = 0u; g < 2u; ++g) {
+            uint sc = (sw >> (g * 8u)) & 0xffu;
+            float dl = d * float(sc & 15u), ml = dmin * float(sc >> 4u);
+            for (uint i = 0u; i < 4u; ++i) {
+                uint wv = w_u32[qbase + g * 4u + i];
+                float4 qv = unsigned_bytes((wv >> sh) & 0x03030303u);
+                for (uint r = 0u; r < nr; ++r) {
+                    float4 xv = x4[(r0 + r) * stride4 + xo_base + g * 4u + i];
+                    acc[r] += dl * dot(qv, xv) - ml * dot(xv, one);
+                }
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q3K => r#"    uint n_blocks = n_in >> 8u, n_items = n_blocks * 8u;
+    for (uint it = lane; it < n_items; it += 16u) {
+        uint b_idx = it >> 3u, j = it & 7u;
+        ulong b = row_off + ulong(b_idx) * 110ul;
+        uint h = j >> 2u, jj = j & 3u, sh = jj * 2u, bi = h * 4u + jj;
+        float d = load_f16_2b(w, b + 108ul);
+        uint a0 = load_u32_2b(w, b + 96ul), a1 = load_u32_2b(w, b + 100ul), tmp = load_u32_2b(w, b + 104ul);
+        uint is0 = h * 8u + jj * 2u, kw = is0 >> 2u;
+        uint uw = ((select(a0, a1, (kw & 1u) == 1u) >> ((kw >> 1u) * 4u)) & 0x0f0f0f0fu)
+                | (((tmp >> (kw * 2u)) & 0x03030303u) << 4u);
+        uint sw = uw >> ((is0 & 3u) * 8u);
+        ulong qbase = b + 32ul + ulong(h) * 32ul;
+        uint xo_base = b_idx * 64u + h * 32u + jj * 8u;
+        for (uint g = 0u; g < 2u; ++g) {
+            float dl = d * (float((sw >> (g * 8u)) & 0xffu) - 32.0f);
+            for (uint i = 0u; i < 4u; ++i) {
+                uint wi = g * 4u + i;
+                uint qw = load_u32_2b(w, qbase + ulong(wi) * 4ul);
+                uint hw = load_u32_2b(w, b + ulong(wi) * 4ul);
+                float4 qv = dl * q3_bytes(((qw >> sh) & 0x03030303u) | (((hw >> bi) & 0x01010101u) << 2u));
+                for (uint r = 0u; r < nr; ++r) {
+                    acc[r] += dot(qv, x4[(r0 + r) * stride4 + xo_base + wi]);
+                }
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q4_0 => r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        ulong b = row_off + ulong(b_idx) * 18ul;
+        float d = load_f16_2b(w, b);
+        uint xb_base = b_idx * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint wv = load_u32_2b(w, b + 2ul + ulong(i) * 4ul);
+            float4 q0 = d * q4_bytes(wv & 0x0f0f0f0fu);
+            float4 q1 = d * q4_bytes((wv >> 4u) & 0x0f0f0f0fu);
+            for (uint r = 0u; r < nr; ++r) {
+                uint xb = (r0 + r) * stride4 + xb_base + i;
+                acc[r] += dot(q0, x4[xb]) + dot(q1, x4[xb + 4u]);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q5_0 => r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        ulong b = row_off + ulong(b_idx) * 22ul;
+        float d = load_f16_2b(w, b);
+        uint qh = load_u32_2b(w, b + 2ul);
+        uint xb_base = b_idx * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint wv = load_u32_2b(w, b + 6ul + ulong(i) * 4ul);
+            uint e = i * 4u;
+            float4 q0 = d * q5_bytes((wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu));
+            float4 q1 = d * q5_bytes(((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu));
+            for (uint r = 0u; r < nr; ++r) {
+                uint xb = (r0 + r) * stride4 + xb_base + i;
+                acc[r] += dot(q0, x4[xb]) + dot(q1, x4[xb + 4u]);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q5_1 => r#"    uint n_blocks = n_in >> 5u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w + row_off);
+    const float4 one = float4(1.0f);
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        uint bw = b_idx * 6u;
+        half2 dm = as_type<half2>(w_u32[bw]);
+        float d = float(dm.x), mn = float(dm.y);
+        uint qh = w_u32[bw + 1u];
+        uint xb_base = b_idx * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint wv = w_u32[bw + 2u + i];
+            uint e = i * 4u;
+            float4 q0 = d * unsigned_bytes((wv & 0x0f0f0f0fu) | qh_spread((qh >> e) & 0xfu));
+            float4 q1 = d * unsigned_bytes(((wv >> 4u) & 0x0f0f0f0fu) | qh_spread((qh >> (e + 16u)) & 0xfu));
+            for (uint r = 0u; r < nr; ++r) {
+                uint xb = (r0 + r) * stride4 + xb_base + i;
+                float4 x0 = x4[xb], x1 = x4[xb + 4u];
+                acc[r] += dot(q0, x0) + dot(q1, x1) + mn * dot(x0 + x1, one);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::Q8_0 => r#"    uint n_blocks = n_in >> 5u;
+    const device uint* w_u32 = reinterpret_cast<const device uint*>(w);
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        ulong b = row_off + ulong(b_idx) * 34ul;
+        ulong wb = b >> 2ul;
+        bool odd = (b & 2ul) != 0ul;
+        uint w0 = w_u32[wb], w1 = w_u32[wb + 1ul], w2 = w_u32[wb + 2ul], w3 = w_u32[wb + 3ul];
+        uint w4 = w_u32[wb + 4ul], w5 = w_u32[wb + 5ul], w6 = w_u32[wb + 6ul], w7 = w_u32[wb + 7ul];
+        uint w8 = w_u32[wb + 8ul];
+        float d = float(as_type<half>(ushort(odd ? (w0 >> 16u) : (w0 & 0xffffu))));
+        float4 q0 = d * signed_bytes(odd ? w1 : ((w0 >> 16u) | (w1 << 16u)));
+        float4 q1 = d * signed_bytes(odd ? w2 : ((w1 >> 16u) | (w2 << 16u)));
+        float4 q2 = d * signed_bytes(odd ? w3 : ((w2 >> 16u) | (w3 << 16u)));
+        float4 q3 = d * signed_bytes(odd ? w4 : ((w3 >> 16u) | (w4 << 16u)));
+        float4 q4 = d * signed_bytes(odd ? w5 : ((w4 >> 16u) | (w5 << 16u)));
+        float4 q5 = d * signed_bytes(odd ? w6 : ((w5 >> 16u) | (w6 << 16u)));
+        float4 q6 = d * signed_bytes(odd ? w7 : ((w6 >> 16u) | (w7 << 16u)));
+        float4 q7 = d * signed_bytes(odd ? w8 : ((w7 >> 16u) | (w8 << 16u)));
+        uint xb_base = b_idx * 8u;
+        for (uint r = 0u; r < nr; ++r) {
+            uint xb = (r0 + r) * stride4 + xb_base;
+            acc[r] += dot(q0, x4[xb]) + dot(q1, x4[xb + 1u]) + dot(q2, x4[xb + 2u]) + dot(q3, x4[xb + 3u])
+                    + dot(q4, x4[xb + 4u]) + dot(q5, x4[xb + 5u]) + dot(q6, x4[xb + 6u]) + dot(q7, x4[xb + 7u]);
+        }
+    }"#
+        .to_string(),
+        GgmlType::IQ4NL => r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        ulong b = row_off + ulong(b_idx) * 18ul;
+        float d = load_f16_2b(w, b);
+        uint xb_base = b_idx * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint wv = load_u32_2b(w, b + 2ul + ulong(i) * 4ul);
+            float4 q0 = d * iq4nl_vec4(wv & 0x0f0f0f0fu);
+            float4 q1 = d * iq4nl_vec4((wv >> 4u) & 0x0f0f0f0fu);
+            for (uint r = 0u; r < nr; ++r) {
+                uint xb = (r0 + r) * stride4 + xb_base + i;
+                acc[r] += dot(q0, x4[xb]) + dot(q1, x4[xb + 4u]);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::MXFP4 => r#"    uint n_blocks = n_in >> 5u;
+    for (uint b_idx = lane; b_idx < n_blocks; b_idx += 16u) {
+        ulong b = row_off + ulong(b_idx) * 17ul;
+        float d = e8m0_half(uint(w[b]));
+        uint xb_base = b_idx * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint wv = load_u32_1b(w, b + 1ul + ulong(i) * 4ul);
+            float4 q0 = d * mxfp4_kv4(wv & 0x0f0f0f0fu);
+            float4 q1 = d * mxfp4_kv4((wv >> 4u) & 0x0f0f0f0fu);
+            for (uint r = 0u; r < nr; ++r) {
+                uint xb = (r0 + r) * stride4 + xb_base + i;
+                acc[r] += dot(q0, x4[xb]) + dot(q1, x4[xb + 4u]);
+            }
+        }
+    }"#
+        .to_string(),
+        GgmlType::BF16 => r#"    const device uint* row_u = reinterpret_cast<const device uint*>(w + row_off);
+    for (uint i = lane; i < stride4; i += 16u) {
+        uint w0 = row_u[i * 2u], w1 = row_u[i * 2u + 1u];
+        float4 q = float4(
+            as_type<float>((w0 & 0xffffu) << 16u),
+            as_type<float>(w0 & 0xffff0000u),
+            as_type<float>((w1 & 0xffffu) << 16u),
+            as_type<float>(w1 & 0xffff0000u));
+        for (uint r = 0u; r < nr; ++r) {
+            acc[r] += dot(q, x4[(r0 + r) * stride4 + i]);
+        }
+    }"#
+        .to_string(),
+        GgmlType::F16 => r#"    const device uint* row_u = reinterpret_cast<const device uint*>(w + row_off);
+    for (uint i = lane; i < stride4; i += 16u) {
+        half2 h0 = as_type<half2>(row_u[i * 2u]);
+        half2 h1 = as_type<half2>(row_u[i * 2u + 1u]);
+        float4 q = float4(h0.x, h0.y, h1.x, h1.y);
+        for (uint r = 0u; r < nr; ++r) {
+            acc[r] += dot(q, x4[(r0 + r) * stride4 + i]);
+        }
+    }"#
+        .to_string(),
+        GgmlType::F32 => r#"    const device float4* row_f4 = reinterpret_cast<const device float4*>(w + row_off);
+    for (uint i = lane; i < stride4; i += 16u) {
+        float4 q = row_f4[i];
+        for (uint r = 0u; r < nr; ++r) {
+            acc[r] += dot(q, x4[(r0 + r) * stride4 + i]);
+        }
+    }"#
+        .to_string(),
+        _ => unreachable!("unsupported type in batch_dot_body"),
+    }
+}
+
+const MSL_F32_SCALAR_FALLBACKS: &str = r#"
+kernel void mmv_f32_scalar(
+    const device uchar* w [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = wg.x * 4u + sub;
+    bool valid = (row < p.n_out);
+    float acc = 0.0f;
+    if (valid) {
+        const device float* row_f = reinterpret_cast<const device float*>(w + ulong(p.byte_off) + ulong(row) * ulong(p.row_bytes));
+        for (uint i = lane; i < p.n_in; i += 32u) {
+            acc += row_f[i] * x[i];
+        }
+    }
+    acc = simd_sum(acc);
+    if (valid && lane == 0u) out[p.out_off + row] = acc;
+}
+
+kernel void mmv_f32_scalar_batch(
+    const device uchar* w [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = wg.x * 4u + sub;
+    bool valid = (row < p.n_out);
+    uint r0 = wg.z * 8u;
+    uint nr = min(8u, p.n_rows - r0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (valid) {
+        const device float* row_f = reinterpret_cast<const device float*>(w + ulong(p.byte_off) + ulong(row) * ulong(p.row_bytes));
+        for (uint i = lane; i < p.n_in; i += 32u) {
+            float q = row_f[i];
+            for (uint r = 0u; r < nr; ++r) {
+                acc[r] += q * x[(r0 + r) * p.n_in + i];
+            }
+        }
+    }
+    for (uint r = 0u; r < nr; ++r) {
+        float v = simd_sum(acc[r]);
+        if (valid && lane == 0u) out[ulong(p.out_off) + ulong(r0 + r) * ulong(p.n_out) + ulong(row)] = v;
+    }
+}
+
+kernel void mmv_f32_scalar_gu(
+    const device uchar* wg_buf [[buffer(0)]],
+    const device uchar* wu_buf [[buffer(1)]],
+    const device float* x [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GateUpParams& p [[buffer(4)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = wg.x * 4u + sub;
+    bool valid = (row < p.n_out);
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (valid) {
+        ulong r_stride = ulong(row) * ulong(p.row_bytes);
+        const device float* gf = reinterpret_cast<const device float*>(wg_buf + ulong(p.byte_off_g) + r_stride);
+        const device float* uf = reinterpret_cast<const device float*>(wu_buf + ulong(p.byte_off_u) + r_stride);
+        for (uint i = lane; i < p.n_in; i += 32u) {
+            float xv = x[i];
+            acc_g += gf[i] * xv;
+            acc_u += uf[i] * xv;
+        }
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    if (valid && lane == 0u) out[p.out_off + row] = apply_gate_act(acc_g, acc_u, p.act);
+}
+
+kernel void mmv_f32_scalar_gu_batch(
+    const device uchar* wg_buf [[buffer(0)]],
+    const device uchar* wu_buf [[buffer(1)]],
+    const device float* x [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GateUpParams& p [[buffer(4)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint sub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = wg.x * 4u + sub;
+    bool valid = (row < p.n_out);
+    uint r0 = wg.z * 8u;
+    uint nr = min(8u, p.n_rows - r0);
+    float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (valid) {
+        ulong r_stride = ulong(row) * ulong(p.row_bytes);
+        const device float* gf = reinterpret_cast<const device float*>(wg_buf + ulong(p.byte_off_g) + r_stride);
+        const device float* uf = reinterpret_cast<const device float*>(wu_buf + ulong(p.byte_off_u) + r_stride);
+        for (uint i = lane; i < p.n_in; i += 32u) {
+            float gq = gf[i], uq = uf[i];
+            for (uint r = 0u; r < nr; ++r) {
+                float xv = x[(r0 + r) * p.n_in + i];
+                acc_g[r] += gq * xv;
+                acc_u[r] += uq * xv;
+            }
+        }
+    }
+    for (uint r = 0u; r < nr; ++r) {
+        float vg = simd_sum(acc_g[r]);
+        float vu = simd_sum(acc_u[r]);
+        if (valid && lane == 0u) out[ulong(p.out_off) + ulong(r0 + r) * ulong(p.n_out) + ulong(row)] = apply_gate_act(vg, vu, p.act);
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_msl_covers_all_14_types_balanced_braces_and_scalar_tid() {
+        let src = build_matvec_msl();
+
+        // 1. Exact balanced braces globally.
+        let mut depth: isize = 0;
+        for (idx, ch) in src.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "unmatched '}}' at byte {idx}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unbalanced braces in generated MSL (final depth {depth})");
+
+        // 2. No [[thread_position_in_threadgroup]] anywhere (must use scalar [[thread_index_in_threadgroup]]).
+        assert!(
+            !src.contains("[[thread_position_in_threadgroup]]"),
+            "MSL must use scalar [[thread_index_in_threadgroup]], not [[thread_position_in_threadgroup]]"
+        );
+
+        // 3. Every `kernel void` signature pairs `uint3 wg [[threadgroup_position_in_grid]]` with
+        //    scalar `[[thread_index_in_threadgroup]]`, every kernel body has balanced braces, and
+        //    all 14 GGUF types have all 8 kernels.
+        let mut kernel_count = 0usize;
+        for part in src.split("kernel void ").skip(1) {
+            kernel_count += 1;
+            let (name, rest) = part.split_once('(').expect("kernel signature opening '('");
+            // Track paren depth so `[[buffer(0)]]` does not terminate the signature early.
+            let mut paren = 1isize;
+            let mut sig_end = None;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    '(' => paren += 1,
+                    ')' => {
+                        paren -= 1;
+                        if paren == 0 {
+                            sig_end = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let sig_end = sig_end.unwrap_or_else(|| panic!("kernel {name} missing closing ')'"));
+            let sig = &rest[..sig_end];
+            assert!(
+                sig.contains("uint3 wg [[threadgroup_position_in_grid]]"),
+                "kernel {name} missing uint3 wg [[threadgroup_position_in_grid]]"
+            );
+            assert!(
+                sig.contains("[[thread_index_in_threadgroup]]"),
+                "kernel {name} missing scalar [[thread_index_in_threadgroup]]"
+            );
+            let after_sig = &rest[sig_end + 1..];
+            let body_start = after_sig.find('{').unwrap_or_else(|| panic!("kernel {name} missing opening '{{'"));
+            let mut kdepth = 0isize;
+            let mut closed = false;
+            for ch in after_sig[body_start..].chars() {
+                match ch {
+                    '{' => kdepth += 1,
+                    '}' => {
+                        kdepth -= 1;
+                        if kdepth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(closed && kdepth == 0, "kernel {name} has unbalanced braces");
+        }
+        // 14 types * (l8, l16, l32, batch, gu_l8, gu_l16, gu_l32, gu_batch) + 4 f32 scalar fallbacks.
+        assert_eq!(kernel_count, 14 * 8 + 4);
+
+        let expected = [
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_0,
+            GgmlType::IQ4NL,
+            GgmlType::MXFP4,
+            GgmlType::BF16,
+            GgmlType::F16,
+            GgmlType::F32,
+        ];
+        assert_eq!(SUPPORTED_TYPES, expected);
+        for ty in expected {
+            let slug = type_slug(ty).expect("slug present");
+            for suffix in ["l8", "l16", "l32", "batch", "gu_l8", "gu_l16", "gu_l32", "gu_batch"] {
+                let entry = format!("kernel void mmv_{slug}_{suffix}(");
+                assert!(src.contains(&entry), "missing generated kernel {entry}");
+            }
+        }
+        for entry in [
+            "kernel void mmv_f32_scalar(",
+            "kernel void mmv_f32_scalar_batch(",
+            "kernel void mmv_f32_scalar_gu(",
+            "kernel void mmv_f32_scalar_gu_batch(",
+        ] {
+            assert!(src.contains(entry), "missing fallback kernel {entry}");
+        }
+    }
+
+    #[test]
+    fn select_lanes_returns_valid_geometry_for_all_types() {
+        for &ty in &SUPPORTED_TYPES {
+            for &n_in in &[256usize, 512, 1024, 2048, 2560, 4096, 8192] {
+                for &n_out in &[64usize, 512, 1024, 4096, 32768] {
+                    let (lanes, rows_per_tg) = select_lanes(ty, n_in, n_out);
+                    assert!(
+                        matches!(lanes, 8 | 16 | 32),
+                        "invalid lanes {lanes} for ({ty:?}, n_in={n_in}, n_out={n_out})"
+                    );
+                    assert!(lanes.is_power_of_two());
+                    assert!(rows_per_tg > 0, "rows_per_tg must be non-zero");
+                    assert_eq!(lanes * rows_per_tg, 128);
+                }
+            }
+        }
+        // Proven M2 Ultra heuristic checks:
+        assert_eq!(select_lanes(GgmlType::Q4K, 2560, 10240), (8, 16));
+        assert_eq!(select_lanes(GgmlType::Q5K, 2560, 4096), (8, 16));
+        assert_eq!(select_lanes(GgmlType::Q6K, 2560, 4096), (8, 16));
+        assert_eq!(select_lanes(GgmlType::Q8_0, 1536, 4096), (16, 8));
+        assert_eq!(select_lanes(GgmlType::BF16, 4096, 4096), (32, 4));
+    }
+
+    #[test]
+    fn supported_type_alignment_rules_match_loads() {
+        assert!(is_supported_type(GgmlType::Q4K, 256, 16));
+        assert!(!is_supported_type(GgmlType::Q4K, 256, 8));
+        assert!(is_supported_type(GgmlType::Q5K, 256, 0));
+        assert!(!is_supported_type(GgmlType::Q5K, 128, 0));
+        assert!(is_supported_type(GgmlType::Q6K, 256, 2));
+        assert!(is_supported_type(GgmlType::Q3K, 256, 2));
+        assert!(is_supported_type(GgmlType::Q2K, 256, 4));
+        assert!(!is_supported_type(GgmlType::Q2K, 256, 2));
+        assert!(is_supported_type(GgmlType::Q8_0, 32, 4));
+        assert!(!is_supported_type(GgmlType::Q8_0, 32, 2));
+        assert!(is_supported_type(GgmlType::Q4_0, 32, 2));
+        assert!(is_supported_type(GgmlType::Q5_0, 32, 2));
+        assert!(is_supported_type(GgmlType::Q5_1, 32, 4));
+        assert!(is_supported_type(GgmlType::IQ4NL, 32, 2));
+        assert!(is_supported_type(GgmlType::MXFP4, 32, 1));
+        assert!(is_supported_type(GgmlType::BF16, 4, 4));
+        assert!(is_supported_type(GgmlType::F16, 4, 4));
+        assert!(is_supported_type(GgmlType::F32, 3, 4));
+    }
+}

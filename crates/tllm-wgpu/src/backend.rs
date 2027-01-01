@@ -2281,6 +2281,26 @@ impl Backend for WgpuBackend {
 
     fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
         let _prof = crate::profile::step("forward", items.iter().map(|i| i.tokens.len()).sum());
+        if items.len() >= 2
+            && self.drafter.is_none()
+            && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty())
+        {
+            if let Some(dec) = self.g4_decoder.as_mut() {
+                let reqs: Vec<(SeqId, u32, usize, Option<SampleReq>)> =
+                    items.iter().map(|it| (it.seq, it.tokens[0], it.start_pos, None)).collect();
+                if let Some(batch) = dec.forward_decode_batch(&mut self.inner, &reqs)? {
+                    return batch
+                        .into_iter()
+                        .map(|o| match o {
+                            crate::gpu_gemma4::BatchOut::Full(row) => Ok(row),
+                            crate::gpu_gemma4::BatchOut::Candidates(_) => {
+                                anyhow::bail!("unexpected device candidates in forward()")
+                            }
+                        })
+                        .collect();
+                }
+            }
+        }
         let mut out = Vec::with_capacity(items.len());
         for it in items {
             let mut rows = self.run_item(it, false)?;
@@ -2318,6 +2338,57 @@ impl Backend for WgpuBackend {
         sampling: &[Option<DeviceSampling>],
     ) -> Result<Vec<StepOutput>> {
         let _prof = crate::profile::step("step", items.iter().map(|i| i.tokens.len()).sum());
+        if items.len() >= 2
+            && self.drafter.is_none()
+            && self.g4_decoder.is_some()
+            && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty())
+        {
+            let can_sample = self.gpu_sampling_ok();
+            let reqs: Vec<(SeqId, u32, usize, Option<SampleReq>)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let greedy = fast_greedy.get(i).copied().unwrap_or(false);
+                    let ds = sampling.get(i).copied().flatten();
+                    let req = if can_sample && (greedy || ds.is_some()) {
+                        Some(match (greedy, ds) {
+                            (false, Some(d)) => SampleReq::sampled(d.inv_temperature(), d.seed),
+                            _ => SampleReq::greedy(),
+                        })
+                    } else {
+                        None
+                    };
+                    (it.seq, it.tokens[0], it.start_pos, req)
+                })
+                .collect();
+            if let Some(dec) = self.g4_decoder.as_mut() {
+                if let Some(batch) = dec.forward_decode_batch(&mut self.inner, &reqs)? {
+                    let mut out = Vec::with_capacity(batch.len());
+                    for (i, b_out) in batch.into_iter().enumerate() {
+                        let greedy = fast_greedy.get(i).copied().unwrap_or(false);
+                        let ds = sampling.get(i).copied().flatten();
+                        match b_out {
+                            crate::gpu_gemma4::BatchOut::Candidates(c) if greedy => out
+                                .push(StepOutput::Logits(StepLogits::GreedyToken(c.ids.first().copied().unwrap_or(0)))),
+                            crate::gpu_gemma4::BatchOut::Candidates(c) => {
+                                let d = ds.context("sampled row without a request")?;
+                                if plan(&c, &d).is_some() {
+                                    out.push(StepOutput::Candidates(Box::new(c)));
+                                } else {
+                                    out.push(StepOutput::Logits(StepLogits::Full(
+                                        dec.read_logits_row_at(&self.accel, i)?,
+                                    )));
+                                }
+                            }
+                            crate::gpu_gemma4::BatchOut::Full(row) => {
+                                out.push(StepOutput::Logits(StepLogits::Full(row)));
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             let greedy = fast_greedy.get(i).copied().unwrap_or(false);

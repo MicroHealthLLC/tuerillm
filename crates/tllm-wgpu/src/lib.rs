@@ -48,6 +48,9 @@ pub(crate) mod host_tier;
 pub(crate) mod kquant_shaders;
 #[cfg(target_os = "macos")]
 pub mod metal_concurrent;
+// Compiled on macOS and in unit tests so pure-Rust MSL/geometry checks run on Linux too.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod metal_matvec;
 pub mod metal_mem;
 pub(crate) mod moe_legacy_shaders;
 pub(crate) mod moe_shaders;
