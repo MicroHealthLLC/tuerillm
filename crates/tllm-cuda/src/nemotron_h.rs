@@ -2354,7 +2354,8 @@ impl NemotronHBackend {
                                     MoeExperts::ResidentUnified(um)
                                 } else {
                                     let rem_tiered = if explicit_exp_budget.is_some() && fits_vram {
-                                        layer_i8_need[i..].iter().filter(|&&b| b > 0 && b > exp_budget).count().max(1)
+                                        exp_budget = 0;
+                                        layer_i8_need[i..].iter().filter(|&&b| b > 0).count().max(1)
                                     } else {
                                         rem_i8_from[i].max(1)
                                     };

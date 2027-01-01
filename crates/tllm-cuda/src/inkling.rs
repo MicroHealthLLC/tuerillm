@@ -2922,7 +2922,8 @@ impl InklingBackend {
                         dn_scale: dn.scale,
                     })
                 } else {
-                    let rem_tiered = layer_i8_need[i..].iter().filter(|&&b| b > 0 && b > budget).count();
+                    budget = 0;
+                    let rem_tiered = layer_i8_need[i..].iter().filter(|&&b| b > 0).count();
                     let slot_bytes = layer_slot_bytes[i];
                     let ptr_table_bytes =
                         (2 * 3 * cfg.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;

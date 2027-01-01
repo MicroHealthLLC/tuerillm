@@ -1235,7 +1235,10 @@ impl Dsv4Backend {
                         n_res_unified += 1;
                         MoeExperts::ResidentUnified(um)
                     } else {
-                        let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0 && b > budget).count();
+                        // Once a layer enters Tiered, reserve all remaining VRAM for the tiered slot
+                        // pool so smaller tail layers (e.g. Q1_0) don't steal from the pool budget.
+                        budget = 0;
+                        let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0).count();
                         let g_t = g.tensor(&g_name)?;
                         let u_t = g.tensor(&u_name)?;
                         let d_t = g.tensor(&d_name)?;
@@ -1259,11 +1262,13 @@ impl Dsv4Backend {
                             headroom as f64 / (1u64 << 20) as f64,
                             cur_free as f64 / (1u64 << 20) as f64
                         );
-                        let pool_budget = cur_free.saturating_sub(headroom);
+                        let pool_budget = cur_free.saturating_sub(headroom).saturating_sub(slot_bytes);
                         let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
                         let n_slots = match tiered_slots_override {
                             Some(ov) => ov.clamp(1, n_local),
-                            None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, n_local),
+                            None => {
+                                ((per_layer_budget / slot_bytes.max(1)).saturating_sub(1) as usize).clamp(1, n_local)
+                            }
                         };
                         if !tiered_logged {
                             tiered_logged = true;

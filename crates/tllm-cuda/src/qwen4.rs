@@ -1223,7 +1223,8 @@ impl Qwen4Backend {
                     n_res_unified += 1;
                     MoeExperts::ResidentUnified(um)
                 } else {
-                    let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0 && b > budget).count();
+                    budget = 0;
+                    let rem_tiered = layer_i8_need[il..].iter().filter(|&&b| b > 0).count();
                     let g_t = g.tensor(&g_name)?;
                     let u_t = g.tensor(&u_name)?;
                     let d_t = g.tensor(&d_name)?;

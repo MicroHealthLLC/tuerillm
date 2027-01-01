@@ -4098,7 +4098,8 @@ impl NemoChonkBackend {
                     ec.n_res_unified += 1;
                     NcExperts::ResidentUnified(um)
                 } else {
-                    let rem_tiered = ec.layer_i8_need[il..].iter().filter(|&&b| b > 0 && b > ec.budget).count();
+                    ec.budget = 0;
+                    let rem_tiered = ec.layer_i8_need[il..].iter().filter(|&&b| b > 0).count();
                     let u_t = g.tensor(&up_exp_name)?;
                     let d_t = g.tensor(&down_exp_name)?;
                     let g_t_opt = has_gate_exp.then(|| g.tensor(&gate_exp_name)).transpose()?;
