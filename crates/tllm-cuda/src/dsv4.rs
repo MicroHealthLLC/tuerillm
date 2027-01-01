@@ -657,11 +657,54 @@ struct LayerW {
     n_ff_shared: usize,
 }
 
-struct EngramShard {
-    bytes: CudaSlice<u8>,
+enum EngramShard {
+    Gpu { bytes: CudaSlice<u8>, ty: GgmlType, lo: usize, hi: usize },
+    Host { gguf: Arc<Gguf>, tensor_name: String, ty: GgmlType, cols: usize, row_bytes: usize, lo: usize, hi: usize },
+}
+
+/// Decide whether an Engram shard should stay in host mmap instead of VRAM.
+///
+/// `TLLM_DSV4_ENGRAM_HOST=1/0` overrides the automatic heuristic. By default,
+/// the shard stays on host unless it leaves at least 8 GiB of free VRAM and
+/// uses strictly less than one third of currently free VRAM so it never crowds
+/// out routed experts or KV cache.
+fn engram_use_host(shard_bytes: u64, free_vram: u64, override_env: Option<&str>) -> bool {
+    match override_env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("yes") => true,
+        Some("0") | Some("false") | Some("no") => false,
+        _ => {
+            const HEADROOM: u64 = 8u64 << 30;
+            shard_bytes >= free_vram / 3 || free_vram <= shard_bytes.saturating_add(HEADROOM)
+        }
+    }
+}
+
+/// Gather and dequantize `row_ids` rows in `[lo, hi)` from mmap `raw`, leaving foreign rows zeroed.
+fn gather_engram_host_rows(
     ty: GgmlType,
+    raw: &[u8],
+    row_ids: &[u32],
+    cols: usize,
+    row_bytes: usize,
     lo: usize,
     hi: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    ensure!(out.len() == row_ids.len() * cols, "deepseek41: Engram host buffer size mismatch");
+    out.fill(0.0);
+    if hi <= lo {
+        return Ok(());
+    }
+    for (i, &r) in row_ids.iter().enumerate() {
+        let r = r as usize;
+        if r >= lo && r < hi {
+            let src = raw
+                .get(r * row_bytes..(r + 1) * row_bytes)
+                .with_context(|| format!("deepseek41: Engram row {r} out of range"))?;
+            tllm_core::ops::dequant_gguf_row(ty, src, &mut out[i * cols..(i + 1) * cols])?;
+        }
+    }
+    Ok(())
 }
 
 fn canon_repack_bytes(w: &QuantWeight) -> usize {
@@ -819,7 +862,7 @@ fn alloc_b(s: &Arc<CudaStream>, n: usize) -> Result<CudaSlice<u8>> {
 
 impl Dsv4Backend {
     pub fn load(path: impl AsRef<std::path::Path>, opts: DsLoadOpts) -> Result<Self> {
-        let g = Gguf::open(path.as_ref())?;
+        let g = Arc::new(Gguf::open(path.as_ref())?);
         let mut cfg = DsConfig::from_gguf(&g)?;
         // Benchmark-only knobs: run the first N layers of a model that does not fit the test GPUs, and cap the Engram
         // rows uploaded per GPU (rows outside the cap read as zeros). Never set in production.
@@ -973,15 +1016,49 @@ impl Dsv4Backend {
                     n_ff_shared,
                 });
             }
-            let engram = if cfg.engram.is_some() {
-                let t = g.tensor("per_layer_token_embd.weight")?;
+            let engram = if let Some(ec) = &cfg.engram {
+                let tensor_name = "per_layer_token_embd.weight";
+                let t = g.tensor(tensor_name)?;
+                ensure!(t.dims.len() >= 2, "{tensor_name}: expected at least 2 dims, got {:?}", t.dims);
+                let cols = t.dims[0] as usize;
+                ensure!(
+                    cols == ec.head_dim,
+                    "deepseek41: {tensor_name} width {cols} != engram head_dim {}",
+                    ec.head_dim
+                );
                 let rb = t.ty.bytes_for(t.dims[0]);
                 let (lo, mut hi) = ((gi * per_r).min(e_rows_total), ((gi + 1) * per_r).min(e_rows_total));
                 if let Some(cap) = engram_cap {
                     hi = hi.min(lo + cap);
                 }
                 let raw = g.tensor_bytes(t)?;
-                Some(EngramShard { bytes: upload_padded(&s, &raw[lo * rb..hi * rb])?, ty: t.ty, lo, hi })
+                ensure!(raw.len() >= hi.saturating_mul(rb), "{tensor_name}: byte size {} < {}", raw.len(), hi * rb);
+                let shard_bytes = (hi.saturating_sub(lo)).saturating_mul(rb) as u64;
+                let free_vram = s.context().mem_get_info().map(|(f, _)| f as u64).unwrap_or(0);
+                let override_env = std::env::var("TLLM_DSV4_ENGRAM_HOST").ok();
+                if engram_use_host(shard_bytes, free_vram, override_env.as_deref()) {
+                    tracing::info!(
+                        rank = gi,
+                        rows = hi.saturating_sub(lo),
+                        lo,
+                        hi,
+                        shard_mib = format_args!("{:.1}", shard_bytes as f64 / (1u64 << 20) as f64),
+                        free_mib = format_args!("{:.1}", free_vram as f64 / (1u64 << 20) as f64),
+                        ty = ?t.ty,
+                        "deepseek41: keeping Engram shard on host mmap (zero-VRAM gather)"
+                    );
+                    Some(EngramShard::Host {
+                        gguf: Arc::clone(&g),
+                        tensor_name: tensor_name.to_string(),
+                        ty: t.ty,
+                        cols,
+                        row_bytes: rb,
+                        lo,
+                        hi,
+                    })
+                } else {
+                    Some(EngramShard::Gpu { bytes: upload_padded(&s, &raw[lo * rb..hi * rb])?, ty: t.ty, lo, hi })
+                }
             } else {
                 None
             };
@@ -1612,29 +1689,45 @@ impl Ctx<'_> {
         let sh = self.d.engram.as_ref().context("no Engram shard")?;
         let rows = self.h.rows;
         let nc = ec.n_cols();
-        let (ids_host, keep): (Vec<u32>, Vec<u32>) = self.h.eng_rows[e]
-            .iter()
-            .map(|&r| {
-                let r = r as usize;
-                if r >= sh.lo && r < sh.hi {
-                    ((r - sh.lo) as u32, 1u32)
-                } else {
-                    (0, 0)
+        match sh {
+            EngramShard::Gpu { bytes, ty, lo, hi } => {
+                let (ids_host, keep): (Vec<u32>, Vec<u32>) = self.h.eng_rows[e]
+                    .iter()
+                    .map(|&r| {
+                        let r = r as usize;
+                        if r >= *lo && r < *hi {
+                            ((r - *lo) as u32, 1u32)
+                        } else {
+                            (0, 0)
+                        }
+                    })
+                    .unzip();
+                self.s().memcpy_htod(&ids_host, &mut sc.e_ids.slice_mut(0..rows * nc))?;
+                self.s().memcpy_htod(&keep, &mut sc.e_keep.slice_mut(0..rows * nc))?;
+                if *hi <= *lo {
+                    self.s().memset_zeros(emb)?;
+                    return Ok(());
                 }
-            })
-            .unzip();
-        self.s().memcpy_htod(&ids_host, &mut sc.e_ids.slice_mut(0..rows * nc))?;
-        self.s().memcpy_htod(&keep, &mut sc.e_keep.slice_mut(0..rows * nc))?;
-        if sh.hi <= sh.lo {
-            self.s().memset_zeros(emb)?;
-            return Ok(());
+                self.k.embed_gather_gguf(emb, bytes, &sc.e_ids, ec.head_dim as u32, (rows * nc) as u32, *ty)?;
+                let dim = ec.head_dim as u32;
+                let mut lb = self.s().launch_builder(&self.d.lk.mask_rows);
+                lb.arg(emb).arg(&sc.e_keep).arg(&dim);
+                // SAFETY: `emb` holds `rows * n_cols` rows of `head_dim`; `keep` one flag per row.
+                unsafe { lb.launch(cfg1((dim.div_ceil(256), (rows * nc) as u32), 256)) }?;
+            }
+            EngramShard::Host { gguf, tensor_name, ty, cols, row_bytes, lo, hi } => {
+                ensure!(*cols == ec.head_dim, "deepseek41: Engram head_dim mismatch ({cols} != {})", ec.head_dim);
+                if *hi <= *lo {
+                    self.s().memset_zeros(emb)?;
+                    return Ok(());
+                }
+                let t = gguf.tensor(tensor_name)?;
+                let raw = gguf.tensor_bytes(t)?;
+                let mut host_emb = vec![0.0f32; rows * nc * *cols];
+                gather_engram_host_rows(*ty, raw, &self.h.eng_rows[e], *cols, *row_bytes, *lo, *hi, &mut host_emb)?;
+                self.s().memcpy_htod(&host_emb, &mut emb.slice_mut(0..host_emb.len()))?;
+            }
         }
-        self.k.embed_gather_gguf(emb, &sh.bytes, &sc.e_ids, ec.head_dim as u32, (rows * nc) as u32, sh.ty)?;
-        let dim = ec.head_dim as u32;
-        let mut lb = self.s().launch_builder(&self.d.lk.mask_rows);
-        lb.arg(emb).arg(&sc.e_keep).arg(&dim);
-        // SAFETY: `emb` holds `rows * n_cols` rows of `head_dim`; `keep` one flag per row.
-        unsafe { lb.launch(cfg1((dim.div_ceil(256), (rows * nc) as u32), 256)) }?;
         Ok(())
     }
 
@@ -2688,6 +2781,61 @@ mod tests {
         assert_eq!(c.kv_width(3), 16);
         assert!((c.swiglu_clamp - 1.0).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn engram_host_policy_and_overrides() {
+        let gib = 1u64 << 30;
+        // 103 GiB Engram sharded across 4x 24 GiB -> ~25.75 GiB per rank stays on host.
+        assert!(engram_use_host(26 * gib, 24 * gib, None));
+        // Even when it fits with > 8 GiB headroom, >= free/3 stays on host so experts/KV keep VRAM.
+        assert!(engram_use_host(10 * gib, 30 * gib, None));
+        // Small table with ample headroom stays on GPU.
+        assert!(!engram_use_host(1024, 24 * gib, None));
+        // Below 8 GiB free headroom stays on host even for a small table.
+        assert!(engram_use_host(1024, 8 * gib, None));
+        // Explicit env overrides win over the heuristic.
+        assert!(engram_use_host(1024, 24 * gib, Some("1")));
+        assert!(engram_use_host(1024, 24 * gib, Some(" true ")));
+        assert!(!engram_use_host(26 * gib, 24 * gib, Some("0")));
+        assert!(!engram_use_host(26 * gib, 24 * gib, Some("false")));
+    }
+
+    #[test]
+    fn engram_host_gather_masks_foreign_rows_and_dequants() {
+        // 4 rows x 2 cols of F32 values: row r holds [r + 0.25, r + 0.75]
+        let (rows, cols) = (4usize, 2usize);
+        let rb = GgmlType::F32.bytes_for(cols as u64);
+        let mut raw = Vec::with_capacity(rows * rb);
+        for r in 0..rows {
+            raw.extend_from_slice(&(r as f32 + 0.25).to_le_bytes());
+            raw.extend_from_slice(&(r as f32 + 0.75).to_le_bytes());
+        }
+        let ids = [0u32, 2, 1, 3, 2];
+        let mut out_r0 = vec![-1.0f32; ids.len() * cols];
+        let mut out_r1 = vec![-1.0f32; ids.len() * cols];
+        gather_engram_host_rows(GgmlType::F32, &raw, &ids, cols, rb, 0, 2, &mut out_r0).unwrap();
+        gather_engram_host_rows(GgmlType::F32, &raw, &ids, cols, rb, 2, 4, &mut out_r1).unwrap();
+        assert_eq!(out_r0, vec![0.25, 0.75, 0.0, 0.0, 1.25, 1.75, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out_r1, vec![0.0, 0.0, 2.25, 2.75, 0.0, 0.0, 3.25, 3.75, 2.25, 2.75]);
+        // Summing the two sharded ranks equals the unsharded gather bit-for-bit.
+        let mut full = vec![0.0f32; ids.len() * cols];
+        gather_engram_host_rows(GgmlType::F32, &raw, &ids, cols, rb, 0, 4, &mut full).unwrap();
+        let summed: Vec<f32> = out_r0.iter().zip(&out_r1).map(|(a, b)| a + b).collect();
+        assert_eq!(summed, full);
+        // Empty shard returns all zeros.
+        let mut empty = vec![1.0f32; ids.len() * cols];
+        gather_engram_host_rows(GgmlType::F32, &raw, &ids, cols, rb, 2, 2, &mut empty).unwrap();
+        assert!(empty.iter().all(|&v| v == 0.0));
+        // BF16 dequant path.
+        let bf16_rb = GgmlType::BF16.bytes_for(cols as u64);
+        let mut bf16_raw = Vec::with_capacity(2 * bf16_rb);
+        for v in [1.0f32, -2.5, 3.0, 4.5] {
+            bf16_raw.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+        let mut bf16_out = vec![0.0f32; 2 * cols];
+        gather_engram_host_rows(GgmlType::BF16, &bf16_raw, &[1, 0], cols, bf16_rb, 0, 2, &mut bf16_out).unwrap();
+        assert_eq!(bf16_out, vec![3.0, 4.5, 1.0, -2.5]);
     }
 
     #[test]

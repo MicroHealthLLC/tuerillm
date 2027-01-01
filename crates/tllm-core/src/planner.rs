@@ -649,6 +649,189 @@ mod tests {
     }
 
     #[test]
+    fn frontier_moes_tier_on_constrained_gpus_and_fit_when_large() {
+        // MiniMax-M3: 60 MSA sparse attention layers, 3 dense + 57 MoE (128 experts, top-4 + 1 shared).
+        let minimax = ModelSpec {
+            arch: Arch::MiniMaxM3,
+            kind: ModelKind::Chat,
+            name: "minimax-m3".into(),
+            hidden: 4096,
+            vocab: 200_000,
+            n_heads: 64,
+            max_context: 1_048_576,
+            layers: (0..60)
+                .map(|i| Layer {
+                    mixer: Mixer::Attention {
+                        kv_heads: 8,
+                        head_dim: 128,
+                        window: None,
+                        sparse_topk: Some(2048),
+                        indexer_dim: 128,
+                        shares_kv: false,
+                    },
+                    ffn: if i < 3 { Ffn::Dense } else { Ffn::Moe },
+                })
+                .collect(),
+            moe: Some(MoeSpec { experts: 128, used: 4, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 214 * GIB,
+            routed_expert_bytes: 202 * GIB,
+            host_table_bytes: 0,
+            active_bytes_per_token: 12 * GIB + 202 * GIB * 4 / 128,
+            weight_types: vec!["Q4_K".into()],
+            below_quality_floor: vec![],
+        };
+        let a5000_x4: Vec<_> = (0..4).map(|i| gpu(i, "NVIDIA RTX A5000", 24, (8, 6), 768.0)).collect();
+        let mut inp = input(&minimax, &a5000_x4);
+        inp.context = 32_768;
+        inp.host_memory_bytes = 256 * GIB;
+        let p = plan(&inp).unwrap();
+        assert!(matches!(p.strategy, Strategy::TieredExperts { gpus: 4, .. }), "{:?}", p.strategy);
+
+        // When it fits on a single large GPU -> DataParallel.
+        let big = vec![gpu(0, "BIG-320G", 320, (9, 0), 3000.0)];
+        let mut inp_big = input(&minimax, &big);
+        inp_big.context = 32_768;
+        assert_eq!(plan(&inp_big).unwrap().strategy, Strategy::DataParallel { replicas: 1 });
+
+        // GLM-5: 45 layers (34 KDA + 11 DSA MLA), 3 dense + 42 MoE (288 experts, top-8 + 1 shared).
+        let glm5 = ModelSpec {
+            arch: Arch::Glm5,
+            kind: ModelKind::Chat,
+            name: "glm5-next".into(),
+            hidden: 4096,
+            vocab: 151_552,
+            n_heads: 32,
+            max_context: 1_048_576,
+            layers: (0..45)
+                .map(|i| Layer {
+                    mixer: if (i + 1) % 4 == 0 {
+                        Mixer::Attention {
+                            kv_heads: 1,
+                            head_dim: 288,
+                            window: None,
+                            sparse_topk: Some(2048),
+                            indexer_dim: 128,
+                            shares_kv: false,
+                        }
+                    } else {
+                        Mixer::Linear { state_bytes: 2_539_520 }
+                    },
+                    ffn: if i < 3 { Ffn::Dense } else { Ffn::Moe },
+                })
+                .collect(),
+            moe: Some(MoeSpec { experts: 288, used: 8, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 160 * GIB,
+            routed_expert_bytes: 146 * GIB,
+            host_table_bytes: 0,
+            active_bytes_per_token: 14 * GIB + 146 * GIB * 8 / 288,
+            weight_types: vec!["Q4_K".into()],
+            below_quality_floor: vec![],
+        };
+        let mut inp = input(&glm5, &a5000_x4);
+        inp.context = 32_768;
+        inp.host_memory_bytes = 256 * GIB;
+        let p = plan(&inp).unwrap();
+        assert!(matches!(p.strategy, Strategy::TieredExperts { gpus: 4, .. }), "{:?}", p.strategy);
+        let mut inp_big = input(&glm5, &big);
+        inp_big.context = 32_768;
+        assert_eq!(plan(&inp_big).unwrap().strategy, Strategy::DataParallel { replicas: 1 });
+        // Forced TP works cleanly when fitting across GPUs.
+        let h200_x2 = [gpu(0, "H200", 141, (9, 0), 4800.0), gpu(1, "H200", 141, (9, 0), 4800.0)];
+        let mut inp_tp = input(&glm5, &h200_x2);
+        inp_tp.context = 32_768;
+        inp_tp.parallel = "tp";
+        assert_eq!(plan(&inp_tp).unwrap().strategy, Strategy::TensorParallel { degree: 2 });
+
+        // Hy4-Flash: 42 MLA layers (12 IndexPool + 30 SWA-512), 1 dense + 41 MoE, 63.5B Engram table on host.
+        let hy4 = ModelSpec {
+            arch: Arch::Hy4,
+            kind: ModelKind::Chat,
+            name: "hy_v4_flash".into(),
+            hidden: 4096,
+            vocab: 128_000,
+            n_heads: 64,
+            max_context: 1_048_576,
+            layers: (0..42)
+                .map(|i| Layer {
+                    mixer: Mixer::Attention {
+                        kv_heads: 1,
+                        head_dim: 288,
+                        window: if i < 12 { None } else { Some(512) },
+                        sparse_topk: if i < 12 { Some(2048) } else { None },
+                        indexer_dim: if i < 12 { 128 } else { 0 },
+                        shares_kv: false,
+                    },
+                    ffn: if i == 0 { Ffn::Dense } else { Ffn::Moe },
+                })
+                .collect(),
+            moe: Some(MoeSpec { experts: 512, used: 16, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 140 * GIB,
+            routed_expert_bytes: 70 * GIB,
+            host_table_bytes: 60 * GIB,
+            active_bytes_per_token: 10 * GIB + 70 * GIB * 16 / 512,
+            weight_types: vec!["Q4_K".into()],
+            below_quality_floor: vec![],
+        };
+        let a5000_x2 =
+            vec![gpu(0, "NVIDIA RTX A5000", 24, (8, 6), 768.0), gpu(1, "NVIDIA RTX A5000", 24, (8, 6), 768.0)];
+        let mut inp = input(&hy4, &a5000_x2);
+        inp.context = 32_768;
+        let p = plan(&inp).unwrap();
+        assert!(matches!(p.strategy, Strategy::TieredExperts { gpus: 2, .. }), "{:?}", p.strategy);
+        assert!(p.notes.iter().any(|n| n.contains("host-resident tables")));
+        // With Engram excluded from VRAM (80 GiB VRAM weights), fits on a single 96 GiB card as DataParallel.
+        let g96 = vec![gpu(0, "RTX PRO 6000", 96, (12, 0), 1800.0)];
+        let mut inp_fit = input(&hy4, &g96);
+        inp_fit.context = 32_768;
+        assert_eq!(plan(&inp_fit).unwrap().strategy, Strategy::DataParallel { replicas: 1 });
+    }
+
+    #[test]
+    fn deepseek41_flash_1214_auto_places_on_4x_a5000() {
+        // Live dsc-llmnode3 case: 202.2 GiB total, 103 GiB host-resident Engram table (`per_layer_token_embd.weight`).
+        let dsv41 = ModelSpec {
+            arch: Arch::DeepSeek41,
+            kind: ModelKind::Chat,
+            name: "deepseek-v4.1-flash-1214".into(),
+            hidden: 4096,
+            vocab: 129_280,
+            n_heads: 32,
+            max_context: 131_072,
+            layers: (0..40)
+                .map(|i| Layer {
+                    mixer: Mixer::Attention {
+                        kv_heads: 1,
+                        head_dim: 512,
+                        window: None,
+                        sparse_topk: None,
+                        indexer_dim: 0,
+                        shares_kv: false,
+                    },
+                    ffn: if i < 2 { Ffn::Dense } else { Ffn::Moe },
+                })
+                .collect(),
+            moe: Some(MoeSpec { experts: 256, used: 8, shared: 1 }),
+            final_logit_softcap: None,
+            weight_bytes: 2022 * GIB / 10,
+            routed_expert_bytes: 85 * GIB,
+            host_table_bytes: 103 * GIB,
+            active_bytes_per_token: 142 * GIB / 10 + 85 * GIB * 8 / 256,
+            weight_types: vec!["Q4_K".into()],
+            below_quality_floor: vec![],
+        };
+        let a5000_x4: Vec<_> = (0..4).map(|i| gpu(i, "NVIDIA RTX A5000", 24, (8, 6), 768.0)).collect();
+        let mut inp = input(&dsv41, &a5000_x4);
+        inp.context = 32_768;
+        inp.host_memory_bytes = 224 * GIB;
+        let p = plan(&inp).unwrap();
+        assert!(matches!(p.strategy, Strategy::TieredExperts { gpus: 4, .. }), "{:?}", p.strategy);
+        assert!(p.notes.iter().any(|n| n.contains("host-resident tables")));
+    }
+
+    #[test]
     fn no_gpu() {
         let s = nano();
         assert!(matches!(plan(&input(&s, &[])), Err(PlanError::NoGpu)));

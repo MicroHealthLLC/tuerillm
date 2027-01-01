@@ -70,6 +70,9 @@ pub enum Arch {
     /// Tencent Hy4-Flash (`hy_v4_flash`): MLA with sliding-window/indexer layers, hyper-connections, latent MoE and
     /// an n-gram engram PLE table.
     Hy4,
+    /// MiniMax-M3 (`minimax-m3`, `minimax_m3`, `minimax_m3_flash`): 60-layer MSA sparse-attention MoE
+    /// (3 dense + 57 MoE, 128 routed experts top-4 + 1 shared, 1M context).
+    MiniMaxM3,
     /// Xiaomi MiMo-V2.x (`mimo2`): fused QKV with `head_dim_k != head_dim_v`, per-head attention sinks, a
     /// 5:1 sliding-window (128) to global attention pattern with per-layer KV head counts, an attention
     /// output value scale, a dense first layer and 256-expert top-8 sigmoid-routed MoE layers. See
@@ -126,6 +129,7 @@ impl Arch {
             "deepseek41" | "deepseek4_1" | "deepseek-v4.1" => Arch::DeepSeek41,
             "glm5-next" | "glm5_next" => Arch::Glm5,
             "hy_v4_flash" | "hy-v4-flash" => Arch::Hy4,
+            "minimax-m3" | "minimax_m3" | "minimax_m3_flash" | "minimax-m3-flash" => Arch::MiniMaxM3,
             "mimo2" | "mimo_v2" | "mimov2" | "mimo-v2" => Arch::Mimo2,
             "qwen35" | "qwen35moe" | "qwen3next" => Arch::Qwen35,
             "lfm2" | "lfm2moe" => Arch::Lfm2,
@@ -168,6 +172,7 @@ impl Arch {
             Arch::DeepSeek41 => "deepseek41",
             Arch::Glm5 => "glm5-next",
             Arch::Hy4 => "hy_v4_flash",
+            Arch::MiniMaxM3 => "minimax-m3",
             Arch::Mimo2 => "mimo2",
             Arch::Qwen35 => "qwen35",
             Arch::Lfm2 => "lfm2",
@@ -371,7 +376,12 @@ impl ModelSpec {
         };
         let block_count = u("block_count").unwrap_or(0) as usize;
         let nextn = u("nextn_predict_layers").unwrap_or(0) as usize;
-        let n_layers = if arch == Arch::Qwen4 { block_count.saturating_sub(nextn) } else { block_count };
+        let n_layers = if matches!(arch, Arch::Qwen4 | Arch::Ling | Arch::Glm5 | Arch::Hy4 | Arch::MiniMaxM3) {
+            block_count.saturating_sub(nextn)
+        } else {
+            block_count
+        };
+        let leading_dense = u("leading_dense_block_count").unwrap_or(0) as usize;
         let hidden = u("embedding_length").unwrap_or(0) as u32;
         let n_heads = match g.arch_key("attention.head_count") {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&x| x > 0).unwrap_or(0),
@@ -390,6 +400,10 @@ impl ModelSpec {
         };
         let topk = u("attention.indexer.top_k").map(|v| v as u32);
         let indexer_dim = u("attention.indexer.key_length").unwrap_or(0) as u32;
+        let indexer_types: Vec<bool> = match g.arch_key("attention.indexer.types") {
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_bool().unwrap_or(false)).collect(),
+            _ => vec![],
+        };
         // Gemma 4: sliding layers use a smaller head dim than global layers, and the deepest
         // `shared_kv_layers` reuse earlier layers' KV. See docs/GEMMA4.md.
         let head_dim_swa = u("attention.key_length_swa").unwrap_or(head_dim as u64) as u32;
@@ -455,6 +469,16 @@ impl ModelSpec {
         } else {
             vec![]
         };
+        let glm5_recurrent: Vec<bool> = if arch == Arch::Glm5 {
+            match g.arch_key("attention.recurrent_layers") {
+                Some(Value::Array(a)) if a.len() >= n_layers => {
+                    a.iter().take(n_layers).map(|v| v.as_bool().unwrap_or(false)).collect()
+                }
+                _ => vec![],
+            }
+        } else {
+            vec![]
+        };
         let qwen4_state = {
             let n_k = u("ssm.group_count").unwrap_or(0);
             let n_v = u("ssm.time_step_rank").unwrap_or(0);
@@ -500,12 +524,15 @@ impl ModelSpec {
         for i in 0..if dory_virtual.is_some() { 0 } else { n_layers } {
             let is_swa = if !swa_pattern.is_empty() {
                 swa_pattern.get(i).copied().unwrap_or(false)
+            } else if arch == Arch::Hy4 && !indexer_types.is_empty() {
+                window.is_some() && !indexer_types.get(i).copied().unwrap_or(false)
             } else if arch == Arch::Gemma {
                 // Gemma 2 alternates sliding/global (even = sliding, odd = global); Gemma 3 is 5:1.
                 window.is_some() && (i % 2 == 0)
             } else {
                 window.is_some()
             };
+            let kv_h = kv_heads.get(i).copied().unwrap_or(0);
             // Nemotron-H: one block per layer. `head_count_kv == 0` marks a non-attention block: a Mamba-2
             // SSM (`feed_forward_length == 0`, fixed state) or an FFN/MoE block (no state, no KV).
             let nemotron_h = arch == Arch::NemotronH;
@@ -514,18 +541,30 @@ impl ModelSpec {
             // Qwen4: 3:1 Gated DeltaNet : QSA sparse attention, per `attention.recurrent_layers`.
             let qwen4_linear = arch == Arch::Qwen4 && qwen4_recurrent.get(i).copied().unwrap_or(false);
             // LFM2: `head_count_kv == 0` marks a gated short-conv layer.
-            let lfm2_conv = arch == Arch::Lfm2 && kv_heads[i] == 0;
+            let lfm2_conv = arch == Arch::Lfm2 && kv_h == 0;
+            // Kimi-Delta-Attention: Ling (`head_count_kv == 0`) and GLM-5 (`recurrent_layers` or `head_count_kv == 0`).
+            let kda_linear = match arch {
+                Arch::Ling => kv_h == 0,
+                Arch::Glm5 => {
+                    if !glm5_recurrent.is_empty() {
+                        glm5_recurrent.get(i).copied().unwrap_or(false)
+                    } else {
+                        kv_h == 0
+                    }
+                }
+                _ => false,
+            };
             let mixer = if qwen35_linear {
                 Mixer::Linear { state_bytes: qwen35_state }
             } else if qwen4_linear {
                 Mixer::Linear { state_bytes: qwen4_state }
             } else if lfm2_conv {
                 Mixer::Linear { state_bytes: lfm2_state }
-            } else if nemotron_h && kv_heads[i] == 0 {
+            } else if nemotron_h && kv_h == 0 {
                 Mixer::Linear { state_bytes: if ff[i] == 0 { mamba_state } else { 0 } }
-            } else if arch == Arch::NemoChonk && kv_heads[i] == 0 {
+            } else if arch == Arch::NemoChonk && kv_h == 0 {
                 Mixer::Linear { state_bytes: linear_state }
-            } else if arch == Arch::Ling && kv_heads[i] == 0 {
+            } else if kda_linear {
                 // Kimi-Delta-Attention: per-head `[dk, dv]` f32 state plus the q/k/v causal-conv windows.
                 let kd = u("kda.head_dim").unwrap_or(128);
                 let ks = u("ssm.conv_kernel").unwrap_or(4).saturating_sub(1);
@@ -540,27 +579,37 @@ impl ModelSpec {
                     indexer_dim: 0,
                     shares_kv: false,
                 }
-            } else if arch == Arch::Ling {
-                // Absorbed MLA: one `[latent | rope]` row (576 values) per token shared by all heads.
+            } else if matches!(arch, Arch::Ling | Arch::Glm5 | Arch::Hy4) {
+                // Absorbed MLA: one `[latent | rope]` row (e.g. 576 values) per token shared by all heads.
                 let row = u("attention.kv_lora_rank").unwrap_or(512) + u("rope.dimension_count").unwrap_or(64);
+                let hy4_swa = arch == Arch::Hy4 && is_swa;
+                let has_idx = !hy4_swa
+                    && if !indexer_types.is_empty() {
+                        indexer_types.get(i).copied().unwrap_or(false)
+                    } else {
+                        topk.is_some() || indexer_dim > 0
+                    };
                 Mixer::Attention {
                     kv_heads: 1,
                     head_dim: (row / 2) as u32,
-                    window: None,
-                    sparse_topk: None,
-                    indexer_dim: 0,
+                    window: if is_swa { window } else { None },
+                    sparse_topk: if has_idx { topk } else { None },
+                    indexer_dim: if has_idx { indexer_dim } else { 0 },
                     shares_kv: false,
                 }
             } else {
+                let minimax_idx = arch == Arch::MiniMaxM3
+                    && if !indexer_types.is_empty() {
+                        indexer_types.get(i).copied().unwrap_or(false)
+                    } else {
+                        topk.is_some() || indexer_dim > 0
+                    };
                 Mixer::Attention {
-                    kv_heads: kv_heads[i]
-                        .max(n_heads as u64)
-                        .min(if kv_heads[i] > 0 { kv_heads[i] } else { n_heads as u64 })
-                        .max(1) as u32,
+                    kv_heads: kv_h.max(n_heads as u64).min(if kv_h > 0 { kv_h } else { n_heads as u64 }).max(1) as u32,
                     head_dim: if arch == Arch::Gemma4 && is_swa { head_dim_swa } else { head_dim },
                     window: if is_swa { window } else { None },
-                    sparse_topk: if matches!(arch, Arch::NemoChonk | Arch::Qwen4) { topk } else { None },
-                    indexer_dim: if arch == Arch::NemoChonk {
+                    sparse_topk: if matches!(arch, Arch::NemoChonk | Arch::Qwen4) || minimax_idx { topk } else { None },
+                    indexer_dim: if arch == Arch::NemoChonk || minimax_idx {
                         indexer_dim
                     } else if arch == Arch::Qwen4 {
                         qwen4_idx_bytes
@@ -570,8 +619,10 @@ impl ModelSpec {
                     shares_kv: arch == Arch::Gemma4 && i >= own_kv_layers,
                 }
             };
-            let ffn = if nemotron_h && (kv_heads[i] != 0 || ff[i] == 0) {
+            let ffn = if nemotron_h && (kv_h != 0 || ff[i] == 0) {
                 Ffn::None
+            } else if i < leading_dense {
+                Ffn::Dense
             } else if expert_ff[i] > 0 && experts > 0 {
                 Ffn::Moe
             } else if ff[i] > 0 {
@@ -594,6 +645,7 @@ impl ModelSpec {
 
         let has_output_weight = g.has_tensor("output.weight");
         let embd_on_host = matches!(arch, Arch::Qwen4 | Arch::Qwen35) && has_output_weight;
+        let engram_on_host = matches!(arch, Arch::Qwen4 | Arch::Hy4 | Arch::DeepSeek41);
         let mut weight_bytes = 0u64;
         let mut routed = 0u64;
         let mut host_table = 0u64;
@@ -605,7 +657,7 @@ impl ModelSpec {
             weight_bytes += b;
             if t.name.contains("_exps") {
                 routed += b;
-            } else if (arch == Arch::Qwen4 && t.name == "per_layer_token_embd.weight")
+            } else if (engram_on_host && t.name == "per_layer_token_embd.weight")
                 || (embd_on_host && t.name == "token_embd.weight")
             {
                 host_table += b;
@@ -1232,5 +1284,270 @@ mod tests {
         assert_eq!(s.n_attention_layers(), 1);
         assert!(matches!(s.layers[0].mixer, Mixer::Linear { state_bytes } if state_bytes == 2 * 2048 * 4));
         assert!(matches!(s.layers[2].mixer, Mixer::Attention { kv_heads: 8, .. }));
+    }
+
+    #[test]
+    fn minimax_m3_detection_msa_indexer_and_moe() {
+        for n in ["minimax-m3", "minimax_m3", "minimax_m3_flash", "minimax-m3-flash"] {
+            assert_eq!(Arch::from_name(n), Arch::MiniMaxM3, "{n}");
+        }
+        assert_eq!(Arch::MiniMaxM3.name(), "minimax-m3");
+        assert!(!Arch::MiniMaxM3.uses_universal_backend());
+        let a = "minimax-m3";
+        let n_layers = 60usize;
+        let idx_types: Vec<Value> = (0..n_layers).map(|_| Value::Bool(true)).collect();
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(n_layers as u32))
+                .kv(&format!("{a}.context_length"), Value::U32(1_048_576))
+                .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(64))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::U32(8))
+                .kv(&format!("{a}.attention.key_length"), Value::U32(128))
+                .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
+                .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+                .kv(&format!("{a}.attention.indexer.types"), Value::Array(idx_types))
+                .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(16384))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(2048))
+                .kv(&format!("{a}.expert_count"), Value::U32(128))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(4))
+                .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[64, 64], GgmlType::BF16, vec![0; 64 * 64 * 2])
+                .tensor(
+                    "blk.3.ffn_gate_exps.weight",
+                    &[64, 64, 128],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(64 * 64 * 128)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::MiniMaxM3);
+        assert!(s.supported());
+        assert_eq!(s.max_context, 1_048_576);
+        assert_eq!(s.layers.len(), 60);
+        assert_eq!(s.n_attention_layers(), 60);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Dense).count(), 3);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Moe).count(), 57);
+        assert!(matches!(s.layers[0].mixer, Mixer::Attention { sparse_topk: Some(2048), indexer_dim: 128, .. }));
+        let moe = s.moe.as_ref().unwrap();
+        assert_eq!((moe.experts, moe.used, moe.shared), (128, 4, 1));
+        assert!(s.routed_expert_bytes > 0);
+        // 60 MSA layers: K+V (2*8*128*2 = 4096) + 128B fp8 indexer key per token.
+        assert_eq!(s.kv_bytes_per_token(2), 60 * (2 * 8 * 128 * 2 + 128));
+    }
+
+    #[test]
+    fn glm5_detection_kda_dsa_mla_and_mtp() {
+        for n in ["glm5-next", "glm5_next"] {
+            assert_eq!(Arch::from_name(n), Arch::Glm5, "{n}");
+        }
+        assert_eq!(Arch::Glm5.name(), "glm5-next");
+        let a = "glm5-next";
+        let n_layers = 45usize;
+        let n_blocks = n_layers + 1; // +1 MTP/nextn block
+        let kv_per_layer: Vec<Value> =
+            (0..n_blocks).map(|i| Value::U32(if i < n_layers && (i + 1) % 4 == 0 { 1 } else { 0 })).collect();
+        // 45 / 4 = 11 DSA sparse MLA layers (indices 3, 7, ..., 43), 34 KDA linear layers.
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(n_blocks as u32))
+                .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+                .kv(&format!("{a}.context_length"), Value::U32(1_048_576))
+                .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(32))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::Array(kv_per_layer))
+                .kv(&format!("{a}.attention.kv_lora_rank"), Value::U32(512))
+                .kv(&format!("{a}.rope.dimension_count"), Value::U32(64))
+                .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
+                .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+                .kv(&format!("{a}.kda.head_dim"), Value::U32(128))
+                .kv(&format!("{a}.ssm.conv_kernel"), Value::U32(4))
+                .kv(&format!("{a}.leading_dense_block_count"), Value::U32(3))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(12288))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(1536))
+                .kv(&format!("{a}.expert_count"), Value::U32(288))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[64, 64], GgmlType::BF16, vec![0; 64 * 64 * 2])
+                .tensor(
+                    "blk.3.ffn_gate_exps.weight",
+                    &[64, 64, 288],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(64 * 64 * 288)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::Glm5);
+        assert!(s.supported());
+        assert_eq!(s.layers.len(), 45, "MTP/nextn block excluded");
+        assert_eq!(s.n_attention_layers(), 11);
+        assert_eq!(s.layers.iter().filter(|l| matches!(l.mixer, Mixer::Linear { .. })).count(), 34);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Dense).count(), 3);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Moe).count(), 42);
+        let want_kda = 32 * 128 * 128 * 4 + 3 * 3 * 32 * 128 * 4;
+        assert!(matches!(s.layers[0].mixer, Mixer::Linear { state_bytes } if state_bytes == want_kda));
+        assert!(matches!(
+            s.layers[3].mixer,
+            Mixer::Attention { kv_heads: 1, head_dim: 288, sparse_topk: Some(2048), indexer_dim: 128, .. }
+        ));
+        // Only the 11 DSA MLA layers grow with context: 11 * (576 * 2B + 128B indexer).
+        assert_eq!(s.kv_bytes_per_token(2), 11 * (576 * 2 + 128));
+        let moe = s.moe.as_ref().unwrap();
+        assert_eq!((moe.experts, moe.used, moe.shared), (288, 8, 1));
+        assert!(s.routed_expert_bytes > 0);
+    }
+
+    #[test]
+    fn hy4_detection_mla_swa_indexpool_and_engram_host_table() {
+        for n in ["hy_v4_flash", "hy-v4-flash"] {
+            assert_eq!(Arch::from_name(n), Arch::Hy4, "{n}");
+        }
+        assert_eq!(Arch::Hy4.name(), "hy_v4_flash");
+        let a = "hy_v4_flash";
+        let n_layers = 42usize;
+        // 12 IndexPool (global sparse) + 30 SWA-512 layers.
+        let swa: Vec<Value> = (0..n_layers).map(|i| Value::Bool(i >= 12)).collect();
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(n_layers as u32))
+                .kv(&format!("{a}.context_length"), Value::U32(1_048_576))
+                .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(64))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::U32(1))
+                .kv(&format!("{a}.attention.kv_lora_rank"), Value::U32(512))
+                .kv(&format!("{a}.rope.dimension_count"), Value::U32(64))
+                .kv(&format!("{a}.attention.sliding_window"), Value::U32(512))
+                .kv(&format!("{a}.attention.sliding_window_pattern"), Value::Array(swa))
+                .kv(&format!("{a}.attention.indexer.top_k"), Value::U32(2048))
+                .kv(&format!("{a}.attention.indexer.key_length"), Value::U32(128))
+                .kv(&format!("{a}.leading_dense_block_count"), Value::U32(1))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(12288))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(1024))
+                .kv(&format!("{a}.expert_count"), Value::U32(512))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(16))
+                .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[64, 64], GgmlType::BF16, vec![0; 64 * 64 * 2])
+                .tensor("per_layer_token_embd.weight", &[128, 2048], GgmlType::BF16, vec![0; 128 * 2048 * 2])
+                .tensor(
+                    "blk.1.ffn_gate_exps.weight",
+                    &[64, 64, 512],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(64 * 64 * 512)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::Hy4);
+        assert!(s.supported());
+        assert_eq!(s.layers.len(), 42);
+        assert_eq!(s.n_attention_layers(), 42);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Dense).count(), 1);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Moe).count(), 41);
+        assert!(matches!(
+            s.layers[0].mixer,
+            Mixer::Attention {
+                kv_heads: 1,
+                head_dim: 288,
+                window: None,
+                sparse_topk: Some(2048),
+                indexer_dim: 128,
+                ..
+            }
+        ));
+        assert!(matches!(
+            s.layers[12].mixer,
+            Mixer::Attention { kv_heads: 1, head_dim: 288, window: Some(512), sparse_topk: None, indexer_dim: 0, .. }
+        ));
+        // Only the 12 IndexPool layers grow with context; 30 SWA-512 layers cap at 512 tokens.
+        assert_eq!(s.kv_bytes_per_token(2), 12 * (576 * 2 + 128));
+        assert_eq!(s.seq_cache_bytes(1024, 2), 12 * 1024 * (576 * 2 + 128) + 30 * 512 * (576 * 2));
+        // Engram N-gram table stays on host.
+        assert_eq!(s.host_table_bytes, (128 * 2048 * 2) as u64);
+        let moe = s.moe.as_ref().unwrap();
+        assert_eq!((moe.experts, moe.used, moe.shared), (512, 16, 1));
+        assert!(s.routed_expert_bytes > 0);
+    }
+
+    #[test]
+    fn ling_33_flash_hybrid_layers_and_nextn() {
+        assert_eq!(Arch::from_name("bailingmoe3"), Arch::Ling);
+        assert_eq!(Arch::from_name("bailing_moe_v3"), Arch::Ling);
+        let a = "bailingmoe3";
+        let n_layers = 72usize;
+        // +1 nextn head; 63 KDA + 9 CSA (every 8th layer: 7, 15, ..., 71).
+        let n_blocks = n_layers + 1;
+        let kv_per_layer: Vec<Value> =
+            (0..n_blocks).map(|i| Value::U32(if i < n_layers && (i + 1) % 8 == 0 { 1 } else { 0 })).collect();
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(n_blocks as u32))
+                .kv(&format!("{a}.nextn_predict_layers"), Value::U32(1))
+                .kv(&format!("{a}.embedding_length"), Value::U32(4096))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(32))
+                .kv(&format!("{a}.attention.head_count_kv"), Value::Array(kv_per_layer))
+                .kv(&format!("{a}.attention.kv_lora_rank"), Value::U32(512))
+                .kv(&format!("{a}.rope.dimension_count"), Value::U32(64))
+                .kv(&format!("{a}.kda.head_dim"), Value::U32(128))
+                .kv(&format!("{a}.ssm.conv_kernel"), Value::U32(4))
+                .kv(&format!("{a}.leading_dense_block_count"), Value::U32(1))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(12288))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(1536))
+                .kv(&format!("{a}.expert_count"), Value::U32(512))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.expert_shared_count"), Value::U32(1))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[64, 64], GgmlType::BF16, vec![0; 64 * 64 * 2])
+                .tensor(
+                    "blk.1.ffn_gate_exps.weight",
+                    &[64, 64, 512],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(64 * 64 * 512)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::Ling);
+        assert_eq!(s.layers.len(), 72, "nextn block excluded");
+        assert_eq!(s.n_attention_layers(), 9);
+        assert_eq!(s.layers.iter().filter(|l| matches!(l.mixer, Mixer::Linear { .. })).count(), 63);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Dense).count(), 1);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Moe).count(), 71);
+        let moe = s.moe.as_ref().unwrap();
+        assert_eq!((moe.experts, moe.used, moe.shared), (512, 8, 1));
+        assert!(s.routed_expert_bytes > 0);
+    }
+
+    #[test]
+    fn deepseek41_engram_table_counts_as_host_table() {
+        let a = "deepseek41";
+        let s = spec_from(
+            Builder::new()
+                .kv("general.architecture", Value::String(a.into()))
+                .kv(&format!("{a}.block_count"), Value::U32(4))
+                .kv(&format!("{a}.embedding_length"), Value::U32(256))
+                .kv(&format!("{a}.attention.head_count"), Value::U32(16))
+                .kv(&format!("{a}.attention.key_length"), Value::U32(512))
+                .kv(&format!("{a}.leading_dense_block_count"), Value::U32(1))
+                .kv(&format!("{a}.feed_forward_length"), Value::U32(1024))
+                .kv(&format!("{a}.expert_feed_forward_length"), Value::U32(512))
+                .kv(&format!("{a}.expert_count"), Value::U32(256))
+                .kv(&format!("{a}.expert_used_count"), Value::U32(8))
+                .kv(&format!("{a}.vocab_size"), Value::U32(64))
+                .tensor("token_embd.weight", &[256, 64], GgmlType::BF16, vec![0; 256 * 64 * 2])
+                .tensor("per_layer_token_embd.weight", &[256, 2048], GgmlType::BF16, vec![0; 256 * 2048 * 2])
+                .tensor(
+                    "blk.1.ffn_gate_exps.weight",
+                    &[256, 512, 256],
+                    GgmlType::Q4K,
+                    vec![0; GgmlType::Q4K.bytes_for(256 * 512 * 256)],
+                ),
+        );
+        assert_eq!(s.arch, Arch::DeepSeek41);
+        assert_eq!(s.host_table_bytes, (256 * 2048 * 2) as u64);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Dense).count(), 1);
+        assert_eq!(s.layers.iter().filter(|l| l.ffn == Ffn::Moe).count(), 3);
+        assert!(s.routed_expert_bytes > 0);
     }
 }

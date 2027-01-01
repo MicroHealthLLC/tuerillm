@@ -1807,7 +1807,7 @@ impl LingBackend {
             && c.n_ff_exp.is_multiple_of(256)
             && [gate.ty, up.ty, down.ty]
                 .iter()
-                .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
+                .all(|&t| crate::w4_marlin::W4MarlinKernels::supports_i8_moe(t, c.hidden))
     }
 
     /// Run a tiered MoE layer via [`UnifiedMoeLayer::run_waves`]: `M=1` uses zero-sort `launch_m1`,
