@@ -178,7 +178,7 @@ impl Family {
             "inkling2" | "inkling2_loop" => Self::Inkling2,
             "nemotron_h" | "nemotron_h_moe" => Self::NemotronH,
             "dory2" => Self::Dory2,
-            "qwen4exp" => Self::Qwen4,
+            "qwen4exp" | "agnes_moe" | "agnes_pro" => Self::Qwen4,
             "deepseek41" => Self::DeepSeek41,
             "mimo2" => Self::Mimo2,
             "nemochonk" => Self::NemoChonk,
@@ -224,6 +224,8 @@ pub fn is_supported_architecture(arch: &str) -> bool {
             | "nemotron_h_moe"
             | "dory2"
             | "qwen4exp"
+            | "agnes_moe"
+            | "agnes_pro"
             | "deepseek41"
             | "mimo2"
             | "nemochonk"
@@ -713,8 +715,8 @@ impl DesktopModelConfig {
         // `norm_w` is chosen per architecture in llama.cpp's graph builders.
         let moe_norm_weights = match arch_str {
             "qwen2moe" => false,
-            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "mimo2" | "bailingmoe3" | "inkling2"
-            | "inkling2_loop" => true,
+            "lfm2moe" | "qwen3moe" | "qwen35moe" | "qwen3next" | "qwen4exp" | "agnes_moe" | "agnes_pro" | "mimo2"
+            | "bailingmoe3" | "inkling2" | "inkling2_loop" => true,
             _ => b("expert_weights_norm").unwrap_or(true),
         };
         let expert_weights_scale = f("expert_weights_scale")
@@ -839,7 +841,7 @@ impl DesktopModelConfig {
             }
             anyhow::bail!(
                 "unsupported Desktop Mode GGUF architecture '{}' (rejected by tllm_wgpu::config::is_supported_architecture). \
-                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, deepseek41, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4, minimax-m3, glm5-next, hy_v4_flash.",
+                 Supported architectures: llama, mistral, qwen2, qwen3, qwen2moe, qwen3moe, lfm2, lfm2moe, qwen35, qwen35moe, qwen3next, qwen4exp, agnes_moe, agnes_pro, deepseek41, muse-glimmer, ricursive, inkling2, inkling2_loop, nemotron_h, nemotron_h_moe, dory2, mimo2, nemochonk, bailingmoe3, gemma4, minimax-m3, glm5-next, hy_v4_flash.",
                 self.arch_raw
             );
         }

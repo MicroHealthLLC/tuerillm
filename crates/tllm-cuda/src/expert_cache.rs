@@ -204,6 +204,92 @@ impl PackedExpertHost {
     }
 }
 
+/// Lightweight non-timing CUDA event for GPU-only async H2D/compute slot synchronization.
+struct SlotEvent {
+    ev: cu::CUevent,
+    ctx: Arc<CudaContext>,
+}
+
+// SAFETY: `CUevent` handles are opaque CUDA driver objects safe to send/sync across threads
+// when guarded by `Mutex<TieredBankState>` and synchronized before destruction.
+unsafe impl Send for SlotEvent {}
+unsafe impl Sync for SlotEvent {}
+
+impl SlotEvent {
+    fn new(ctx: &Arc<CudaContext>) -> Option<Self> {
+        if ctx.bind_to_thread().is_err() {
+            return None;
+        }
+        let mut ev: cu::CUevent = std::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+        let res = unsafe { cu::cuEventCreate(&mut ev, cu::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING as u32) };
+        if res == cu::CUresult::CUDA_SUCCESS && !ev.is_null() {
+            Some(Self { ev, ctx: Arc::clone(ctx) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+        let res = unsafe { cu::cuEventRecord(self.ev, stream.cu_stream()) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("expert_cache: cuEventRecord failed: {res:?}");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn query_ready(&self) -> Result<bool> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+        match unsafe { cu::cuEventQuery(self.ev) } {
+            cu::CUresult::CUDA_SUCCESS => Ok(true),
+            cu::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            other => bail!("expert_cache: cuEventQuery failed: {other:?}"),
+        }
+    }
+
+    #[inline]
+    fn wait_on(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+        let res = unsafe { cu::cuStreamWaitEvent(stream.cu_stream(), self.ev, 0) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("expert_cache: cuStreamWaitEvent failed: {res:?}");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sync(&self) -> Result<()> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+        let res = unsafe { cu::cuEventSynchronize(self.ev) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("expert_cache: cuEventSynchronize failed: {res:?}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SlotEvent {
+    fn drop(&mut self) {
+        if !self.ev.is_null() {
+            let _ = self.ctx.bind_to_thread();
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver event lifecycle
+            unsafe {
+                let _ = cu::cuEventDestroy_v2(self.ev);
+            }
+            self.ev = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Count how many cache slots currently hold an expert present in `active_experts`.
+#[inline]
+fn count_resident_in_batch(slot_to_exp: &[Option<usize>], active_experts: &[usize]) -> usize {
+    slot_to_exp.iter().flatten().filter(|e| active_experts.contains(e)).count()
+}
+
 struct TieredBankState {
     lru: LruSlotTable,
     prefetch_stream: Arc<CudaStream>,
@@ -213,6 +299,96 @@ struct TieredBankState {
     gate_slots: Vec<QuantWeight>,
     up_slots: Vec<QuantWeight>,
     down_slots: Vec<QuantWeight>,
+    /// Per-slot event recorded on `prefetch_stream` after that slot's H2D copies are queued.
+    h2d_events: Vec<Option<SlotEvent>>,
+    /// True while `h2d_events[slot]` may still be uncompleted on `prefetch_stream`.
+    h2d_inflight: Vec<bool>,
+    /// Per-slot event recorded on the compute stream after kernels reading that slot are launched.
+    use_events: Vec<Option<SlotEvent>>,
+    /// True while `use_events[slot]` may still be uncompleted on the compute stream.
+    use_inflight: Vec<bool>,
+}
+
+impl TieredBankState {
+    /// Queue H2D transfers for `exp` into `slot` on `prefetch_stream` without stalling the host
+    /// in the common case:
+    /// - If `slot` has an uncompleted H2D event, polls `cuEventQuery` and waits only on that
+    ///   specific slot's event if it is still in flight (never re-recording an active event).
+    /// - If `slot` has an uncompleted compute-read event, polls `cuEventQuery` and inserts a
+    ///   GPU-only `cuStreamWaitEvent(prefetch_stream, use_ev)` if still active (preventing WAR
+    ///   overwrite with zero host stall).
+    /// - Records `h2d_events[slot]` on `prefetch_stream` instead of calling `synchronize()`.
+    fn stage_slot(&mut self, slot: usize, exp: usize) -> Result<()> {
+        if self.h2d_inflight[slot] {
+            if let Some(ev) = &self.h2d_events[slot] {
+                if !ev.query_ready()? {
+                    ev.sync()?;
+                }
+            } else {
+                self.prefetch_stream.synchronize()?;
+            }
+            self.h2d_inflight[slot] = false;
+        }
+        if self.use_inflight[slot] {
+            if let Some(use_ev) = &self.use_events[slot] {
+                if use_ev.query_ready()? {
+                    self.use_inflight[slot] = false;
+                } else {
+                    use_ev.wait_on(&self.prefetch_stream)?;
+                }
+            } else {
+                self.use_inflight[slot] = false;
+            }
+        }
+        if let Some(gh) = self.gate_host.as_ref() {
+            self.prefetch_stream.memcpy_htod(gh.expert_bytes(exp), &mut self.gate_slots[slot].bytes)?;
+        }
+        self.prefetch_stream.memcpy_htod(self.up_host.expert_bytes(exp), &mut self.up_slots[slot].bytes)?;
+        self.prefetch_stream.memcpy_htod(self.down_host.expert_bytes(exp), &mut self.down_slots[slot].bytes)?;
+        if let Some(ev) = &self.h2d_events[slot] {
+            ev.record(&self.prefetch_stream)?;
+            self.h2d_inflight[slot] = true;
+        } else {
+            self.prefetch_stream.synchronize()?;
+            self.h2d_inflight[slot] = false;
+        }
+        Ok(())
+    }
+
+    /// Ensure `compute_stream` observes any in-flight H2D into `slot` via GPU-only
+    /// `cuStreamWaitEvent` (zero host stall; skips wait if `cuEventQuery` reports complete).
+    #[inline]
+    fn wait_slot_ready(&mut self, slot: usize, compute_stream: &Arc<CudaStream>) -> Result<()> {
+        if !self.h2d_inflight[slot] {
+            return Ok(());
+        }
+        if let Some(ev) = &self.h2d_events[slot] {
+            if ev.query_ready()? {
+                self.h2d_inflight[slot] = false;
+            } else {
+                ev.wait_on(compute_stream)?;
+            }
+        } else {
+            self.prefetch_stream.synchronize()?;
+            self.h2d_inflight[slot] = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TieredBankState {
+    fn drop(&mut self) {
+        // Drain any in-flight async H2D DMAs and compute reads before freeing pinned host slabs,
+        // VRAM slot buffers, or CUDA events.
+        let _ = self.prefetch_stream.synchronize();
+        for (ev_opt, inflight) in self.use_events.iter().zip(self.use_inflight.iter()) {
+            if *inflight {
+                if let Some(ev) = ev_opt {
+                    let _ = ev.sync();
+                }
+            }
+        }
+    }
 }
 
 /// Device-resident OR Strata-style VRAM + Pinned-Host tiered MoE expert bank for one layer.
@@ -303,6 +479,9 @@ impl ExpertBank {
         lru.hits = 0;
         lru.misses = 0;
 
+        let h2d_events = (0..slots).map(|_| SlotEvent::new(ctx)).collect();
+        let use_events = (0..slots).map(|_| SlotEvent::new(ctx)).collect();
+
         Ok(Self(ExpertBankInner::Tiered(Box::new(Mutex::new(TieredBankState {
             lru,
             prefetch_stream,
@@ -312,33 +491,37 @@ impl ExpertBank {
             gate_slots,
             up_slots,
             down_slots,
+            h2d_events,
+            h2d_inflight: vec![false; slots],
+            use_events,
+            use_inflight: vec![false; slots],
         })))))
     }
 
     /// Asynchronously prefetch `active_experts` onto the GPU over the dedicated H2D DMA stream
     /// ahead of expert compute, hiding PCIe transfer latency behind earlier GPU work.
+    ///
+    /// Never stalls the host on `prefetch_stream.synchronize()`: each staged slot records a
+    /// non-timing `CUevent` waited on the compute stream via `cuStreamWaitEvent` only when that
+    /// slot is actually consumed in [`Self::forward_expert`].
     pub fn prefetch(&self, active_experts: &[usize]) -> Result<()> {
         let ExpertBankInner::Tiered(mtx) = &self.0 else {
             return Ok(());
         };
         let mut st = mtx.lock().unwrap();
-        let TieredBankState { lru, prefetch_stream, gate_host, up_host, down_host, gate_slots, up_slots, down_slots } =
-            &mut *st;
-        let mut any_dma = false;
+        let n_slots = st.lru.slot_to_exp.len();
+        let mut resident_in_batch = count_resident_in_batch(&st.lru.slot_to_exp, active_experts);
         for &exp in active_experts {
-            if lru.is_resident(exp) {
+            if st.lru.is_resident(exp) {
                 continue;
             }
-            let (slot, _) = lru.acquire(exp, active_experts);
-            if let Some(gh) = gate_host.as_ref() {
-                prefetch_stream.memcpy_htod(gh.expert_bytes(exp), &mut gate_slots[slot].bytes)?;
+            // Avoid evicting an expert that this same prefetch batch already placed into a slot.
+            if resident_in_batch >= n_slots {
+                break;
             }
-            prefetch_stream.memcpy_htod(up_host.expert_bytes(exp), &mut up_slots[slot].bytes)?;
-            prefetch_stream.memcpy_htod(down_host.expert_bytes(exp), &mut down_slots[slot].bytes)?;
-            any_dma = true;
-        }
-        if any_dma {
-            prefetch_stream.synchronize()?;
+            let (slot, _) = st.lru.acquire(exp, active_experts);
+            st.stage_slot(slot, exp)?;
+            resident_in_batch += 1;
         }
         Ok(())
     }
@@ -403,27 +586,24 @@ impl ExpertBank {
             ExpertBankInner::Resident { gate, up, down } => exec(gate.as_ref().map(|g| &g[exp]), &up[exp], &down[exp]),
             ExpertBankInner::Tiered(mtx) => {
                 let mut st = mtx.lock().unwrap();
-                let TieredBankState {
-                    lru,
-                    prefetch_stream,
-                    gate_host,
-                    up_host,
-                    down_host,
-                    gate_slots,
-                    up_slots,
-                    down_slots,
-                } = &mut *st;
-                let (slot, hit) = lru.acquire(exp, pinned_step);
+                let (slot, hit) = st.lru.acquire(exp, pinned_step);
                 if !hit {
-                    if let Some(gh) = gate_host.as_ref() {
-                        prefetch_stream.memcpy_htod(gh.expert_bytes(exp), &mut gate_slots[slot].bytes)?;
-                    }
-                    prefetch_stream.memcpy_htod(up_host.expert_bytes(exp), &mut up_slots[slot].bytes)?;
-                    prefetch_stream.memcpy_htod(down_host.expert_bytes(exp), &mut down_slots[slot].bytes)?;
-                    prefetch_stream.synchronize()?;
+                    st.stage_slot(slot, exp)?;
                 }
-                let gw = gate_host.is_some().then(|| &gate_slots[slot]);
-                exec(gw, &up_slots[slot], &down_slots[slot])
+                let compute_stream = k.stream();
+                st.wait_slot_ready(slot, compute_stream)?;
+                let gw = st.gate_host.is_some().then(|| &st.gate_slots[slot]);
+                let res = exec(gw, &st.up_slots[slot], &st.down_slots[slot]);
+                if let Some(use_ev) = &st.use_events[slot] {
+                    let rec = use_ev.record(compute_stream);
+                    if rec.is_ok() {
+                        st.use_inflight[slot] = true;
+                    }
+                    res?;
+                    rec
+                } else {
+                    res
+                }
             }
         }
     }
@@ -458,5 +638,33 @@ mod tests {
         assert!(!lru.is_resident(2));
         assert_eq!(lru.hits, 1);
         assert_eq!(lru.misses, 4);
+    }
+
+    #[test]
+    fn prefetch_batch_count_prevents_self_eviction() {
+        let mut lru = LruSlotTable::new(8, 3);
+        let batch = [2, 3, 4, 5, 6];
+        // Empty cache has 0 experts from `batch`.
+        assert_eq!(count_resident_in_batch(&lru.slot_to_exp, &batch), 0);
+        // Simulate prefetch loop capping at `n_slots`.
+        let n_slots = lru.slot_to_exp.len();
+        let mut resident_in_batch = count_resident_in_batch(&lru.slot_to_exp, &batch);
+        for &exp in &batch {
+            if lru.is_resident(exp) {
+                continue;
+            }
+            if resident_in_batch >= n_slots {
+                break;
+            }
+            let _ = lru.acquire(exp, &batch);
+            resident_in_batch += 1;
+        }
+        assert_eq!(count_resident_in_batch(&lru.slot_to_exp, &batch), 3);
+        assert!(lru.is_resident(2));
+        assert!(lru.is_resident(3));
+        assert!(lru.is_resident(4));
+        assert!(!lru.is_resident(5));
+        assert!(!lru.is_resident(6));
+        assert_eq!(lru.misses, 3);
     }
 }

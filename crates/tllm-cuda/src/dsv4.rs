@@ -1330,7 +1330,10 @@ impl Dsv4Backend {
             }
             let total_i8_need: u64 = layer_i8_need.iter().sum();
             let min_tiered_slots = cfg.n_used.clamp(1, n_local) as u64;
-            let even_slots = std::env::var("TLLM_DSV4_EVEN_SLOTS").is_ok_and(|v| v != "0");
+            // Default ON when not 100% resident: equal per-layer slots cache Zipfian hot experts
+            // in every MoE layer (DSV4.1-Flash IQ1_S 4xA5000: n_slots=83, B=5 11.6 -> 13.0 +12%,
+            // B=32 16.1 -> 24.6 +53%).
+            let even_slots = std::env::var("TLLM_DSV4_EVEN_SLOTS").map_or(true, |v| v != "0");
             if even_slots && total_i8_need > budget {
                 budget = 0;
             }
@@ -2565,8 +2568,6 @@ impl Ctx<'_> {
         let i8m = self.d.i8moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
         let n_pairs = rows * c.n_used;
         let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
-        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
-        self.s().synchronize()?;
         let ids_u32 = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
         let active_eids: Vec<usize> =
             ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
@@ -2576,6 +2577,9 @@ impl Ctx<'_> {
             last_eids.clear();
             return Ok(());
         }
+        // Quantize activations after the route readback sync so `clone_dtoh` waits only on routing
+        // and non-empty ranks overlap Q8 quantization with host LRU planning + async H2D staging.
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
 
         let mut um = unified.borrow_mut();
         *last_eids = cap_local_prefetch_eids(&active_eids, e_lo, e_hi, um.tracker.n_slots());
@@ -2944,9 +2948,7 @@ impl Dsv4Backend {
     /// or when no previous local expert IDs have been recorded yet.
     fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize]) -> Result<()> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| {
-            std::env::var("TLLM_DSV4_PREFETCH").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        });
+        let enabled = *ENABLED.get_or_init(|| std::env::var("TLLM_DSV4_PREFETCH").map_or(true, |v| v != "0"));
         if !enabled || last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
             return Ok(());
         }

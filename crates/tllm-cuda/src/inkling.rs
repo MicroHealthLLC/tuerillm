@@ -3805,70 +3805,120 @@ impl InklingBackend {
         Ok(off)
     }
 
+    fn ink_no_multi() -> bool {
+        static NO_MULTI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *NO_MULTI.get_or_init(|| std::env::var("TLLM_INK_NO_MULTI").is_ok_and(|v| v == "1"))
+    }
+
+    fn is_fast_q8(&self, w: &QuantWeight, n_in: usize) -> bool {
+        w.ty == GgmlType::Q8_0
+            && w.n_in == n_in
+            && w.bytes.len() >= w.n_out * (n_in / 32) * 34
+            && w.bytes.device_ptr(&self.s).0 % 16 == 0
+    }
+
     /// Several projections of the same `n_in` in one launch (decode rows, Q8_0 weights): `jobs` are
-    /// `(weight, input index)` over `inputs`; each distinct input is quantized once. Falls back to one
-    /// GEMV per job when the fast path does not apply.
+    /// `(weight, input index)` over `inputs`; each distinct input is quantized once. When `pre_acts` is
+    /// true, `self.ik.acts[i]` already holds the quantized `ActQ8` representation of `inputs[i]`.
     fn proj_group(
         &self,
         b: &Batch,
         jobs: &[(&QuantWeight, usize)],
         inputs: &[&CudaSlice<f32>],
+        pre_acts: bool,
     ) -> Result<Vec<CudaSlice<f32>>> {
+        if jobs.is_empty() {
+            return Ok(vec![]);
+        }
         let m = b.m;
         let n_in = jobs[0].0.n_in;
-        let fast = |w: &QuantWeight| {
-            w.ty == GgmlType::Q8_0
-                && w.n_in == n_in
-                && w.bytes.len() >= w.n_out * (n_in / 32) * 34
-                && w.bytes.device_ptr(&self.s).0 % 16 == 0
+        let all_fast_q8 = jobs.iter().all(|(w, _)| self.is_fast_q8(w, n_in));
+        let fast = |w: &QuantWeight| self.is_fast_q8(w, n_in) && (all_fast_q8 || w.i8tc.is_none());
+        let wants_act = |w: &QuantWeight| {
+            w.n_in == n_in
+                && (w.i8tc.is_some()
+                    || (w.w4.is_none()
+                        && w.w8.is_none()
+                        && w.cu8.is_none()
+                        && !matches!(w.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)))
         };
+        let can_act = inputs.len() <= 3 && n_in.is_multiple_of(32) && m * (n_in / 32) * 40 <= ACT_CAP;
         let ok = self.ik.multi.is_some()
             && (1..=16).contains(&m)
-            && inputs.len() <= 3
-            && n_in.is_multiple_of(32)
-            && m * (n_in / 32) * 40 <= ACT_CAP
-            && !std::env::var("TLLM_INK_NO_MULTI").is_ok_and(|v| v == "1")
+            && can_act
+            && !Self::ink_no_multi()
             && jobs.iter().filter(|(w, _)| fast(w)).count() >= 2;
         if !ok {
-            if let Some(c) = &self.canon {
-                let i8_count = jobs.iter().filter(|(w, _)| w.i8tc.is_some() && w.n_in == n_in).count();
-                if i8_count >= 2 && inputs.len() <= 3 && n_in.is_multiple_of(32) && m * (n_in / 32) * 40 <= ACT_CAP {
+            if can_act && jobs.iter().any(|(w, _)| wants_act(w)) {
+                if !pre_acts {
                     let mut acts = self.ik.acts.borrow_mut();
                     let mut used = [false; 3];
+                    let nb = (m * n_in / 32) as u32;
                     for (w, i) in jobs {
-                        if w.i8tc.is_some() && w.n_in == n_in && !used[*i] {
+                        if wants_act(w) && !used[*i] {
                             used[*i] = true;
-                            let nb = (m * n_in / 32) as u32;
                             self.k.quantize_act_q8(&mut acts[*i], inputs[*i], nb)?;
                         }
                     }
-                    let mut outs: Vec<Option<CudaSlice<f32>>> = Vec::with_capacity(jobs.len());
+                }
+                let mut outs: Vec<Option<CudaSlice<f32>>> = Vec::with_capacity(jobs.len());
+                {
+                    let acts = self.ik.acts.borrow();
                     for (w, i) in jobs {
-                        if w.i8tc.is_some() && w.n_in == n_in {
+                        if wants_act(w) {
                             let mut o = self.buf(w.n_out)?;
-                            let _ = c.try_matmul(&self.k, w, &mut o, inputs[*i], Some(&acts[*i]), m as u32)?;
+                            self.matmul_w_act(w, &mut o, inputs[*i], Some(&acts[*i]), m)?;
                             outs.push(Some(o));
                         } else {
                             outs.push(None);
                         }
                     }
-                    drop(acts);
-                    return jobs
-                        .iter()
-                        .zip(outs)
-                        .map(|((w, i), o)| match o {
-                            Some(o) => Ok(o),
-                            None => self.proj(b, w, inputs[*i]),
-                        })
-                        .collect();
                 }
+                return jobs
+                    .iter()
+                    .zip(outs)
+                    .map(|((w, i), o)| match o {
+                        Some(o) => Ok(o),
+                        None => self.proj(b, w, inputs[*i]),
+                    })
+                    .collect();
             }
             return jobs.iter().map(|(w, i)| self.proj(b, w, inputs[*i])).collect();
         }
+        let mut used = if pre_acts { [true; 3] } else { [false; 3] };
         let fast_jobs: Vec<(&QuantWeight, usize)> = jobs.iter().filter(|(w, _)| fast(w)).copied().collect();
-        let mut fast_outs = self.proj_multi(b, &fast_jobs, inputs)?.into_iter();
+        let mut fast_outs = self.proj_multi(b, &fast_jobs, inputs, &mut used)?.into_iter();
+        if jobs.iter().any(|(w, _)| !fast(w) && wants_act(w)) {
+            let mut acts = self.ik.acts.borrow_mut();
+            let nb = (m * n_in / 32) as u32;
+            for (w, i) in jobs {
+                if !fast(w) && wants_act(w) && !used[*i] {
+                    used[*i] = true;
+                    self.k.quantize_act_q8(&mut acts[*i], inputs[*i], nb)?;
+                }
+            }
+        }
+        let mut outs: Vec<Option<CudaSlice<f32>>> = Vec::with_capacity(jobs.len());
+        {
+            let acts = self.ik.acts.borrow();
+            for (w, i) in jobs {
+                if fast(w) {
+                    outs.push(Some(fast_outs.next().unwrap()));
+                } else if wants_act(w) {
+                    let mut o = self.buf(w.n_out)?;
+                    self.matmul_w_act(w, &mut o, inputs[*i], Some(&acts[*i]), m)?;
+                    outs.push(Some(o));
+                } else {
+                    outs.push(None);
+                }
+            }
+        }
         jobs.iter()
-            .map(|(w, i)| if fast(w) { Ok(fast_outs.next().unwrap()) } else { self.proj(b, w, inputs[*i]) })
+            .zip(outs)
+            .map(|((w, i), o)| match o {
+                Some(o) => Ok(o),
+                None => self.proj(b, w, inputs[*i]),
+            })
             .collect()
     }
 
@@ -3877,11 +3927,11 @@ impl InklingBackend {
         b: &Batch,
         jobs: &[(&QuantWeight, usize)],
         inputs: &[&CudaSlice<f32>],
+        used: &mut [bool; 3],
     ) -> Result<Vec<CudaSlice<f32>>> {
         let m = b.m;
         let n_in = jobs[0].0.n_in;
         let mut acts = self.ik.acts.borrow_mut();
-        let mut used = [false; 3];
         for (_, i) in jobs {
             if !used[*i] {
                 used[*i] = true;
@@ -4037,12 +4087,26 @@ impl InklingBackend {
     /// `y = W x`; single-row decode of K-quant weights (opt-in `TLLM_INK_DENSE_ISQ`) quantizes `x` to int8 once
     /// and uses the `dp4a` mmvq kernel (the activation-less fallback is ~5x slower).
     fn matmul_w(&self, w: &QuantWeight, y: &mut CudaSlice<f32>, x: &CudaSlice<f32>, m: usize) -> Result<()> {
+        self.matmul_w_act(w, y, x, None, m)
+    }
+
+    fn matmul_w_act(
+        &self,
+        w: &QuantWeight,
+        y: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        x_act: Option<&CudaSlice<u8>>,
+        m: usize,
+    ) -> Result<()> {
         if let Some(c) = &self.canon {
-            if c.try_matmul(&self.k, w, y, x, None, m as u32)? {
+            if c.try_matmul(&self.k, w, y, x, x_act, m as u32)? {
                 return Ok(());
             }
         }
         if m == 1 && w.ty == GgmlType::Q4K && w.n_in.is_multiple_of(256) && w.n_in / 32 * 40 <= ACT_CAP {
+            if let Some(act) = x_act {
+                return w.matmul(&self.k, y, x, Some(act), 1);
+            }
             let mut acts = self.ik.acts.borrow_mut();
             let nb = (w.n_in / 32) as u32;
             let mut lb = self.s.launch_builder(&self.ik.quant_act);
@@ -4057,7 +4121,7 @@ impl InklingBackend {
             }?;
             return w.matmul(&self.k, y, x, Some(&acts[2]), 1);
         }
-        w.matmul(&self.k, y, x, None, m as u32)
+        w.matmul(&self.k, y, x, x_act, m as u32)
     }
 
     /// Execute a single-copy GPU-resident [`UnifiedMoeLayer`]: `M=1` uses zero-sort `launch_m1`,
@@ -4070,6 +4134,7 @@ impl InklingBackend {
         top_k: usize,
         n_ff: usize,
         ffn_normed: &CudaSlice<f32>,
+        act_x_ready: bool,
         u: &UnifiedInkMoe,
         um: &UnifiedMoeLayer,
         ids: &CudaSlice<u32>,
@@ -4084,7 +4149,9 @@ impl InklingBackend {
         let i8m = self.i8_moe.as_ref().context("unified resident MoE requires I8MoeKernels")?;
         let gu_sd = u.gu_non_unit_scale_dev();
         let dn_sd = u.dn_non_unit_scale_dev();
-        self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
+        if !act_x_ready {
+            self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
+        }
         let max_tiles = if m == 1 {
             0
         } else {
@@ -4147,6 +4214,7 @@ impl InklingBackend {
         top_k: usize,
         n_ff: usize,
         ffn_normed: &CudaSlice<f32>,
+        act_x_ready: bool,
         u: &UnifiedInkMoe,
         ids: &CudaSlice<u32>,
         wts: &CudaSlice<f32>,
@@ -4160,7 +4228,9 @@ impl InklingBackend {
         let i8m = self.i8_moe.as_ref().context("unified tiered MoE requires I8MoeKernels")?;
         let gu_sd = u.gu_non_unit_scale_dev();
         let dn_sd = u.dn_non_unit_scale_dev();
-        self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
+        if !act_x_ready {
+            self.k.quantize_act_q8(&mut sc.act_x, ffn_normed, (m * h / 32) as u32)?;
+        }
         self.s.synchronize()?;
         let ids_u32 = self.s.clone_dtoh(&ids.slice(0..n_pairs))?;
         let active_eids: Vec<usize> = ids_u32.iter().map(|&e| e as usize).collect();
@@ -4396,7 +4466,13 @@ impl InklingBackend {
     /// Up to [`DEC_ROWS`] rows (decode / verify steps) run entirely on the device: router logits ->
     /// `ink_route` -> fused gate_up+SiTU GEMV -> fused down GEMV with the routed-weight sum. Larger
     /// groups (prefill chunks) read the router logits back and run each active expert as a batched GEMM.
-    fn run_moe(&self, b: &Batch, l: &InkLayer, ffn_normed: &CudaSlice<f32>) -> Result<CudaSlice<f32>> {
+    fn run_moe(
+        &self,
+        b: &Batch,
+        l: &InkLayer,
+        ffn_normed: &CudaSlice<f32>,
+        act_x_ready: bool,
+    ) -> Result<CudaSlice<f32>> {
         let (m, h, n_exp, n_ff) = (b.m, self.cfg.hidden, self.cfg.n_experts, l.n_ff);
         let mut logits = self.buf(n_exp)?;
         if m <= DEC_ROWS && l.router.ty == GgmlType::F32 && h.is_multiple_of(4) {
@@ -4467,11 +4543,36 @@ impl InklingBackend {
             if u.resident {
                 let um = u.layer.borrow();
                 self.run_unified_resident_moe(
-                    m, n_exp, top_k, n_ff, ffn_normed, u, &um, &ids, &wts, &mut mid, sc, &mut out,
+                    m,
+                    n_exp,
+                    top_k,
+                    n_ff,
+                    ffn_normed,
+                    act_x_ready,
+                    u,
+                    &um,
+                    &ids,
+                    &wts,
+                    &mut mid,
+                    sc,
+                    &mut out,
                 )?;
                 self.lap(b, "c5 moe i8tc");
             } else {
-                self.run_unified_tiered_moe(m, n_exp, top_k, n_ff, ffn_normed, u, &ids, &wts, &mut mid, sc, &mut out)?;
+                self.run_unified_tiered_moe(
+                    m,
+                    n_exp,
+                    top_k,
+                    n_ff,
+                    ffn_normed,
+                    act_x_ready,
+                    u,
+                    &ids,
+                    &wts,
+                    &mut mid,
+                    sc,
+                    &mut out,
+                )?;
                 self.lap(b, "c5 moe i8tc tiered");
             }
             return Ok(out);
@@ -4748,27 +4849,9 @@ impl InklingBackend {
             raw = ctl;
         }
         self.lap(b, "a1 attn mix");
-        let ins: Vec<CudaSlice<f32>> = if l.is_swa {
-            let w = l.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
-            let v: Vec<_> = raw.iter().map(|r| self.norm(b, r, w)).collect::<Result<_>>()?;
-            v
-        } else {
-            let ws = [&l.q_inp_norm, &l.k_inp_norm, &l.v_inp_norm];
-            if raw.len() == 1 {
-                raw.push(self.copy_buf(&raw[0], h)?);
-                raw.push(self.copy_buf(&raw[0], h)?);
-            }
-            (0..3)
-                .map(|j| self.norm(b, &raw[j], ws[j].as_ref().context("full-attn layer missing input norm")?))
-                .collect::<Result<_>>()?
-        };
-        for r in raw {
-            self.give(r);
-        }
-        self.lap(b, "a2 attn in norm");
-
-        // 2. projections.
-        let ai = |j: usize| if ins.len() == 1 { 0 } else { j };
+        // 1-2. attention inputs (depth mix, optional loop control, RMSNorm) and projections.
+        let n_ins = if l.is_swa { raw.len() } else { 3 };
+        let ai = |j: usize| if n_ins == 1 { 0 } else { j };
         let mut jobs: Vec<(&QuantWeight, usize)> = vec![
             (&l.wq, ai(0)),
             (&l.wk, ai(1)),
@@ -4782,8 +4865,62 @@ impl InklingBackend {
             jobs.push((kp, ai(1)));
             jobs.push((vp, ai(2)));
         }
-        let in_refs: Vec<&CudaSlice<f32>> = ins.iter().collect();
-        let mut outs = self.proj_group(b, &jobs, &in_refs)?.into_iter();
+        let can_fuse_attn_norm = !self.ik.v1 && h.is_multiple_of(32) && n_ins <= 3 && m * (h / 32) * 40 <= ACT_CAP;
+        let all_i8_jobs = self.canon.is_some() && jobs.iter().all(|(w, _)| w.i8tc.is_some() && w.n_in == h);
+        let all_fast_q8_will_run = self.ik.multi.is_some()
+            && (1..=16).contains(&m)
+            && !Self::ink_no_multi()
+            && jobs.iter().all(|(w, _)| self.is_fast_q8(w, h));
+        let skip_norm_out = can_fuse_attn_norm && (all_i8_jobs || all_fast_q8_will_run);
+        let ins: Vec<CudaSlice<f32>> = if can_fuse_attn_norm {
+            let mut ins_v: Vec<CudaSlice<f32>> = Vec::with_capacity(if skip_norm_out { 0 } else { n_ins });
+            let mut acts = self.ik.acts.borrow_mut();
+            if l.is_swa {
+                let w = l.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+                for j in 0..n_ins {
+                    if skip_norm_out {
+                        self.k.rms_norm_quantize_q8(&mut acts[j], None, &raw[j], w, cfg.eps, mu, h as u32)?;
+                    } else {
+                        let mut out = self.buf(h)?;
+                        self.k.rms_norm_quantize_q8(&mut acts[j], Some(&mut out), &raw[j], w, cfg.eps, mu, h as u32)?;
+                        ins_v.push(out);
+                    }
+                }
+            } else {
+                let ws = [&l.q_inp_norm, &l.k_inp_norm, &l.v_inp_norm];
+                for j in 0..3 {
+                    let src = if raw.len() == 1 { &raw[0] } else { &raw[j] };
+                    let w = ws[j].as_ref().context("full-attn layer missing input norm")?;
+                    if skip_norm_out {
+                        self.k.rms_norm_quantize_q8(&mut acts[j], None, src, w, cfg.eps, mu, h as u32)?;
+                    } else {
+                        let mut out = self.buf(h)?;
+                        self.k.rms_norm_quantize_q8(&mut acts[j], Some(&mut out), src, w, cfg.eps, mu, h as u32)?;
+                        ins_v.push(out);
+                    }
+                }
+            }
+            ins_v
+        } else if l.is_swa {
+            let w = l.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+            raw.iter().map(|r| self.norm(b, r, w)).collect::<Result<_>>()?
+        } else {
+            let ws = [&l.q_inp_norm, &l.k_inp_norm, &l.v_inp_norm];
+            (0..3)
+                .map(|j| {
+                    let src = if raw.len() == 1 { &raw[0] } else { &raw[j] };
+                    self.norm(b, src, ws[j].as_ref().context("full-attn layer missing input norm")?)
+                })
+                .collect::<Result<_>>()?
+        };
+        self.lap(b, "a2 attn in norm");
+
+        let in_refs: Vec<&CudaSlice<f32>> = if skip_norm_out {
+            (0..n_ins).map(|j| if raw.len() == 1 { &raw[0] } else { &raw[j] }).collect()
+        } else {
+            ins.iter().collect()
+        };
+        let mut outs = self.proj_group(b, &jobs, &in_refs, can_fuse_attn_norm)?.into_iter();
         let mut q = outs.next().unwrap();
         let k_raw = outs.next().unwrap();
         let v_raw = outs.next().unwrap();
@@ -4792,6 +4929,9 @@ impl InklingBackend {
         let attn_gate = outs.next().unwrap();
         let (k_dyn, v_dyn) = if dyn_taps { (outs.next(), outs.next()) } else { (None, None) };
         drop(in_refs);
+        for r in raw {
+            self.give(r);
+        }
         for t in ins {
             self.give(t);
         }
@@ -4904,7 +5044,19 @@ impl InklingBackend {
         self.ik.sigmoid_mul_inplace(&mut attn_out, &attn_gate, (m * q_dim) as u32)?;
         self.give(attn_gate);
         self.lap(b, "b1 gate mul");
-        let wo_out = self.proj(b, &l.wo, &attn_out)?;
+        let wo_out = if self.canon.is_some()
+            && l.wo.i8tc.is_some()
+            && q_dim.is_multiple_of(32)
+            && m * (q_dim / 32) * 40 <= ACT_CAP
+        {
+            let mut o = self.buf(l.wo.n_out)?;
+            let mut acts = self.ik.acts.borrow_mut();
+            self.k.quantize_act_q8(&mut acts[0], &attn_out, (m * q_dim / 32) as u32)?;
+            self.matmul_w_act(&l.wo, &mut o, &attn_out, Some(&acts[0]), m)?;
+            o
+        } else {
+            self.proj(b, &l.wo, &attn_out)?
+        };
         self.lap(b, "b2 wo");
         self.give(attn_out);
         let mut attn_o = self.buf(h)?;
@@ -4939,10 +5091,30 @@ impl InklingBackend {
             self.give(std::mem::replace(&mut ffn_x, c));
         }
         self.lap(b, "c1 ffn mix");
-        let ffn_normed = self.norm(b, &ffn_x, &l.ffn_norm)?;
+        let (ffn_normed, act_x_ready) =
+            if matches!(l.experts, InkExperts::Unified(_)) && !self.ik.v1 && h.is_multiple_of(32) {
+                let mut ffn_normed = self.buf(h)?;
+                let mut sc = self.i8_scr.borrow_mut();
+                let need_act_x = m * (h / 32) * 40;
+                if sc.act_x.len() < need_act_x {
+                    sc.act_x = self.s.alloc_zeros::<u8>(need_act_x)?;
+                }
+                self.k.rms_norm_quantize_q8(
+                    &mut sc.act_x,
+                    Some(&mut ffn_normed),
+                    &ffn_x,
+                    &l.ffn_norm,
+                    cfg.eps,
+                    mu,
+                    h as u32,
+                )?;
+                (ffn_normed, true)
+            } else {
+                (self.norm(b, &ffn_x, &l.ffn_norm)?, false)
+            };
         self.give(ffn_x);
         self.lap(b, "c2 ffn norm");
-        let moe = self.run_moe(b, l, &ffn_normed)?;
+        let moe = self.run_moe(b, l, &ffn_normed, act_x_ready)?;
         self.lap(b, "c5z after moe");
         self.give(ffn_normed);
         let mut moe_conv = self.buf(h)?;
@@ -5068,10 +5240,30 @@ impl InklingBackend {
         for (i, &r) in rows.iter().enumerate() {
             self.s.memcpy_dtod(&mixed.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
         }
-        let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
-        self.k.rms_norm(&mut normed, &sel, &self.output_norm, self.cfg.eps, n as u32, h as u32)?;
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.token_embd);
         let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
-        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, n)?;
+        let lm_uses_act = (self.canon.is_some() && lm_w.i8tc.is_some())
+            || (n == 1
+                && lm_w.ty == GgmlType::Q4K
+                && h.is_multiple_of(256)
+                && (self.canon.is_none() || (lm_w.w4.is_none() && lm_w.w8.is_none() && lm_w.cu8.is_none())));
+        if lm_uses_act && h.is_multiple_of(32) && n * (h / 32) * 40 <= ACT_CAP {
+            let mut acts = self.ik.acts.borrow_mut();
+            self.k.rms_norm_quantize_q8(
+                &mut acts[0],
+                None,
+                &sel,
+                &self.output_norm,
+                self.cfg.eps,
+                n as u32,
+                h as u32,
+            )?;
+            self.matmul_w_act(lm_w, &mut logits, &sel, Some(&acts[0]), n)?;
+        } else {
+            let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
+            self.k.rms_norm(&mut normed, &sel, &self.output_norm, self.cfg.eps, n as u32, h as u32)?;
+            self.matmul_w(lm_w, &mut logits, &normed, n)?;
+        }
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (n * v) as u32)?;
         }
@@ -5275,7 +5467,8 @@ impl InklingBackend {
             b.max_blocks = gmb;
         }
         self.ensure_rows(bucket);
-        let gprof = std::env::var("TLLM_INK_GPROF").is_ok();
+        static GPROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let gprof = *GPROF_ON.get_or_init(|| std::env::var("TLLM_INK_GPROF").is_ok());
         let ev0 = if gprof {
             self.s.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).ok()
         } else {
@@ -5376,8 +5569,28 @@ impl InklingBackend {
         let mixed = self.run_layers(&b, items)?;
         let mut normed = d.normed.borrow_mut();
         let mut logits = d.logits.borrow_mut();
-        self.k.rms_norm(&mut normed, &mixed, &self.output_norm, self.cfg.eps, bucket as u32, h as u32)?;
-        self.matmul_w(self.lm_head.as_ref().unwrap_or(&self.token_embd), &mut logits, &normed, bucket)?;
+        let lm_w = self.lm_head.as_ref().unwrap_or(&self.token_embd);
+        let lm_uses_act = (self.canon.is_some() && lm_w.i8tc.is_some())
+            || (bucket == 1
+                && lm_w.ty == GgmlType::Q4K
+                && h.is_multiple_of(256)
+                && (self.canon.is_none() || (lm_w.w4.is_none() && lm_w.w8.is_none() && lm_w.cu8.is_none())));
+        if lm_uses_act && h.is_multiple_of(32) && bucket * (h / 32) * 40 <= ACT_CAP {
+            let mut acts = self.ik.acts.borrow_mut();
+            self.k.rms_norm_quantize_q8(
+                &mut acts[0],
+                None,
+                &mixed,
+                &self.output_norm,
+                self.cfg.eps,
+                bucket as u32,
+                h as u32,
+            )?;
+            self.matmul_w_act(lm_w, &mut logits, &normed, Some(&acts[0]), bucket)?;
+        } else {
+            self.k.rms_norm(&mut normed, &mixed, &self.output_norm, self.cfg.eps, bucket as u32, h as u32)?;
+            self.matmul_w(lm_w, &mut logits, &normed, bucket)?;
+        }
         if (self.cfg.logit_scale - 1.0).abs() > f32::EPSILON {
             self.k.scale(&mut logits, self.cfg.logit_scale, (bucket * v) as u32)?;
         }

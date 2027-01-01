@@ -32,6 +32,8 @@ pub struct I8MoeKernels {
     grp_acc: [CudaFunction; 20],
     m1: [CudaFunction; 20],
     m1_acc: [CudaFunction; 20],
+    m1x2: [CudaFunction; 20],
+    m1x2_acc: [CudaFunction; 20],
 }
 
 impl I8MoeKernels {
@@ -132,6 +134,50 @@ impl I8MoeKernels {
                 m.load_function("tllm_i8_moe_m1_iq4nl_acc")?,
                 m.load_function("tllm_i8_moe_m1_mxfp4_acc")?,
             ],
+            m1x2: [
+                m.load_function("tllm_i8_moe_m1x2_q8_0")?,
+                m.load_function("tllm_i8_moe_m1x2_q4k")?,
+                m.load_function("tllm_i8_moe_m1x2_iq3s")?,
+                m.load_function("tllm_i8_moe_m1x2_iq3xxs")?,
+                m.load_function("tllm_i8_moe_m1x2_iq4xs")?,
+                m.load_function("tllm_i8_moe_m1x2_iq2xxs")?,
+                m.load_function("tllm_i8_moe_m1x2_iq2")?,
+                m.load_function("tllm_i8_moe_m1x2_q2k")?,
+                m.load_function("tllm_i8_moe_m1x2_q3k")?,
+                m.load_function("tllm_i8_moe_m1x2_iq1s")?,
+                m.load_function("tllm_i8_moe_m1x2_iq1m")?,
+                m.load_function("tllm_i8_moe_m1x2_q2_0")?,
+                m.load_function("tllm_i8_moe_m1x2_nvfp4")?,
+                m.load_function("tllm_i8_moe_m1x2_q5_0")?,
+                m.load_function("tllm_i8_moe_m1x2_q1_0")?,
+                m.load_function("tllm_i8_moe_m1x2_q5k")?,
+                m.load_function("tllm_i8_moe_m1x2_q6k")?,
+                m.load_function("tllm_i8_moe_m1x2_q4_0")?,
+                m.load_function("tllm_i8_moe_m1x2_iq4nl")?,
+                m.load_function("tllm_i8_moe_m1x2_mxfp4")?,
+            ],
+            m1x2_acc: [
+                m.load_function("tllm_i8_moe_m1x2_q8_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q4k_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq3s_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq3xxs_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq4xs_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq2xxs_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq2_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q2k_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q3k_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq1s_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq1m_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q2_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_nvfp4_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q5_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q1_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q5k_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q6k_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_q4_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_iq4nl_acc")?,
+                m.load_function("tllm_i8_moe_m1x2_mxfp4_acc")?,
+            ],
         }))
     }
 
@@ -213,8 +259,24 @@ impl I8MoeKernels {
         Ok(())
     }
 
+    /// Split-CTA `m1x2` dispatch mode from `TLLM_I8_MOE_M1X2`:
+    /// - `0`: disabled (always use 64-col, 4-warp `m1`)
+    /// - `1` (default): enabled when `n_out % 64 == 0 && (n_out / 64) * top_k < 256`
+    /// - `2` (`all`): enabled for all `n_out % 64 == 0`
+    fn m1x2_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("TLLM_I8_MOE_M1X2").as_deref() {
+            Ok("0") => 0,
+            Ok("all") | Ok("ALL") => 2,
+            _ => 1,
+        })
+    }
+
     /// Launch zero-sort, zero-atomic `M=1` `dp4a` MoE decode directly on `ActQ8` activations.
     /// Skips `tllm_i8_moe_sort` and `memset_zeros` for non-accumulating (`gate`/`up`) projections.
+    /// Automatically dispatches small grids (`(n_out / 64) * top_k < 256`, `n_out % 64 == 0`) to
+    /// split-CTA `m1x2` (32 cols/CTA, 8 warps/CTA) for 4x more active warps/SM (`TLLM_I8_MOE_M1X2=0`
+    /// disables; `TLLM_I8_MOE_M1X2=all` overrides the CTA cap).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_m1(
         &self,
@@ -237,11 +299,24 @@ impl I8MoeKernels {
         if idx >= self.m1.len() {
             bail!("tllm_int8_moe_m1: unsupported kind {kind:?}");
         }
-        let f = if accum_out { &self.m1_acc[idx] } else { &self.m1[idx] };
-        let cfg = LaunchConfig {
-            grid_dim: (n_out.div_ceil(64) as u32, top_k as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 3 * 64 * 4,
+        let mode = Self::m1x2_mode();
+        let use_m1x2 = mode != 0 && n_out > 0 && n_out.is_multiple_of(64) && (mode == 2 || (n_out / 64) * top_k < 256);
+        let (f, cfg) = if use_m1x2 {
+            let f = if accum_out { &self.m1x2_acc[idx] } else { &self.m1x2[idx] };
+            let cfg = LaunchConfig {
+                grid_dim: ((n_out / 32) as u32, top_k as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 7 * 32 * 4,
+            };
+            (f, cfg)
+        } else {
+            let f = if accum_out { &self.m1_acc[idx] } else { &self.m1[idx] };
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(64) as u32, top_k as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 3 * 64 * 4,
+            };
+            (f, cfg)
         };
         let (k_i, n_i, xpp_i) = (k as i32, n_out as i32, x_per_pair as i32);
         let null_ptr: u64 = 0;
@@ -298,6 +373,7 @@ pub struct I8tcWeight {
     pub p0: CudaSlice<u8>,
     pub p1: CudaSlice<u8>,
     pub p2: Option<CudaSlice<u8>>,
+    pub is_sb: bool,
 }
 
 impl I8tcWeight {
@@ -360,6 +436,43 @@ struct FamilyFns {
     m32_at: CudaFunction,
 }
 
+/// Synchronize `s` and trim unused allocations from the device's async memory pool back to CUDA.
+pub(crate) fn sync_and_trim_pool(s: &Arc<CudaStream>) {
+    let _ = s.synchronize();
+    let dev = s.context().cu_device();
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver pool trim FFI
+    if let Ok(pool) = unsafe { cudarc::driver::result::device::get_mem_pool(dev) } {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver pool trim FFI
+        let _ = unsafe { cudarc::driver::result::mem_pool::trim_to(pool, 0) };
+    }
+}
+
+fn alloc_zeros_retrying(
+    s: &Arc<CudaStream>,
+    bytes: usize,
+    tag: &str,
+    src_ty: GgmlType,
+    n_in: usize,
+    n_out: usize,
+) -> Result<CudaSlice<u8>> {
+    if s.context().mem_get_info().is_ok_and(|(free, _)| free < bytes.saturating_add(512 << 20)) {
+        sync_and_trim_pool(s);
+    }
+    match s.alloc_zeros::<u8>(bytes) {
+        Ok(buf) => Ok(buf),
+        Err(_) => {
+            sync_and_trim_pool(s);
+            s.alloc_zeros::<u8>(bytes).with_context(|| {
+                let free = s.context().mem_get_info().map(|(f, _)| f / (1024 * 1024)).unwrap_or(0);
+                format!(
+                    "{tag} alloc_zeros({src_ty:?}, {n_in}x{n_out}, b0={} MiB, free={free} MiB)",
+                    bytes / (1024 * 1024)
+                )
+            })
+        }
+    }
+}
+
 /// Loaded `TLLM-W4` Marlin + repack kernel bundle for one CUDA context.
 pub struct W4MarlinKernels {
     fams: [FamilyFns; 7],
@@ -408,8 +521,13 @@ pub struct W4MarlinKernels {
     i8_rep_mxfp4: CudaFunction,
     i8_m1: [CudaFunction; 20],
     i8_m1x: [Option<(CudaFunction, usize, u32)>; 20],
+    i8_m1x4_k: [CudaFunction; 3],
     i8_m16: [CudaFunction; 20],
     i8_m32: [CudaFunction; 20],
+    i8_rep_sb: [CudaFunction; 3],
+    i8_sb_m1: [CudaFunction; 3],
+    i8_sb_m16: [CudaFunction; 3],
+    i8_sb_m32: [CudaFunction; 3],
 }
 
 impl W4MarlinKernels {
@@ -530,6 +648,11 @@ impl W4MarlinKernels {
                 Some((m_i8.load_function("tllm_i8_m1x2_iq4nl")?, 32, 7 * 32 * 4)),
                 Some((m_i8.load_function("tllm_i8_m1x2_mxfp4")?, 32, 7 * 32 * 4)),
             ],
+            i8_m1x4_k: [
+                m_i8.load_function("tllm_i8_m1x4_q4k")?,
+                m_i8.load_function("tllm_i8_m1x4_q5k")?,
+                m_i8.load_function("tllm_i8_m1x4_q6k")?,
+            ],
             i8_m16: [
                 m_i8.load_function("tllm_i8tc_q8_0_m16_at")?,
                 m_i8.load_function("tllm_i8tc_q4k_m16_at")?,
@@ -574,6 +697,26 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8tc_iq4nl_m16_at")?,
                 m_i8.load_function("tllm_i8tc_mxfp4_m16_at")?,
             ],
+            i8_rep_sb: [
+                m_i8.load_function("tllm_repack_q4k_i8sb")?,
+                m_i8.load_function("tllm_repack_q5k_i8sb")?,
+                m_i8.load_function("tllm_repack_q6k_i8sb")?,
+            ],
+            i8_sb_m1: [
+                m_i8.load_function("tllm_i8sb_m1_q4k")?,
+                m_i8.load_function("tllm_i8sb_m1_q5k")?,
+                m_i8.load_function("tllm_i8sb_m1_q6k")?,
+            ],
+            i8_sb_m16: [
+                m_i8.load_function("tllm_i8sb_m16_at_q4k")?,
+                m_i8.load_function("tllm_i8sb_m16_at_q5k")?,
+                m_i8.load_function("tllm_i8sb_m16_at_q6k")?,
+            ],
+            i8_sb_m32: [
+                m_i8.load_function("tllm_i8sb_m32_at_q4k")?,
+                m_i8.load_function("tllm_i8sb_m32_at_q5k")?,
+                m_i8.load_function("tllm_i8sb_m32_at_q6k")?,
+            ],
         }))
     }
 
@@ -596,6 +739,31 @@ impl W4MarlinKernels {
     /// True if `TLLM-INT8` Tensor-Core direct-`ActQ8` path is enabled (`TLLM_I8TC=0` disables).
     pub fn i8tc_enabled() -> bool {
         std::env::var("TLLM_I8TC").map_or(true, |v| v != "0")
+    }
+
+    /// True if single-stream super-block `I8sb` layout is enabled for dense `Q4_K`/`Q5_K`/`Q6_K`
+    /// (`TLLM_I8TC_SB=0` disables for clean A/B).
+    pub fn i8sb_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("TLLM_I8TC_SB").map_or(true, |v| v != "0"))
+    }
+
+    /// True when single-stream super-block `I8sb` supports dense `(ty, n_in)`.
+    pub fn supports_i8sb(ty: GgmlType, n_in: usize) -> bool {
+        n_in > 0 && n_in.is_multiple_of(256) && matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+    }
+
+    /// Exact byte size of single-stream super-block `I8sb` buffer for dense `(ty, n_in, n_out)`.
+    pub fn i8sb_bytes(ty: GgmlType, n_in: usize, n_out: usize) -> usize {
+        let n8_cnt = n_out.div_ceil(64) * 8;
+        let n_sb = n_in / 256;
+        let tile_b = match ty {
+            GgmlType::Q4K => 1184,
+            GgmlType::Q5K => 1440,
+            GgmlType::Q6K => 1696,
+            _ => return 0,
+        };
+        n8_cnt * n_sb * tile_b
     }
 
     /// True when direct single-pass GPU GGUF -> `TLLM-INT8` repack is implemented for `(ty, n_in)`.
@@ -725,7 +893,7 @@ impl W4MarlinKernels {
             GgmlType::MXFP4 => (I8tcKind::Mxfp4, &self.i8_rep_mxfp4, kg * nb * 64 * 16, kg * nb * 8 * 8, 0),
             other => bail!("tllm_i8tc repack: unsupported {other:?}"),
         };
-        let mut p0 = s.alloc_zeros::<u8>(b0)?;
+        let mut p0 = alloc_zeros_retrying(s, b0, "tllm_i8tc", src_ty, n_in, n_out)?;
         let mut p1 = s.alloc_zeros::<u8>(b1)?;
         let mut p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(b2)).transpose()?;
         let total_g = (kg * nb) as u32;
@@ -740,7 +908,45 @@ impl W4MarlinKernels {
         lb.arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
         unsafe { lb.launch(cfg) }?;
-        Ok(I8tcWeight { kind, n_in, n_out, n_pad, p0, p1, p2 })
+        Ok(I8tcWeight { kind, n_in, n_out, n_pad, p0, p1, p2, is_sb: false })
+    }
+
+    /// Repack dense raw GGUF `Q4_K`/`Q5_K`/`Q6_K` weight `[n_out, n_in]` into single-stream `I8sb`.
+    pub fn repack_i8sb_dense(
+        &self,
+        s: &Arc<CudaStream>,
+        src_ty: GgmlType,
+        src: &CudaSlice<u8>,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<I8tcWeight> {
+        if !Self::supports_i8sb(src_ty, n_in) {
+            bail!("tllm_i8sb repack: unsupported ({src_ty:?}, n_in={n_in})");
+        }
+        let (kind, idx) = match src_ty {
+            GgmlType::Q4K => (I8tcKind::Q4K, 0),
+            GgmlType::Q5K => (I8tcKind::Q5K, 1),
+            GgmlType::Q6K => (I8tcKind::Q6K, 2),
+            other => bail!("tllm_i8sb repack: unsupported {other:?}"),
+        };
+        let n_pad = n_out.div_ceil(64) * 64;
+        let n8_cnt = n_pad / 8;
+        let n_sb = n_in / 256;
+        let b0 = Self::i8sb_bytes(src_ty, n_in, n_out);
+        let mut p0 = alloc_zeros_retrying(s, b0, "tllm_i8sb", src_ty, n_in, n_out)?;
+        let p1 = s.null::<u8>()?;
+        let total_tiles = (n8_cnt * n_sb) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (total_tiles.div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, n_pad as i32);
+        let mut lb = s.launch_builder(&self.i8_rep_sb[idx]);
+        lb.arg(&mut p0).arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(I8tcWeight { kind, n_in, n_out, n_pad, p0, p1, p2: None, is_sb: true })
     }
 
     /// Execute `y[m, n_out] = act_q8[m, n_in] * W^T` via `TLLM-INT8` (ZERO `cast_actq8_to_f16`!).
@@ -754,13 +960,91 @@ impl W4MarlinKernels {
         m: usize,
         split_k: usize,
     ) -> Result<()> {
+        if w.is_sb {
+            let idx = match w.kind {
+                I8tcKind::Q4K => 0,
+                I8tcKind::Q5K => 1,
+                I8tcKind::Q6K => 2,
+                other => bail!("tllm_i8sb: unsupported kind {other:?}"),
+            };
+            if m == 1 {
+                let cfg = LaunchConfig {
+                    grid_dim: ((w.n_pad / 8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 7 * 8 * 4,
+                };
+                let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
+                let mut lb = s.launch_builder(&self.i8_sb_m1[idx]);
+                lb.arg(y).arg(act_q8).arg(&w.p0).arg(&k_i).arg(&n_i);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+                unsafe { lb.launch(cfg) }?;
+                return Ok(());
+            }
+            let n_sb = w.n_in / 256;
+            let sk = split_k.max(1);
+            let sb_ps = n_sb.div_ceil(sk).max(1);
+            let eff_sk = n_sb.div_ceil(sb_ps).max(1);
+            // Shared-memory ActQ8 staging (`I8sbActSmem16`, 2,560 B/buf, ping-pong double-buffered):
+            //   - `m16_at`: 2 bufs = 5,120 B smem (0-way bank conflict reads, 1x ActQ8 load/CTA).
+            //   - `m32_at`: 4 bufs = 10,240 B smem (2x weight reuse/CTA, 1x ActQ8 load/CTA).
+            // Default ON for `m > 16`; `TLLM_I8SB_M32=0` disables for clean A/B.
+            static SB_M32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_m32 = *SB_M32.get_or_init(|| std::env::var("TLLM_I8SB_M32").map_or(true, |v| v != "0"));
+            let use_m16 = m <= 16 || !allow_m32;
+            let f = if use_m16 { &self.i8_sb_m16[idx] } else { &self.i8_sb_m32[idx] };
+            if eff_sk > 1 {
+                s.memset_zeros(&mut y.slice_mut(0..m * w.n_out))?;
+            }
+            let gz = m.div_ceil(if use_m16 { 16 } else { 32 });
+            let smem_bytes: u32 = if use_m16 { 2 * 2560 } else { 4 * 2560 };
+            let cfg = LaunchConfig {
+                grid_dim: ((w.n_pad / 64) as u32, eff_sk as u32, gz as u32),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: smem_bytes,
+            };
+            let (m_i, k_i, n_i, sb_i) = (m as i32, w.n_in as i32, w.n_out as i32, sb_ps as i32);
+            let mut lb = s.launch_builder(f);
+            lb.arg(y).arg(act_q8).arg(&w.p0).arg(&m_i).arg(&k_i).arg(&n_i).arg(&sb_i);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+            unsafe { lb.launch(cfg) }?;
+            return Ok(());
+        }
         if m == 1 && (w.kind as usize) < self.i8_m1x.len() {
             // Default ON for `m1x2` (`cols_per_cta == 32`, +18.6% Ripple-65B TP2 B=1, neutral on
             // Gemma 4 Q4_K_M / Dory2 NVFP4); opt-in via `TLLM_I8TC_M1X=1` for `m1x4_q8_0`
             // (Gemma 4 Q8_0: 95.4 vs 96.2 default). `TLLM_I8TC_M1X=0` disables all split-CTA m=1.
             static M1X_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
             static M1X_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static M1X4_K_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let env = *M1X_ENV.get_or_init(|| std::env::var("TLLM_I8TC_M1X").ok().map(|v| v != "0"));
+            let m1x4_k_idx = match w.kind {
+                I8tcKind::Q4K => Some(0),
+                I8tcKind::Q5K => Some(1),
+                I8tcKind::Q6K => Some(2),
+                _ => None,
+            };
+            if let Some(kidx) = m1x4_k_idx {
+                let m1x4_k_on =
+                    *M1X4_K_ENV.get_or_init(|| std::env::var("TLLM_I8TC_M1X4_K").map_or(true, |v| v != "0"));
+                if m1x4_k_on && env != Some(false) && w.n_pad.is_multiple_of(64) && w.n_pad / 16 >= 64 {
+                    let f = &self.i8_m1x4_k[kidx];
+                    let cfg = LaunchConfig {
+                        grid_dim: ((w.n_pad / 16) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 7 * 16 * 4,
+                    };
+                    let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
+                    let mut lb = s.launch_builder(f);
+                    lb.arg(y).arg(act_q8).arg(&w.p0).arg(&w.p1);
+                    if let Some(ref p2) = w.p2 {
+                        lb.arg(p2);
+                    }
+                    lb.arg(&k_i).arg(&n_i);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(());
+                }
+            }
             if let Some((ref f, cols_per_cta, smem)) = self.i8_m1x[w.kind as usize] {
                 let enabled = env.unwrap_or(cols_per_cta == 32);
                 let gx = w.n_pad / cols_per_cta;

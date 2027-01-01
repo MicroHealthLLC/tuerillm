@@ -31,6 +31,7 @@ pub mod safetensors;
 pub mod sampler;
 pub mod scheduler;
 pub mod spec;
+pub mod suffix_drafter;
 pub mod template;
 pub mod tokenizer;
 pub mod toolparse;

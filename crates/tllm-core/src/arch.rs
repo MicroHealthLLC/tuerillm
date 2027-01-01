@@ -124,7 +124,8 @@ impl Arch {
             "inkling2" | "inkling2_loop" => Arch::Inkling2,
             "nemotron_h" | "nemotron_h_moe" | "nemotron-h" | "nemotronh" => Arch::NemotronH,
             "dory2" | "dory-2" => Arch::Dory2,
-            "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" => Arch::Qwen4,
+            "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" | "qwen4_exp" | "agnes_moe" | "agnes-moe" | "agnes_pro"
+            | "agnes-pro" | "agnes-3.1-flash" | "agnes-3.1-pro" => Arch::Qwen4,
             "bailingmoe3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailingmoe3_vl" => Arch::Ling,
             "deepseek41" | "deepseek4_1" | "deepseek-v4.1" => Arch::DeepSeek41,
             "glm5-next" | "glm5_next" => Arch::Glm5,

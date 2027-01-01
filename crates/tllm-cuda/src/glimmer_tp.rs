@@ -3770,6 +3770,11 @@ impl MuseGlimmerTpBackend {
             if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
                 && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
             {
+                if crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
+                    && crate::w4_marlin::W4MarlinKernels::supports_i8sb(w.ty, w.n_in)
+                {
+                    return crate::w4_marlin::W4MarlinKernels::i8sb_bytes(w.ty, w.n_in, w.n_out);
+                }
                 return crate::w4_marlin::W4MarlinKernels::i8tc_bytes(w.ty, w.n_in, w.n_out);
             }
             if w.ty == tllm_gguf::GgmlType::Q8_0 && std::env::var("TLLM_W8").map_or(true, |v| v != "0") {
@@ -3878,6 +3883,7 @@ impl MuseGlimmerTpBackend {
                     }
                 }
                 s.synchronize()?;
+                crate::w4_marlin::sync_and_trim_pool(s);
                 if n_rep > 0 {
                     tracing::info!(
                         gpu = gi,
@@ -4170,15 +4176,38 @@ impl MuseGlimmerTpBackend {
                 None
             };
             {
-                let (h, hd) = (self.cfg.hidden, self.cfg.head_dim);
-                let w_elems =
-                    (2 * self.nff_sh * h).max((2 * self.nqh_sh + 2 * self.nkvh_sh) * hd * h).max(h * self.nqh_sh * hd);
-                let x_elems = pf_cap * h.max(self.nff_sh).max(self.nqh_sh * hd);
-                self.tp.kernels[gi].reserve_gemm_pipe(w_elems, x_elems)?;
+                let is_rep = |w: &QuantWeight| w.i8tc.is_some() || w.w4.is_some() || w.w8.is_some() || w.cu8.is_some();
+                let all_rep = is_rep(&self.output[gi])
+                    && self.layers[gi].iter().all(|lw| {
+                        let qk_ok = match &lw.qkvg {
+                            GlimmerQkvg::Fused(w) => is_rep(w),
+                            GlimmerQkvg::Split { wq, wk, wv, attn_gate } => {
+                                [wq, wk, wv, attn_gate].into_iter().all(is_rep)
+                            }
+                        };
+                        let ffn_ok = match &lw.ffn {
+                            GlimmerFfn::Fused(w) => is_rep(w),
+                            GlimmerFfn::Split { gate, up } => is_rep(gate) && is_rep(up),
+                        };
+                        qk_ok
+                            && is_rep(&lw.wo)
+                            && ffn_ok
+                            && is_rep(&lw.ffn_down)
+                            && lw.vres.as_ref().is_none_or(|vr| is_rep(&vr.wv))
+                    });
+                if !all_rep {
+                    let (h, hd) = (self.cfg.hidden, self.cfg.head_dim);
+                    let w_elems = (2 * self.nff_sh * h)
+                        .max((2 * self.nqh_sh + 2 * self.nkvh_sh) * hd * h)
+                        .max(h * self.nqh_sh * hd);
+                    let x_elems = pf_cap * h.max(self.nff_sh).max(self.nqh_sh * hd);
+                    self.tp.kernels[gi].reserve_gemm_pipe(w_elems, x_elems).context("glimmer_tp: reserve_gemm_pipe")?;
+                }
             }
             pbufs.push(PrefillShardBufs {
                 cap: pf_cap,
-                b: GpuBufs::allocate(s, &self.cfg, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, pf_cap, 1)?,
+                b: GpuBufs::allocate(s, &self.cfg, self.nqh_sh, self.nkvh_sh, self.nff_sh, self.vocab_sh, pf_cap, 1)
+                    .context("glimmer_tp: prefill GpuBufs::allocate")?,
                 slots: s.alloc_zeros::<u32>(pf_cap)?,
                 btable: s.alloc_zeros::<u32>(max_bt_len)?,
                 seq_lens: s.alloc_zeros::<u32>(pf_cap)?,
@@ -4210,7 +4239,15 @@ impl MuseGlimmerTpBackend {
             .map_or(num_blocks, |cap| num_blocks.min(cap.max(64)));
         let mut pools = Vec::with_capacity(self.world);
         for gi in 0..self.world {
-            pools.push(PagedKvPool::allocate(&self.tp.streams[gi], num_blocks, block_size, kv_dims.clone(), kv_dtype)?);
+            let free_mb = self.tp.ctxs[gi].mem_get_info().map(|(f, _)| f / (1024 * 1024)).unwrap_or(0);
+            pools.push(
+                PagedKvPool::allocate(&self.tp.streams[gi], num_blocks, block_size, kv_dims.clone(), kv_dtype)
+                    .with_context(|| {
+                        format!(
+                            "glimmer_tp: PagedKvPool gpu={gi} blocks={num_blocks} free_mb={free_mb} block_bytes={bytes_per_block_per_gpu}"
+                        )
+                    })?,
+            );
         }
         if max_context > 0 {
             self.max_context = max_context;

@@ -16,6 +16,46 @@ use crate::ngram::propose_ngram;
 use crate::overlap::{Overlap, SampleSpec, StepItem, StepJob, PLACEHOLDER};
 use crate::sampler::{sample, Rng, Sampled, SamplingParams};
 use crate::scheduler::{NewSeq, SchedConfig, SchedulePolicy, Scheduler};
+use crate::suffix_drafter::SuffixDrafter;
+
+const SUFFIX_DRAFTER_CAPACITY: usize = 1 << 16; // ~12 MB host RAM total, lazily allocated, zero VRAM
+
+/// Single lazy, reusable zero-VRAM `SuffixDrafter` owned by the engine thread.
+///
+/// Resets cleanly via sparse touched-slot clear whenever the active `SeqId` changes so a single
+/// small table serves all sequences without per-`SeqCtx` RAM multiplication.
+struct SharedSuffixDrafter {
+    enabled: bool,
+    drafter: Option<SuffixDrafter>,
+    active_seq: Option<SeqId>,
+}
+
+impl SharedSuffixDrafter {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, drafter: None, active_seq: None }
+    }
+
+    fn draft(&mut self, seq: SeqId, tokens: &[u32], max_draft: usize) -> Vec<u32> {
+        if !self.enabled {
+            return propose_ngram(tokens, max_draft);
+        }
+        let d = self.drafter.get_or_insert_with(|| SuffixDrafter::with_config(3, 32, SUFFIX_DRAFTER_CAPACITY));
+        if self.active_seq != Some(seq) {
+            d.reset();
+            self.active_seq = Some(seq);
+        }
+        d.draft(tokens, max_draft)
+    }
+
+    fn observe(&mut self, seq: SeqId, proposed: usize, accepted: usize) {
+        if !self.enabled || self.active_seq != Some(seq) {
+            return;
+        }
+        if let Some(d) = self.drafter.as_mut() {
+            d.observe(proposed, accepted);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GenRequest {
@@ -541,11 +581,13 @@ fn spec_round(
     st: &EngineStats,
     opts: &EngineOptions,
     max_spec_cfg: usize,
+    suffix_drafter: &mut SharedSuffixDrafter,
 ) -> SpecRound {
     // Keep the pass inside one `m <= 64` batch.
     let per_seq_cap = (64 / ids.len().max(1)).saturating_sub(1).max(1);
     let mut items = Vec::with_capacity(ids.len());
     let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(ids.len());
+    let mut used_suffix: Vec<bool> = Vec::with_capacity(ids.len());
     let mut greedy = true;
 
     // Collect per-sequence draft budgets and issue ONE batched `propose_draft_batch` call across
@@ -582,11 +624,14 @@ fn spec_round(
 
     for ((id, rem), mut draft) in active.into_iter().zip(model_drafts) {
         let Some(c) = seqs.get_mut(&id) else { continue };
-        if rem > 0 && draft.is_empty() && opts.ngram_spec_tokens > 0 {
-            draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem));
+        let mut from_suffix = false;
+        if rem > 0 && draft.is_empty() && opts.ngram_spec_tokens > 0 && c.grammar.is_none() {
+            draft = suffix_drafter.draft(id, &c.tokens, opts.ngram_spec_tokens.min(rem));
+            from_suffix = !draft.is_empty();
         }
         if !draft.is_empty() && (!sched.kv.can_append(id, draft.len()) || sched.kv.append(id, &draft).is_err()) {
             draft.clear();
+            from_suffix = false;
         }
         let mut toks = Vec::with_capacity(1 + draft.len());
         toks.push(*c.tokens.last().unwrap());
@@ -601,6 +646,7 @@ fn spec_round(
             embed_overrides: vec![],
         });
         drafts.push(draft);
+        used_suffix.push(from_suffix);
     }
     if drafts.iter().all(|d| d.is_empty()) {
         return SpecRound::NoDrafts;
@@ -624,7 +670,7 @@ fn spec_round(
     };
     st.spec_verify_us.fetch_add(t_v.elapsed().as_micros() as u64, Ordering::Relaxed);
     st.steps.fetch_add(1, Ordering::Relaxed);
-    for ((it, draft), item_rows) in items.iter().zip(&drafts).zip(rows) {
+    for (((it, draft), from_suffix), item_rows) in items.iter().zip(&drafts).zip(&used_suffix).zip(rows) {
         let Some(c) = seqs.get_mut(&it.seq) else { continue };
         let base_len = it.start_pos + 1;
         let mut emitted = Vec::with_capacity(draft.len() + 1);
@@ -662,6 +708,9 @@ fn spec_round(
         let at_max = sched.sync_after_spec(it.seq, base_len, &emitted).unwrap_or(true);
         if !draft.is_empty() {
             let accepted = if all_matched { draft.len() } else { emitted.len().saturating_sub(1) };
+            if *from_suffix {
+                suffix_drafter.observe(it.seq, draft.len(), accepted);
+            }
             c.spec_k = if opts.fixed_spec_block {
                 max_spec_cfg
             } else {
@@ -831,6 +880,15 @@ fn exit_on_sticky_device_error(what: &str, e: &anyhow::Error) {
 
 /// Start the engine thread for a backend.
 pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> EngineHandle {
+    spawn_inner(backend, opts, name, None)
+}
+
+fn spawn_inner(
+    backend: Box<dyn Backend>,
+    opts: EngineOptions,
+    name: &str,
+    suffix_draft_override: Option<bool>,
+) -> EngineHandle {
     let info = backend.info();
     let name_owned = name.to_string();
     let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
@@ -847,6 +905,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
             let env_flag = |k: &str, d: bool| -> bool {
                 std::env::var(k).ok().map_or(d, |v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
             };
+            let suffix_draft_enabled = suffix_draft_override
+                .unwrap_or_else(|| std::env::var("TLLM_SUFFIX_DRAFT").ok().is_none_or(|v| v.trim() != "0"));
+            let mut suffix_drafter = SharedSuffixDrafter::new(suffix_draft_enabled);
             let mut opts = opts;
             opts.async_scheduling = env_flag("TLLM_ASYNC_SCHED", opts.async_scheduling);
             opts.spec_in_step = env_flag("TLLM_SPEC_IN_STEP", opts.spec_in_step);
@@ -1237,7 +1298,16 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     && decode_items.iter().all(|it| seqs.get(&it.seq).is_none_or(|c| c.grammar.is_none()));
                 if spec_in_step {
                     let ids: Vec<SeqId> = decode_items.iter().map(|it| it.seq).collect();
-                    let r = spec_round(&ids, &mut seqs, &mut sched, backend.as_mut(), &st, &opts, max_spec_cfg);
+                    let r = spec_round(
+                        &ids,
+                        &mut seqs,
+                        &mut sched,
+                        backend.as_mut(),
+                        &st,
+                        &opts,
+                        max_spec_cfg,
+                        &mut suffix_drafter,
+                    );
                     if matches!(r, SpecRound::Ran) {
                         ran_step = true;
                         decode_items.clear();
@@ -1401,8 +1471,10 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                         } else {
                             vec![]
                         };
+                        let mut used_suffix = false;
                         if draft.is_empty() && opts.ngram_spec_tokens > 0 {
-                            draft = propose_ngram(&c.tokens, opts.ngram_spec_tokens.min(rem_budget));
+                            draft = suffix_drafter.draft(it.seq, &c.tokens, opts.ngram_spec_tokens.min(rem_budget));
+                            used_suffix = !draft.is_empty();
                         }
                         if draft.is_empty() || !sched.kv.can_append(it.seq, draft.len()) {
                             break;
@@ -1450,6 +1522,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
                                     let accepted =
                                         if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
+                                    if used_suffix {
+                                        suffix_drafter.observe(it.seq, draft.len(), accepted);
+                                    }
                                     c.spec_k = if opts.fixed_spec_block {
                                         max_spec_cfg
                                     } else {
@@ -1516,6 +1591,9 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                                     at_max = sched.sync_after_spec(it.seq, base_len, &emitted_spec).unwrap_or(true);
                                     let accepted =
                                         if all_matched { draft.len() } else { emitted_spec.len().saturating_sub(1) };
+                                    if used_suffix {
+                                        suffix_drafter.observe(it.seq, draft.len(), accepted);
+                                    }
                                     c.spec_k = if opts.fixed_spec_block {
                                         max_spec_cfg
                                     } else {
@@ -1587,7 +1665,16 @@ pub fn spawn(backend: Box<dyn Backend>, opts: EngineOptions, name: &str) -> Engi
                     if ids.len() < 2 {
                         break;
                     }
-                    match spec_round(&ids, &mut seqs, &mut sched, backend.as_mut(), &st, &opts, max_spec_cfg) {
+                    match spec_round(
+                        &ids,
+                        &mut seqs,
+                        &mut sched,
+                        backend.as_mut(),
+                        &st,
+                        &opts,
+                        max_spec_cfg,
+                        &mut suffix_drafter,
+                    ) {
                         SpecRound::Ran => spec_rounds += 1,
                         SpecRound::NoDrafts | SpecRound::Failed => break,
                     }
@@ -2605,5 +2692,178 @@ mod tests {
                 assert!(h.stats.async_steps.load(Ordering::Relaxed) > 0, "never pipelined above spec_max_batch");
             }
         }
+    }
+
+    struct CycleMock {
+        info: BackendInfo,
+        verify_calls: Arc<std::sync::atomic::AtomicUsize>,
+        batched: bool,
+    }
+
+    impl CycleMock {
+        fn new(batched: bool) -> Self {
+            Self {
+                info: BackendInfo { vocab: 1024, max_context: 512, block_size: 16, num_kv_blocks: 64 },
+                verify_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                batched,
+            }
+        }
+
+        fn next_tok(tok: u32) -> u32 {
+            // Three independent period-8 cycles (100..108, 200..208, 300..308); decoy 999 drops into 100.
+            let base = (tok / 100) * 100;
+            if matches!(base, 100 | 200 | 300) && (tok - base) < 8 {
+                base + ((tok - base + 1) % 8)
+            } else {
+                (tok + 1) % 1024
+            }
+        }
+    }
+
+    impl Backend for CycleMock {
+        fn info(&self) -> BackendInfo {
+            self.info
+        }
+        fn forward(&mut self, items: &[ForwardItem]) -> Result<Vec<Vec<f32>>> {
+            let mut out = Vec::new();
+            for it in items {
+                if !it.need_logits {
+                    continue;
+                }
+                let mut logits = vec![0.0f32; self.info.vocab];
+                logits[Self::next_tok(*it.tokens.last().unwrap()) as usize] = 20.0;
+                out.push(logits);
+            }
+            Ok(out)
+        }
+        fn embed(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+            Ok(inputs.iter().map(|_| vec![0.0; 8]).collect())
+        }
+        fn verify_draft(
+            &mut self,
+            _seq: SeqId,
+            _start_pos: usize,
+            tokens: &[u32],
+            _block_table: &[u32],
+        ) -> Result<Vec<Vec<f32>>> {
+            self.verify_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(tokens
+                .iter()
+                .map(|&t| {
+                    let mut row = vec![0.0f32; self.info.vocab];
+                    row[Self::next_tok(t) as usize] = 20.0;
+                    row
+                })
+                .collect())
+        }
+        fn batched_verify(&self) -> bool {
+            self.batched
+        }
+        fn verify_batch(&mut self, items: &[ForwardItem], greedy: bool) -> Result<Vec<Vec<StepLogits>>> {
+            self.verify_calls.fetch_add(1, Ordering::Relaxed);
+            verify_each(self, items, greedy)
+        }
+    }
+
+    fn greedy_req(prompt: Vec<u32>, max_tokens: usize) -> GenRequest {
+        GenRequest {
+            tenant: "t".into(),
+            prompt,
+            params: SamplingParams { temperature: 0.0, ..Default::default() },
+            max_tokens,
+            stop_token_ids: vec![],
+            grammar: None,
+            vocab_pieces: None,
+            special_mask: None,
+            embed_overrides: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn suffix_drafter_b1_greedy_is_lossless_and_resets_across_seqs() {
+        // Contains a decoy continuation [100,101,102,103 -> 999] to force partial/mismatch rollback
+        // followed by a true period-8 cycle that SuffixDrafter must accept cleanly.
+        let p1 = vec![100, 101, 102, 103, 999, 100, 101, 102, 103];
+        let p2 = vec![200, 201, 202, 203, 204, 205, 200, 201, 202];
+        let base = EngineOptions { max_batch_tokens: 128, max_seqs: 4, ..Default::default() };
+
+        let plain = spawn_inner(Box::new(CycleMock::new(false)), base, "suffix-plain", Some(false));
+        let want1 = run_all(&plain, vec![greedy_req(p1.clone(), 32)]).await;
+        let want2 = run_all(&plain, vec![greedy_req(p2.clone(), 32)]).await;
+
+        for enabled in [false, true] {
+            let be = CycleMock::new(false);
+            let verify_calls = be.verify_calls.clone();
+            let h = spawn_inner(
+                Box::new(be),
+                EngineOptions { ngram_spec_tokens: 4, model_spec_tokens: 0, ..base },
+                "suffix-b1",
+                Some(enabled),
+            );
+            let got1 = run_all(&h, vec![greedy_req(p1.clone(), 32)]).await;
+            let got2 = run_all(&h, vec![greedy_req(p2.clone(), 32)]).await;
+            assert_eq!(got1, want1, "seq1 mismatch with suffix_draft={enabled}");
+            assert_eq!(got2, want2, "seq2 mismatch with suffix_draft={enabled}");
+            assert!(verify_calls.load(Ordering::Relaxed) > 0, "verify never ran (enabled={enabled})");
+            let drafted = h.stats.spec_drafted.load(Ordering::Relaxed);
+            let accepted = h.stats.spec_accepted.load(Ordering::Relaxed);
+            assert!(drafted > 0 && accepted > 0 && accepted <= drafted, "drafted={drafted} accepted={accepted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn suffix_drafter_spec_in_step_batched_is_lossless() {
+        let reqs = || {
+            vec![
+                greedy_req(vec![100, 101, 102, 103, 999, 100, 101, 102, 103], 32),
+                greedy_req(vec![200, 201, 202, 203, 204, 205, 200, 201, 202], 32),
+                greedy_req(vec![300, 301, 302, 303, 304, 305, 300, 301, 302], 32),
+            ]
+        };
+        let base = EngineOptions { max_batch_tokens: 128, max_seqs: 8, ..Default::default() };
+
+        let plain = spawn_inner(Box::new(CycleMock::new(true)), base, "suffix-batch-plain", Some(false));
+        let want = run_all(&plain, reqs()).await;
+
+        for enabled in [false, true] {
+            let be = CycleMock::new(true);
+            let verify_calls = be.verify_calls.clone();
+            let h = spawn_inner(
+                Box::new(be),
+                EngineOptions {
+                    ngram_spec_tokens: 4,
+                    model_spec_tokens: 0,
+                    spec_in_step: true,
+                    spec_max_batch: 8,
+                    ..base
+                },
+                "suffix-batch",
+                Some(enabled),
+            );
+            let got = run_all(&h, reqs()).await;
+            assert_eq!(got, want, "batched spec mismatch with suffix_draft={enabled}");
+            assert!(verify_calls.load(Ordering::Relaxed) > 0, "verify_batch never ran (enabled={enabled})");
+            let drafted = h.stats.spec_drafted.load(Ordering::Relaxed);
+            let accepted = h.stats.spec_accepted.load(Ordering::Relaxed);
+            assert!(drafted > 0 && accepted > 0 && accepted <= drafted, "drafted={drafted} accepted={accepted}");
+        }
+    }
+
+    #[test]
+    fn shared_suffix_drafter_switches_seqs_and_respects_disable() {
+        let mut s = SharedSuffixDrafter::new(true);
+        let a = vec![10, 11, 12, 13, 14, 15, 10, 11, 12];
+        assert_eq!(s.draft(1, &a, 3), vec![13, 14, 15]);
+        assert_eq!(s.active_seq, Some(1));
+
+        // Switching to a different sequence with no self-repetition must NOT leak seq 1's tokens.
+        let b = vec![1, 2, 3, 10, 11, 12];
+        assert!(s.draft(2, &b, 3).is_empty());
+        assert_eq!(s.active_seq, Some(2));
+
+        // Disabled mode falls back cleanly to ngram.rs without allocating SuffixDrafter.
+        let mut off = SharedSuffixDrafter::new(false);
+        assert_eq!(off.draft(1, &a, 3), vec![13, 14, 15]);
+        assert!(off.drafter.is_none());
     }
 }

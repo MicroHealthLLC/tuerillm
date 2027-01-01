@@ -32,7 +32,9 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
 use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
-use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{
+    PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -895,6 +897,10 @@ pub struct LingBackend {
     graphs: std::cell::RefCell<HashMap<usize, SendGraph>>,
     capturing: std::cell::Cell<bool>,
     graphs_broken: std::cell::Cell<bool>,
+    /// Precomputed mask: `tiered_layers[il]` is true iff `layers[il]` uses `MoeExperts::Tiered`.
+    tiered_layers: Vec<bool>,
+    /// Per-layer deduplicated active experts from the previous step for async H2D prefetch.
+    last_active_eids: std::cell::RefCell<Vec<Vec<usize>>>,
     /// `(resident MoE layers, tiered MoE layers)` backed by [`UnifiedMoeLayer`].
     pub expert_split: (usize, usize),
     prof: bool,
@@ -1291,7 +1297,10 @@ impl LingBackend {
         }
         let total_i8_need: u64 = layer_i8_need.iter().sum();
         let min_tiered_slots = c.top_k.clamp(1, c.n_experts) as u64;
-        let even_slots = std::env::var("TLLM_LING_EVEN_SLOTS").is_ok_and(|v| v != "0");
+        // Default ON when not 100% resident: equal per-layer slots cache Zipfian hot experts
+        // in every MoE layer (Ling-3.3-Flash IQ1_M 4xA5000: n_slots=149..157,
+        // B=1 6.0 -> 15.2 tok/s +153%, B=5 7.3 -> 25.4 tok/s +248%).
+        let even_slots = std::env::var("TLLM_LING_EVEN_SLOTS").map_or(true, |v| v != "0");
         if even_slots && total_i8_need > budget {
             budget = 0;
         }
@@ -1673,6 +1682,11 @@ impl LingBackend {
                 t0.elapsed().as_secs_f32()
             );
         }
+        let tiered_layers: Vec<bool> = layers
+            .iter()
+            .map(|l| matches!(&l.ffn, Ffn::Moe(w) if matches!(&w.experts, MoeExperts::Tiered { .. })))
+            .collect();
+        let last_active_eids = std::cell::RefCell::new(vec![Vec::new(); layers.len()]);
         Ok(Self {
             cfg,
             ctx,
@@ -1704,6 +1718,8 @@ impl LingBackend {
             graphs: Default::default(),
             capturing: std::cell::Cell::new(false),
             graphs_broken: std::cell::Cell::new(false),
+            tiered_layers,
+            last_active_eids,
             expert_split: (n_res, n_tiered),
             prof: std::env::var("TLLM_LING_PROF").is_ok(),
             skip: std::cell::RefCell::new(std::env::var("TLLM_LING_SKIP").unwrap_or_default()),
@@ -2129,12 +2145,46 @@ impl LingBackend {
     /// Run a tiered MoE layer via [`UnifiedMoeLayer::run_waves`]: `M=1` uses zero-sort `launch_m1`,
     /// `M>1` uses grouped `BM=16` `launch_grouped`, and steps with `active_unique > n_slots` split
     /// cleanly across slot-sized waves without double-counting experts.
+    /// Return the index of the next tiered layer at or after `from`, if any.
+    #[inline]
+    fn next_tiered_layer_idx(&self, from: usize) -> Option<usize> {
+        self.tiered_layers.iter().enumerate().skip(from).find_map(|(idx, &t)| t.then_some(idx))
+    }
+
+    /// Enqueue non-blocking async H2D prefetch for `il` (if it is `Tiered`) using the previous
+    /// step's deduplicated active experts capped to `n_slots`. Default ON (`TLLM_LING_PREFETCH=0` disables).
+    fn prefetch_tiered_layer(&self, il: usize) -> Result<()> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| std::env::var("TLLM_LING_PREFETCH").map_or(true, |v| v != "0"));
+        if !enabled || self.capturing.get() || !self.tiered_layers.get(il).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let last_eids = self.last_active_eids.borrow()[il].clone();
+        if last_eids.is_empty() {
+            return Ok(());
+        }
+        let Ffn::Moe(w) = &self.layers[il].ffn else {
+            return Ok(());
+        };
+        let MoeExperts::Tiered { layer: unified, .. } = &w.experts else {
+            return Ok(());
+        };
+        let mut um = unified.borrow_mut();
+        let cap = um.tracker.n_slots();
+        let predicted: Vec<usize> = last_eids.into_iter().take(cap).collect();
+        if !predicted.is_empty() {
+            let _ = um.prefetch_experts(&self.s, &predicted, DEFAULT_PREFETCH_LEAD_TICKS, &[])?;
+        }
+        Ok(())
+    }
+
     fn run_unified_tiered_moe(
         &self,
         sc: &mut Scratch,
         layer: &Layer,
         unified: &std::cell::RefCell<UnifiedMoeLayer>,
         rows: usize,
+        il: usize,
     ) -> Result<()> {
         let c = &self.cfg;
         let i8m = self.i8moe.as_ref().context("tiered MoE requires I8MoeKernels")?;
@@ -2142,13 +2192,25 @@ impl LingBackend {
         if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
             self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
         }
-        self.s.synchronize()?;
         let ids_u32 = self.s.clone_dtoh(&sc.ids.slice(0..n_pairs))?;
         let active_eids: Vec<usize> = ids_u32.iter().map(|&e| e as usize).collect();
         let mut wts_host: Option<Vec<f32>> = None;
         self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
 
         let mut um = unified.borrow_mut();
+        {
+            let cap = um.tracker.n_slots();
+            let mut dedup = Vec::with_capacity(active_eids.len().min(cap));
+            for &e in &active_eids {
+                if !dedup.contains(&e) {
+                    dedup.push(e);
+                    if dedup.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            self.last_active_eids.borrow_mut()[il] = dedup;
+        }
         let mut first_wave = true;
         um.run_waves(&self.s, &active_eids, &[], |um_ref, plan| {
             let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
@@ -2345,7 +2407,7 @@ impl LingBackend {
         Ok(())
     }
 
-    fn run_ffn(&self, sc: &mut Scratch, layer: &Layer, rows: usize) -> Result<()> {
+    fn run_ffn(&self, sc: &mut Scratch, layer: &Layer, rows: usize, il: usize) -> Result<()> {
         let c = &self.cfg;
         match &layer.ffn {
             Ffn::Pending => bail!("layer experts not loaded"),
@@ -2391,7 +2453,7 @@ impl LingBackend {
                     }
                     MoeExperts::Tiered { layer: unified, .. } => {
                         if !self.skipped("moe") {
-                            self.run_unified_tiered_moe(sc, layer, unified, rows)?;
+                            self.run_unified_tiered_moe(sc, layer, unified, rows, il)?;
                         }
                     }
                     MoeExperts::ResidentRaw { gate, up, down } => {
@@ -2488,9 +2550,12 @@ impl LingBackend {
         // FFN output is carried into the next layer's norm (`pend`)
         let fuse = rows == 1 && h.is_multiple_of(32) && !self.prof && self.skip.borrow().is_empty();
         let mut pend = false;
-        for layer in &self.layers {
+        for (il, layer) in self.layers.iter().enumerate() {
             if self.skipped("layers") {
                 break;
+            }
+            if il == 0 && self.tiered_layers.first().copied().unwrap_or(false) {
+                self.prefetch_tiered_layer(0)?;
             }
             if fuse {
                 if pend {
@@ -2561,7 +2626,10 @@ impl LingBackend {
                 }
             }
             if !self.skipped("ffn") {
-                self.run_ffn(sc, layer, rows)?;
+                self.run_ffn(sc, layer, rows, il)?;
+                if self.next_tiered_layer_idx(il + 1) == Some(il + 1) {
+                    self.prefetch_tiered_layer(il + 1)?;
+                }
             }
             if fuse {
                 pend = true;
@@ -3434,12 +3502,12 @@ mod tests {
         {
             *be.skip.borrow_mut() = skip.to_string();
             if skip.is_empty() {
-                be.run_ffn(&mut sc, layer, rows).unwrap();
+                be.run_ffn(&mut sc, layer, rows, be.cfg.n_dense).unwrap();
             }
             be.s.synchronize().unwrap();
             let t = std::time::Instant::now();
             for _ in 0..5 {
-                be.run_ffn(&mut sc, layer, rows).unwrap();
+                be.run_ffn(&mut sc, layer, rows, be.cfg.n_dense).unwrap();
             }
             be.s.synchronize().unwrap();
             eprintln!("MOE rows={rows} {name}: {:.3} ms/layer", t.elapsed().as_secs_f64() * 200.0);
@@ -3456,7 +3524,7 @@ mod tests {
             *be.skip.borrow_mut() = skip.to_string();
             be.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
             for _ in 0..10 {
-                be.run_ffn(&mut sc, layer, rows).unwrap();
+                be.run_ffn(&mut sc, layer, rows, be.cfg.n_dense).unwrap();
             }
             let g = be.s.end_capture(sys::CUgraphInstantiate_flags(0)).unwrap().unwrap();
             g.upload().unwrap();

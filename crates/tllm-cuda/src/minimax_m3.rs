@@ -65,7 +65,9 @@ use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{rope_neox_tables_range, rope_tables, Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
-use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
+use crate::unified_moe::{
+    PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+};
 use crate::w4_marlin::{CanonicalLinear, I8MoeKernels, I8tcKind, W4MarlinKernels};
 
 // ---------------------------------------------------------------------------------------------
@@ -749,6 +751,30 @@ struct LayerW {
     ffn: FfnW,
 }
 
+/// Return the index of the next tiered layer at or after `from`, if any.
+#[inline]
+fn next_tiered_layer_idx(is_tiered: &[bool], from: usize) -> Option<usize> {
+    is_tiered.iter().enumerate().skip(from).find_map(|(idx, &t)| t.then_some(idx))
+}
+
+/// Filter, deduplicate (preserving first-seen order), and cap predicted expert IDs
+/// to `[e_lo, e_hi)` and at most `n_slots` entries so lookahead prefetch never thrashes slots.
+fn cap_local_prefetch_eids(eids: &[usize], e_lo: usize, e_hi: usize, n_slots: usize) -> Vec<usize> {
+    if n_slots == 0 || e_lo >= e_hi {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(eids.len().min(n_slots));
+    for &e in eids {
+        if (e_lo..e_hi).contains(&e) && !out.contains(&e) {
+            out.push(e);
+            if out.len() >= n_slots {
+                break;
+            }
+        }
+    }
+    out
+}
+
 struct DevW {
     ctx: Arc<CudaContext>,
     s: Arc<CudaStream>,
@@ -760,6 +786,7 @@ struct DevW {
     lm_n_out: usize,
     output_norm: CudaSlice<f32>,
     layers: Vec<LayerW>,
+    tiered_layers: Vec<bool>,
     e_lo: usize,
     e_hi: usize,
     attn_sharded: bool,
@@ -933,6 +960,8 @@ pub struct MiniMaxM3Backend {
     scs: Vec<Scratch>,
     ar_attn: Vec<CudaSlice<f32>>,
     ar_ffn: Vec<CudaSlice<f32>>,
+    /// Per-rank, per-layer deduplicated local active experts from the previous step for async H2D prefetch.
+    last_active_eids: Vec<Vec<Vec<usize>>>,
     seqs: HashMap<SeqId, SeqState>,
     free_blocks: Vec<u32>,
     num_kv_blocks: usize,
@@ -1680,6 +1709,10 @@ impl MiniMaxM3Backend {
                 }
             }
 
+            let tiered_layers: Vec<bool> = layers
+                .iter()
+                .map(|l| matches!(&l.ffn, FfnW::Moe(mw) if matches!(&mw.experts, MoeExperts::Tiered { .. })))
+                .collect();
             Ok((
                 DevW {
                     ctx: ctxs[gi].clone(),
@@ -1692,6 +1725,7 @@ impl MiniMaxM3Backend {
                     lm_n_out,
                     output_norm,
                     layers,
+                    tiered_layers,
                     e_lo,
                     e_hi,
                     attn_sharded,
@@ -1756,6 +1790,7 @@ impl MiniMaxM3Backend {
             idx_pools[0].iter().filter(|p| p.is_some()).count(),
         );
 
+        let last_active_eids = vec![vec![Vec::new(); cfg.n_layers]; devs.len()];
         Ok(Self {
             cfg,
             tp,
@@ -1765,6 +1800,7 @@ impl MiniMaxM3Backend {
             scs,
             ar_attn,
             ar_ffn,
+            last_active_eids,
             seqs: HashMap::new(),
             free_blocks,
             num_kv_blocks,
@@ -2546,23 +2582,25 @@ impl RankCtx<'_> {
         out: &mut CudaSlice<f32>,
         rows: usize,
         limit: f32,
+        last_eids: &mut Vec<usize>,
     ) -> Result<()> {
         let c = self.c;
         let i8m = self.d.i8moe.as_ref().context("minimax-m3: tiered MoE requires I8MoeKernels")?;
         let n_pairs = rows * c.top_k;
         let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
-        self.k.quantize_act_q8(&mut sc.a_xn, &sc.xn, (rows * c.hidden / 32) as u32)?;
-        self.s().synchronize()?;
         let ids_u32 = self.s().clone_dtoh(&sc.ids.slice(0..n_pairs))?;
         let active_eids: Vec<usize> =
             ids_u32.iter().map(|&e| e as usize).filter(|&e| (e_lo..e_hi).contains(&e)).collect();
         let mut wts_host: Option<Vec<f32>> = None;
         self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
         if active_eids.is_empty() {
+            last_eids.clear();
             return Ok(());
         }
+        self.k.quantize_act_q8(&mut sc.a_xn, &sc.xn, (rows * c.hidden / 32) as u32)?;
 
         let mut um = unified.borrow_mut();
+        *last_eids = cap_local_prefetch_eids(&active_eids, e_lo, e_hi, um.tracker.n_slots());
         let mut first_wave = true;
         um.run_waves(self.s(), &active_eids, &[], |um_ref, plan| {
             let multi_wave = !first_wave || !plan.deferred_wave.is_empty();
@@ -2789,6 +2827,7 @@ impl RankCtx<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn moe(
         &self,
         sc: &mut Scratch,
@@ -2797,6 +2836,7 @@ impl RankCtx<'_> {
         rows: usize,
         rank0: bool,
         world: usize,
+        last_eids: &mut Vec<usize>,
     ) -> Result<()> {
         let c = self.c;
         let (d, nff, tk, ne) = (c.hidden as u32, mw.n_ff as u32, c.top_k as u32, c.n_experts as u32);
@@ -2821,7 +2861,7 @@ impl RankCtx<'_> {
                 self.run_unified_resident_moe(sc, mw.n_ff, um, out, rows, limit)?;
             }
             MoeExperts::Tiered { layer: unified, .. } => {
-                self.run_unified_tiered_moe(sc, mw.n_ff, unified, out, rows, limit)?;
+                self.run_unified_tiered_moe(sc, mw.n_ff, unified, out, rows, limit, last_eids)?;
             }
             MoeExperts::ResidentRaw { gate, up, down } => {
                 // In multi-GPU EP, raw fallback tables alias foreign experts to a local slot;
@@ -3006,6 +3046,28 @@ impl MiniMaxM3Backend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Enqueue non-blocking async H2D prefetch for `il` (if it is `Tiered`) using the previous
+    /// step's deduplicated local active experts capped to `n_slots`. Default ON (`TLLM_MINIMAX_PREFETCH=0` disables).
+    fn prefetch_tiered_layer(d: &DevW, il: usize, last_eids: &[usize]) -> Result<()> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| std::env::var("TLLM_MINIMAX_PREFETCH").map_or(true, |v| v != "0"));
+        if !enabled || last_eids.is_empty() || !d.tiered_layers.get(il).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let FfnW::Moe(mw) = &d.layers[il].ffn else {
+            return Ok(());
+        };
+        let MoeExperts::Tiered { layer: unified, .. } = &mw.experts else {
+            return Ok(());
+        };
+        let mut um = unified.borrow_mut();
+        let predicted = cap_local_prefetch_eids(last_eids, d.e_lo, d.e_hi, um.tracker.n_slots());
+        if !predicted.is_empty() {
+            let _ = um.prefetch_experts(&d.s, &predicted, DEFAULT_PREFETCH_LEAD_TICKS, &[])?;
+        }
+        Ok(())
+    }
+
     fn run_inner(
         &mut self,
         tokens: &[u32],
@@ -3059,6 +3121,9 @@ impl MiniMaxM3Backend {
                 let k = &self.tp.kernels[gi];
                 let sc = &mut self.scs[gi];
                 let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                if il == 0 && d.tiered_layers.first().copied().unwrap_or(false) {
+                    Self::prefetch_tiered_layer(d, 0, &self.last_active_eids[gi][0])?;
+                }
                 k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].attn_norm, c.eps, rows as u32, n as u32)?;
                 let ipool = self.idx_pools[gi][il].as_mut();
                 let attn_dst = if attn_sharded { Some(&mut self.ar_attn[gi]) } else { None };
@@ -3091,7 +3156,10 @@ impl MiniMaxM3Backend {
                         k.add_assign(&mut sc.x, &sc.ffn_out, (rows * n) as u32)?;
                     }
                     FfnW::Moe(mw) => {
-                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w)?;
+                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w, &mut self.last_active_eids[gi][il])?;
+                        if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                            Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                        }
                     }
                 }
             }
@@ -3254,6 +3322,9 @@ impl MiniMaxM3Backend {
                 let k = &self.tp.kernels[gi];
                 let sc = &mut self.scs[gi];
                 let rc = RankCtx { c, d, k, block_size: self.block_size, score_cap: self.score_cap };
+                if il == 0 && d.tiered_layers.first().copied().unwrap_or(false) {
+                    Self::prefetch_tiered_layer(d, 0, &self.last_active_eids[gi][0])?;
+                }
                 k.rms_norm(&mut sc.xn, &sc.x, &d.layers[il].attn_norm, c.eps, rows as u32, n as u32)?;
                 let ipool = self.idx_pools[gi][il].as_mut();
                 let attn_dst = if attn_sharded { Some(&mut self.ar_attn[gi]) } else { None };
@@ -3294,7 +3365,10 @@ impl MiniMaxM3Backend {
                         k.add_assign(&mut sc.x, &sc.ffn_out, (rows * n) as u32)?;
                     }
                     FfnW::Moe(mw) => {
-                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w)?;
+                        rc.moe(sc, mw, &mut self.ar_ffn[gi], rows, gi == 0, w, &mut self.last_active_eids[gi][il])?;
+                        if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                            Self::prefetch_tiered_layer(&self.devs[gi], il + 1, &self.last_active_eids[gi][il + 1])?;
+                        }
                     }
                 }
             }

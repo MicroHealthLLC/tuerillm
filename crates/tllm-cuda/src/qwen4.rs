@@ -82,7 +82,10 @@ pub struct Q4Config {
 impl Q4Config {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.architecture().unwrap_or("");
-        ensure!(arch == "qwen4exp", "not a Qwen4 GGUF (architecture {arch:?})");
+        ensure!(
+            matches!(arch, "qwen4exp" | "agnes_moe" | "agnes_pro"),
+            "not a Qwen4/Agnes GGUF (architecture {arch:?})"
+        );
         let u = |k: &str| g.arch_key(k).and_then(Value::as_u64);
         let need = |k: &str| u(k).with_context(|| format!("missing {arch}.{k}"));
         let arr_u64 = |k: &str| -> Vec<u64> {
@@ -193,6 +196,145 @@ impl Q4Config {
 // Kernels
 // ---------------------------------------------------------------------------------------------
 
+/// Inline PTX kernels specific to Qwen4 (compiled directly via `cuModuleLoadData`, no nvrtc).
+const QWEN4_PTX: &str = r#"
+.version 7.0
+.target sm_75
+.address_size 64
+
+// Fused SwiGLU + ActQ8 quantization:
+//   val = (gate / (1 + exp(-gate))) * up
+//   out_q8[blk] = { f32 d, i32 sum_q, i8 qs[32] }  (40 bytes per 32-element block)
+// Matches `quantize_act_q8_f32` layout, rounding, zero/NaN guards, and clamping:
+//   amax  = max_{j=0..31} |val[j]|
+//   d     = (amax > 0) ? (amax / 127.0) : 0.0
+//   id    = (amax > 0) ? (127.0 / amax) : 0.0
+//   qi    = clamp(trunc(val * id +/- 0.5), -127, 127)  (NaN -> 0)
+//   sum_q = sum_{j=0..31} qi[j]
+// One warp (32 lanes) processes one 32-element block; CTA size may be any multiple of 32.
+.visible .entry q4_silu_mul_quant_q8(
+	.param .u64 p_out_q8,
+	.param .u64 p_gate,
+	.param .u64 p_up,
+	.param .u32 p_n_elems
+)
+{
+	.reg .pred %p<13>;
+	.reg .b32 %r<48>;
+	.reg .b64 %rd<10>;
+
+	ld.param.u32 %r0, [p_n_elems];
+	shr.u32 %r1, %r0, 5;
+
+	mov.u32 %r2, %tid.x;
+	shr.u32 %r3, %r2, 5;
+	mov.u32 %r4, %ctaid.x;
+	mov.u32 %r5, %ntid.x;
+	shr.u32 %r6, %r5, 5;
+	mad.lo.u32 %r7, %r4, %r6, %r3;
+	setp.ge.u32 %p0, %r7, %r1;
+	@%p0 bra DONE;
+
+	and.b32 %r8, %r2, 31;
+	shl.b32 %r9, %r7, 5;
+	or.b32 %r10, %r9, %r8;
+
+	ld.param.u64 %rd0, [p_out_q8];
+	ld.param.u64 %rd1, [p_gate];
+	ld.param.u64 %rd2, [p_up];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+
+	mul.wide.u32 %rd3, %r10, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	add.u64 %rd5, %rd2, %rd3;
+	ld.global.b32 %r11, [%rd4];
+	ld.global.b32 %r12, [%rd5];
+
+	// val = (g / (1 + exp(-g))) * u
+	mul.rn.f32 %r13, %r11, 0fBFB8AA3B;
+	ex2.approx.ftz.f32 %r13, %r13;
+	add.rn.f32 %r13, %r13, 0f3F800000;
+	rcp.rn.f32 %r13, %r13;
+	mul.rn.f32 %r13, %r11, %r13;
+	mul.rn.f32 %r14, %r13, %r12;
+
+	// av = (v < 0.0) ? -v : v
+	setp.lt.f32 %p1, %r14, 0f00000000;
+	neg.f32 %r15, %r14;
+	selp.f32 %r16, %r15, %r14, %p1;
+
+	// warp_max_f32(av)
+	shfl.sync.bfly.b32 %r17, %r16, 16, 0x1f, 0xffffffff;
+	setp.lt.f32 %p2, %r16, %r17;
+	selp.f32 %r18, %r17, %r16, %p2;
+	shfl.sync.bfly.b32 %r19, %r18, 8, 0x1f, 0xffffffff;
+	setp.lt.f32 %p3, %r18, %r19;
+	selp.f32 %r20, %r19, %r18, %p3;
+	shfl.sync.bfly.b32 %r21, %r20, 4, 0x1f, 0xffffffff;
+	setp.lt.f32 %p4, %r20, %r21;
+	selp.f32 %r22, %r21, %r20, %p4;
+	shfl.sync.bfly.b32 %r23, %r22, 2, 0x1f, 0xffffffff;
+	setp.lt.f32 %p5, %r22, %r23;
+	selp.f32 %r24, %r23, %r22, %p5;
+	shfl.sync.bfly.b32 %r25, %r24, 1, 0x1f, 0xffffffff;
+	setp.lt.f32 %p6, %r24, %r25;
+	selp.f32 %r26, %r25, %r24, %p6;
+
+	// id = (amax > 0.0) ? (127.0 / amax) : 0.0
+	setp.gt.f32 %p7, %r26, 0f00000000;
+	div.rn.f32 %r27, 0f42FE0000, %r26;
+	selp.f32 %r28, %r27, 0f00000000, %p7;
+	mul.rn.f32 %r29, %r14, %r28;
+
+	// qi = clamp(trunc(sc >= 0 ? sc + 0.5 : sc - 0.5), -127, 127) (NaN -> 0)
+	setp.ltu.f32 %p8, %r29, 0f00000000;
+	selp.f32 %r30, 0fBF000000, 0f3F000000, %p8;
+	add.rn.f32 %r31, %r29, %r30;
+	setp.ltu.f32 %p9, %r31, 0fCF000000;
+	cvt.rzi.s32.f32 %r32, %r31;
+	selp.b32 %r33, -2147483648, %r32, %p9;
+	setp.gt.f32 %p10, %r31, 0f4EFFFFFF;
+	selp.b32 %r34, 2147483647, %r33, %p10;
+	setp.nan.f32 %p11, %r31, %r31;
+	selp.b32 %r35, 0, %r34, %p11;
+	max.s32 %r36, %r35, -127;
+	min.s32 %r37, %r36, 127;
+
+	// warp_sum_i32(qi)
+	shfl.sync.bfly.b32 %r38, %r37, 16, 0x1f, 0xffffffff;
+	add.s32 %r39, %r37, %r38;
+	shfl.sync.bfly.b32 %r40, %r39, 8, 0x1f, 0xffffffff;
+	add.s32 %r41, %r39, %r40;
+	shfl.sync.bfly.b32 %r42, %r41, 4, 0x1f, 0xffffffff;
+	add.s32 %r43, %r41, %r42;
+	shfl.sync.bfly.b32 %r44, %r43, 2, 0x1f, 0xffffffff;
+	add.s32 %r45, %r43, %r44;
+	shfl.sync.bfly.b32 %r46, %r45, 1, 0x1f, 0xffffffff;
+
+	// dst = out_q8 + blk * 40
+	mul.wide.u32 %rd6, %r7, 40;
+	add.u64 %rd7, %rd0, %rd6;
+
+	setp.ne.u32 %p12, %r8, 0;
+	@%p12 bra WRITE_Q;
+	add.s32 %r47, %r45, %r46;
+	div.rn.f32 %r27, %r26, 0f42FE0000;
+	selp.f32 %r27, %r27, 0f00000000, %p7;
+	st.global.b32 [%rd7], %r27;
+	st.global.b32 [%rd7+4], %r47;
+
+WRITE_Q:
+	cvt.u64.u32 %rd8, %r8;
+	add.u64 %rd9, %rd7, %rd8;
+	st.global.b8 [%rd9+8], %r37;
+
+DONE:
+	ret;
+}
+"#;
+
 struct Q4Kernels {
     hc_norm: CudaFunction,
     hc_act: CudaFunction,
@@ -219,6 +361,7 @@ struct Q4Kernels {
     sh_gu: CudaFunction,
     gemv_q8: CudaFunction,
     silu_mul: CudaFunction,
+    silu_mul_quant_q8: CudaFunction,
     attn_prep: CudaFunction,
     attn: CudaFunction,
     idx_q: CudaFunction,
@@ -239,6 +382,7 @@ impl Q4Kernels {
             Err(_) => KERNELS_PTX.to_string(),
         };
         let module = s.context().load_module(Ptx::from_src(src)).context("JIT-load Qwen4 PTX")?;
+        let inline_mod = s.context().load_module(Ptx::from_src(QWEN4_PTX)).context("JIT-load Qwen4 inline PTX")?;
         let f = |n: &str| {
             module.load_function(n).with_context(|| {
                 format!(
@@ -279,6 +423,7 @@ impl Q4Kernels {
             sh_gu: f("q4_sh_gu_f32")?,
             gemv_q8: f("q4_gemv_q8_0_f32")?,
             silu_mul: f("q4_silu_mul_f32")?,
+            silu_mul_quant_q8: inline_mod.load_function("q4_silu_mul_quant_q8")?,
             attn_prep: f("q4_attn_prep_f32")?,
             attn: f("q4_attn_f32")?,
             idx_q: f("q4_idx_q_f32")?,
@@ -736,6 +881,9 @@ struct Scratch {
     pair_out: CudaSlice<f32>,
     /// router last-block counters (one per row, zero between launches)
     counter: CudaSlice<u32>,
+    /// reusable host staging buffers for per-step RoPE tables (avoids per-token `Vec` allocations)
+    h_cs: Vec<f32>,
+    h_cs_pool: Vec<f32>,
 }
 
 /// most query rows whose sparse selection runs in one launch
@@ -818,6 +966,8 @@ impl Scratch {
             tmeta: s.alloc_zeros::<u32>(1)?,
             pair_out: f(rows * cfg.top_k * d)?,
             counter: s.alloc_zeros::<u32>(rows.max(1))?,
+            h_cs: vec![0.0f32; (rows * cfg.rot).max(1)],
+            h_cs_pool: vec![0.0f32; (rows.max(rows / cfg.idx_ratio + 2) * cfg.rot).max(1)],
         })
     }
 }
@@ -851,6 +1001,8 @@ pub struct Qwen4Backend {
     layers: Vec<Layer>,
     head: HcW,
     lm_head: QuantWeight,
+    /// precomputed RoPE inverse frequencies (`[rot / 2]`), avoiding per-token `f64::powf`
+    rope_inv_freq: Vec<f64>,
     gguf: Arc<Gguf>,
     seqs: HashMap<SeqId, SeqState>,
     sc: std::cell::RefCell<Option<Scratch>>,
@@ -920,19 +1072,33 @@ fn bf16_row(src: &[u8], out: &mut [f32]) {
     }
 }
 
-/// `[m, rot]` rows of `cos[0..rot/2] | sin[0..rot/2]` for positions `pos0 + i * stride`.
-fn rope_table(pos0: usize, m: usize, stride: usize, rot: usize, theta: f64) -> Vec<f32> {
-    let half = rot / 2;
-    let mut out = vec![0.0f32; m * rot];
+fn rope_inv_freq(rot: usize, theta: f64) -> Vec<f64> {
+    debug_assert_eq!(rot % 2, 0, "RoPE rotary dim must be even");
+    (0..rot / 2).map(|i| theta.powf(-(2.0 * i as f64) / rot as f64)).collect()
+}
+
+/// Fill `[m, rot]` rows of `cos[0..rot/2] | sin[0..rot/2]` for positions `pos0 + i * stride`.
+fn fill_rope_table(inv_freq: &[f64], pos0: usize, m: usize, stride: usize, out: &mut [f32]) {
+    let half = inv_freq.len();
+    let rot = half * 2;
+    debug_assert_eq!(out.len(), m * rot);
     for r in 0..m {
         let pos = (pos0 + r * stride) as f64;
-        for i in 0..half {
-            let freq = theta.powf(-(2.0 * i as f64) / rot as f64);
+        let row = &mut out[r * rot..(r + 1) * rot];
+        for (i, &freq) in inv_freq.iter().enumerate() {
             let a = pos * freq;
-            out[r * rot + i] = a.cos() as f32;
-            out[r * rot + half + i] = a.sin() as f32;
+            row[i] = a.cos() as f32;
+            row[half + i] = a.sin() as f32;
         }
     }
+}
+
+/// `[m, rot]` rows of `cos[0..rot/2] | sin[0..rot/2]` for positions `pos0 + i * stride`.
+#[cfg(test)]
+fn rope_table(pos0: usize, m: usize, stride: usize, rot: usize, theta: f64) -> Vec<f32> {
+    let inv_freq = rope_inv_freq(rot, theta);
+    let mut out = vec![0.0f32; m * rot];
+    fill_rope_table(&inv_freq, pos0, m, stride, &mut out);
     out
 }
 
@@ -1316,6 +1482,7 @@ impl Qwen4Backend {
         let has_i8_experts = i8_moe.is_some()
             && layers.iter().any(|lw| matches!(lw.moe.experts, MoeExperts::ResidentUnified(_) | MoeExperts::Tiered(_)));
         let sc = Scratch::new(&s, &cfg, max_rows, opts.max_context, has_i8_experts)?;
+        let rope_inv_freq = rope_inv_freq(cfg.rot, cfg.rope_theta);
         Ok(Self {
             cfg,
             ctx,
@@ -1328,6 +1495,7 @@ impl Qwen4Backend {
             layers,
             head,
             lm_head,
+            rope_inv_freq,
             gguf: g,
             seqs: HashMap::new(),
             sc: std::cell::RefCell::new(Some(sc)),
@@ -1464,9 +1632,22 @@ impl Qwen4Backend {
         let eos = c.ple_eos as u64;
         let n_prev = c.ple_ngram - 1;
         let mut out = vec![0.0f32; tokens.len() * n_heads * hd];
-        let mut hist: Vec<u64> = st.ple_prev.iter().map(|&x| x as u64).collect(); // oldest first
+        let mut hist_stack = [0u64; 16];
+        let mut hist_vec: Vec<u64>;
+        let hist: &mut [u64] = if n_prev <= hist_stack.len() {
+            for (d, &x) in hist_stack[..n_prev].iter_mut().zip(st.ple_prev.iter()) {
+                *d = x as u64;
+            }
+            &mut hist_stack[..n_prev]
+        } else {
+            hist_vec = st.ple_prev.iter().map(|&x| x as u64).collect();
+            &mut hist_vec
+        };
+        let mut ctx_stack = [0u64; 16];
+        let mut ctx_vec = if c.ple_ngram > ctx_stack.len() { vec![0u64; c.ple_ngram] } else { Vec::new() };
         for (i, &tok) in tokens.iter().enumerate() {
-            let mut ctx = vec![0u64; c.ple_ngram];
+            let ctx: &mut [u64] =
+                if c.ple_ngram <= ctx_stack.len() { &mut ctx_stack[..c.ple_ngram] } else { &mut ctx_vec };
             ctx[0] = tok as u64;
             let mut cut = false;
             for s in 1..c.ple_ngram {
@@ -1492,10 +1673,14 @@ impl Qwen4Backend {
                     }
                 }
             }
-            hist.remove(0);
-            hist.push(tok as u64);
+            if n_prev > 0 {
+                hist.rotate_left(1);
+                hist[n_prev - 1] = tok as u64;
+            }
         }
-        st.ple_prev = hist.iter().map(|&x| x as u32).collect();
+        for (d, &x) in st.ple_prev.iter_mut().zip(hist.iter()) {
+            *d = x as u32;
+        }
         Ok(out)
     }
 
@@ -1523,6 +1708,29 @@ impl Qwen4Backend {
     /// Quantize `n` floats of `x` into `ActQ8` blocks (the int8 operand of the dp4a GEMVs).
     fn quant(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize) -> Result<()> {
         self.k.quantize_act_q8(a, x, (n / 32) as u32)
+    }
+
+    /// Fused `a_mid = ActQ8(silu(mid) * mid_up)` replacing `silu_inplace + mul_assign + quant`
+    /// (`-2` kernel launches and `-2` full DRAM/L2 passes per MoE layer). Falls back to the unfused
+    /// sequence only when `TLLM_Q4_TRACE` is actively inspecting `sc.mid`.
+    fn silu_mul_quant_q8(&self, sc: &mut Scratch, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        debug_assert!(n.is_multiple_of(32), "ActQ8 element count {n} must be a multiple of 32");
+        if self.trace.get() && !self.capturing.get() {
+            self.k.silu_inplace(&mut sc.mid, n as u32)?;
+            self.k.mul_assign(&mut sc.mid, &sc.mid_up, n as u32)?;
+            return self.quant(&mut sc.a_mid, &sc.mid, n);
+        }
+        let n_elems = n as u32;
+        let n_blocks = n_elems >> 5;
+        let mut lb = self.s.launch_builder(&self.qk.silu_mul_quant_q8);
+        lb.arg(&mut sc.a_mid).arg(&sc.mid).arg(&sc.mid_up).arg(&n_elems);
+        // SAFETY: `sc.a_mid` holds at least `n / 32` 40-byte ActQ8 blocks; `sc.mid` and `sc.mid_up`
+        // hold at least `n` floats; CTA = 128 threads (4 warps = 4 blocks/CTA).
+        unsafe { lb.launch(cfg1((n_blocks.div_ceil(4), 1), 128)) }?;
+        Ok(())
     }
 
     /// `y = W x`; at `m == 1` the pre-quantized `act` of `x` feeds the dp4a GEMV paths.
@@ -1717,21 +1925,32 @@ impl Qwen4Backend {
 
     fn run_ple(&self, sc: &mut Scratch, w: &PleW, st: &mut SeqState, m: usize) -> Result<()> {
         let c = &self.cfg;
-        let ple_k_done = if let Some(c) = &self.canon {
-            c.try_matmul(&self.k, &w.key, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?
+        let ple_in = w.key.n_in;
+        let ple_act = if w.key.n_in == w.value.n_in
+            && ple_in.is_multiple_of(32)
+            && ple_in <= c.hidden
+            && (w.key.i8tc.is_some() || w.value.i8tc.is_some())
+        {
+            self.quant(&mut sc.a_mixed, &sc.ple_emb, m * ple_in)?;
+            Some(&sc.a_mixed)
+        } else {
+            None
+        };
+        let ple_k_done = if let Some(can) = &self.canon {
+            can.try_matmul(&self.k, &w.key, &mut sc.ple_key, &sc.ple_emb, ple_act, m as u32)?
         } else {
             false
         };
         if !ple_k_done {
-            w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, None, m as u32)?;
+            w.key.matmul(&self.k, &mut sc.ple_key, &sc.ple_emb, ple_act, m as u32)?;
         }
-        let ple_v_done = if let Some(c) = &self.canon {
-            c.try_matmul(&self.k, &w.value, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?
+        let ple_v_done = if let Some(can) = &self.canon {
+            can.try_matmul(&self.k, &w.value, &mut sc.ple_val, &sc.ple_emb, ple_act, m as u32)?
         } else {
             false
         };
         if !ple_v_done {
-            w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, None, m as u32)?;
+            w.value.matmul(&self.k, &mut sc.ple_val, &sc.ple_emb, ple_act, m as u32)?;
         }
         let (d, hc, eps) = (c.hidden as u32, c.hc as u32, c.eps);
         {
@@ -1990,9 +2209,7 @@ impl Qwen4Backend {
             false,
         )?;
         let mid_n = n_pairs * c.n_ff_exp;
-        self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
-        self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
-        self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
+        self.silu_mul_quant_q8(sc, mid_n)?;
         self.mark("k_moe_up");
         self.s.memset_zeros(&mut sc.blk.slice_mut(0..m * c.hidden))?;
         um.down.launch(
@@ -2074,9 +2291,7 @@ impl Qwen4Backend {
                         false,
                     )?;
                     let mid_n = n_pairs * c.n_ff_exp;
-                    self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
-                    self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
-                    self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
+                    self.silu_mul_quant_q8(sc, mid_n)?;
                     self.mark("k_moe_up");
                     um_ref.down.launch(
                         i8m,
@@ -2150,9 +2365,7 @@ impl Qwen4Backend {
                             false,
                         )?;
                         let mid_n = wave_k * c.n_ff_exp;
-                        self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
-                        self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
-                        self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
+                        self.silu_mul_quant_q8(sc, mid_n)?;
                         self.mark("k_moe_up");
                         um_ref.down.launch(
                             i8m,
@@ -2232,9 +2445,7 @@ impl Qwen4Backend {
                         false,
                     )?;
                     let mid_n = n_pairs * c.n_ff_exp;
-                    self.k.silu_inplace(&mut sc.mid, mid_n as u32)?;
-                    self.k.mul_assign(&mut sc.mid, &sc.mid_up, mid_n as u32)?;
-                    self.quant(&mut sc.a_mid, &sc.mid, mid_n)?;
+                    self.silu_mul_quant_q8(sc, mid_n)?;
                     self.mark("k_moe_up");
                     um_ref.down.launch(
                         i8m,
@@ -2439,11 +2650,14 @@ impl Qwen4Backend {
             let ple = self.ple_rows(st, tokens)?;
             self.s.memcpy_htod(&ple, &mut sc.ple_emb.slice_mut(0..ple.len()))?;
         }
-        let cs = rope_table(start_pos, m, 1, c.rot, c.rope_theta);
-        self.s.memcpy_htod(&cs, &mut sc.cs.slice_mut(0..cs.len()))?;
+        let cs_len = m * c.rot;
+        fill_rope_table(&self.rope_inv_freq, start_pos, m, 1, &mut sc.h_cs[..cs_len]);
+        self.s.memcpy_htod(&sc.h_cs[..cs_len], &mut sc.cs.slice_mut(0..cs_len))?;
         let ratio = c.idx_ratio;
-        let pt = rope_table(start_pos / ratio * ratio, m.div_ceil(ratio).max(1), ratio, c.rot, c.rope_theta);
-        self.s.memcpy_htod(&pt, &mut sc.cs_pool.slice_mut(0..pt.len()))?;
+        let pt_m = m.div_ceil(ratio).max(1);
+        let pt_len = pt_m * c.rot;
+        fill_rope_table(&self.rope_inv_freq, start_pos / ratio * ratio, pt_m, ratio, &mut sc.h_cs_pool[..pt_len]);
+        self.s.memcpy_htod(&sc.h_cs_pool[..pt_len], &mut sc.cs_pool.slice_mut(0..pt_len))?;
         self.s.memcpy_htod(&[start_pos as u32], &mut sc.dpos)?;
         Ok(())
     }
@@ -2614,16 +2828,21 @@ impl Qwen4Backend {
         }
         let ratio = c.idx_ratio;
         let rot = c.rot;
-        let mut cs_all = Vec::with_capacity(m * rot);
-        let mut csp_all = Vec::with_capacity(m * rot);
+        let cs_len = m * rot;
         let mut pos32 = Vec::with_capacity(m);
-        for &pos in positions {
-            cs_all.extend_from_slice(&rope_table(pos, 1, 1, rot, c.rope_theta));
-            csp_all.extend_from_slice(&rope_table(pos / ratio * ratio, 1, ratio, rot, c.rope_theta));
+        for (r, &pos) in positions.iter().enumerate() {
+            fill_rope_table(&self.rope_inv_freq, pos, 1, 1, &mut sc.h_cs[r * rot..(r + 1) * rot]);
+            fill_rope_table(
+                &self.rope_inv_freq,
+                pos / ratio * ratio,
+                1,
+                ratio,
+                &mut sc.h_cs_pool[r * rot..(r + 1) * rot],
+            );
             pos32.push(pos as u32);
         }
-        self.s.memcpy_htod(&cs_all, &mut sc.cs.slice_mut(0..cs_all.len()))?;
-        self.s.memcpy_htod(&csp_all, &mut sc.cs_pool.slice_mut(0..csp_all.len()))?;
+        self.s.memcpy_htod(&sc.h_cs[..cs_len], &mut sc.cs.slice_mut(0..cs_len))?;
+        self.s.memcpy_htod(&sc.h_cs_pool[..cs_len], &mut sc.cs_pool.slice_mut(0..cs_len))?;
         self.s.memcpy_htod(&pos32, &mut sc.dpos_batch.slice_mut(0..m))?;
         Ok(())
     }
@@ -3352,6 +3571,25 @@ mod tests {
         assert!((t[4] - 3.0f64.sin() as f32).abs() < 1e-6);
         let t = rope_table(0, 3, 4, 8, 10000.0);
         assert!((t[8] - 4.0f64.cos() as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qwen4_ptx_silu_mul_quant_q8_sanity() {
+        assert!(QWEN4_PTX.contains(".version 7.0"));
+        assert!(QWEN4_PTX.contains(".target sm_75"));
+        assert!(QWEN4_PTX.contains(".address_size 64"));
+        assert!(QWEN4_PTX.contains(".visible .entry q4_silu_mul_quant_q8("));
+        assert!(QWEN4_PTX.contains("shfl.sync.bfly.b32"));
+        assert!(QWEN4_PTX.contains("mul.wide.u32 %rd6, %r7, 40;"));
+        assert!(QWEN4_PTX.contains("st.global.b8 [%rd9+8], %r37;"));
+        // verify IEEE bit-patterns embedded in PTX match exact f32 constants
+        assert_eq!(f32::from_bits(0xBFB8AA3B), -std::f32::consts::LOG2_E);
+        assert_eq!(f32::from_bits(0x3F800000), 1.0f32);
+        assert_eq!(f32::from_bits(0x42FE0000), 127.0f32);
+        assert_eq!(f32::from_bits(0x3F000000), 0.5f32);
+        assert_eq!(f32::from_bits(0xBF000000), -0.5f32);
+        assert_eq!(f32::from_bits(0xCF000000), -2147483648.0f32);
+        assert_eq!(f32::from_bits(0x4EFFFFFF), 2147483520.0f32);
     }
 
     #[test]

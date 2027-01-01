@@ -575,7 +575,13 @@ impl QuantWeight {
         if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
             && crate::w4_marlin::W4MarlinKernels::supports_i8tc(self.ty, self.n_in)
         {
-            let need = crate::w4_marlin::W4MarlinKernels::i8tc_bytes(self.ty, self.n_in, self.n_out);
+            let need = if crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
+                && crate::w4_marlin::W4MarlinKernels::supports_i8sb(self.ty, self.n_in)
+            {
+                crate::w4_marlin::W4MarlinKernels::i8sb_bytes(self.ty, self.n_in, self.n_out)
+            } else {
+                crate::w4_marlin::W4MarlinKernels::i8tc_bytes(self.ty, self.n_in, self.n_out)
+            };
             return need.saturating_sub(self.bytes.len());
         }
         if !crate::w4_marlin::W4MarlinKernels::supports_direct_repack(self.ty) {
@@ -607,9 +613,28 @@ impl QuantWeight {
         if crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
             && crate::w4_marlin::W4MarlinKernels::supports_i8tc(self.ty, self.n_in)
         {
-            let rep = w4k.repack_i8tc(stream, &self.bytes, self.ty, self.n_in, self.n_out)?;
-            self.bytes = stream.alloc_zeros::<u8>(16)?;
+            let rep = if crate::w4_marlin::W4MarlinKernels::i8sb_enabled()
+                && crate::w4_marlin::W4MarlinKernels::supports_i8sb(self.ty, self.n_in)
+            {
+                w4k.repack_i8sb_dense(stream, self.ty, &self.bytes, self.n_in, self.n_out)?
+            } else {
+                w4k.repack_i8tc(stream, &self.bytes, self.ty, self.n_in, self.n_out)?
+            };
+            let old_len = self.bytes.len();
+            let old_bytes = std::mem::replace(&mut self.bytes, stream.null::<u8>()?);
             self.i8tc = Some(Box::new(rep));
+            let old_stream = old_bytes.stream().clone();
+            let same_stream = Arc::ptr_eq(&old_stream, stream);
+            if !same_stream {
+                stream.synchronize()?;
+            }
+            drop(old_bytes);
+            if old_len >= (1 << 20) && stream.context().mem_get_info().is_ok_and(|(free, _)| free < (1024 << 20)) {
+                crate::w4_marlin::sync_and_trim_pool(stream);
+                if !same_stream {
+                    crate::w4_marlin::sync_and_trim_pool(&old_stream);
+                }
+            }
             return Ok(true);
         }
         if self.ty == GgmlType::Q8_0 {

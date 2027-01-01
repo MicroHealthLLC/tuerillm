@@ -3494,8 +3494,9 @@ impl TpGroup {
     }
 
     /// In-place all-reduce (sum) of one `len`-element f32 buffer per GPU: afterwards every
-    /// `bufs[g]` holds the element-wise sum across all GPUs. Uses `cuEventRecord` +
-    /// `cuStreamWaitEvent` on GPU without stalling the host CPU via `cuStreamSynchronize`.
+    /// `bufs[g]` holds the element-wise sum across all GPUs. Uses the single-kernel GPU-spinning
+    /// P2P/LL/host-spin transport (`TpEventBarrier::all_reduce_gpu_spin`) whenever available,
+    /// falling back to `cuEventRecord` + `cuStreamWaitEvent` + P2P copy otherwise.
     pub fn all_reduce_sum(&self, bufs: &mut [CudaSlice<f32>], len: u32) -> Result<()> {
         let w = self.world();
         if bufs.len() != w {
@@ -3503,6 +3504,28 @@ impl TpGroup {
         }
         if w <= 1 || len == 0 {
             return Ok(());
+        }
+        // Fast path: 1-kernel GPU-spinning all-reduce (zero cuEventRecord/Wait, zero memcpy_dtod).
+        // Safe to launch across `self.streams[0..w]` because each rank has its own CUDA context/stream.
+        if self.events.spin_enabled()
+            && (len as usize) <= SHM_SLOT_FLOATS
+            && std::env::var("TLLM_TP_SPIN_AR").map_or(true, |v| v != "0")
+        {
+            let mut all_ok = true;
+            for (g, buf) in bufs.iter_mut().enumerate() {
+                // SAFETY: binds live context owned by `self.ctxs[g]` before enqueueing rank `g`'s spin kernel.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for tensor-parallel context binding
+                let _ = unsafe { cu::cuCtxSetCurrent(self.ctxs[g].cu_ctx()) };
+                if let Some(res) = self.events.all_reduce_gpu_spin(g, w, &self.kernels[g], buf, len) {
+                    res?;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return Ok(());
+            }
         }
         let n = len as usize;
         if w == 2 {

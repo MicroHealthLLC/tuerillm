@@ -94,6 +94,9 @@ __device__ __forceinline__ uint32_t i8m_q5_to_s8(uint32_t lo4, uint32_t h4) {
 __device__ __forceinline__ uint32_t i8m_q6_to_s8(uint32_t lo4, uint32_t qh8) {
     return __vsub4(lo4 | (i8m_q2_u8(qh8) << 4), 0x20202020u);
 }
+__device__ __forceinline__ uint32_t i8m_q6_hi_u8(uint32_t qh8) {
+    return ((qh8 * 0x00010010u) & 0x00300030u) | ((qh8 * 0x00400400u) & 0x30003000u);
+}
 __device__ __forceinline__ float i8m_e8m0_half(uint32_t e) {
     return (e == 0u) ? (0.5f * 5.87747175e-39f) : __int_as_float((int)((e - 1u) << 23));
 }
@@ -932,8 +935,7 @@ __device__ __forceinline__ void i8m_m1_impl(
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int32_t d = i8m_dp4a_s8s8(b[j][1], a2, i8m_dp4a_s8s8(b[j][0], a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(sh[j]), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(sh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 1) {
@@ -965,12 +967,11 @@ __device__ __forceinline__ void i8m_m1_impl(
             for (int j = 0; j < 8; ++j) {
                 uint32_t u = qw[j];
                 int32_t d = i8m_dp4a_u8s8((u >> 4) & 0x0F0F0F0Fu, a2, i8m_dp4a_u8s8(u & 0x0F0F0F0Fu, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) {
-                    float sw = __half2float(dh[j]) * float(su[j]);
-                    float mn = __half2float(mh[j]) * float(mu[j]);
-                    acc[j] = fmaf(fmaf(float(d), sw, -float(sa) * mn), da, acc[j]);
-                }
+                float sw = __half2float(dh[j]) * float(su[j]);
+                float mn = __half2float(mh[j]) * float(mu[j]);
+                float term = float(d) * sw;
+                if (t == 0) term = fmaf(-float(sa), mn, term);
+                acc[j] = fmaf(term, da, acc[j]);
             }
         }
     } else if constexpr (KIND == 5) {
@@ -1000,8 +1001,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = i8m_iq2_apply_sign(__byte_perm(0x002B1908u, 0u, q16 & 0x3333u), sgb & 0xFu);
                 uint32_t b1 = i8m_iq2_apply_sign(__byte_perm(0x002B1908u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(1u + 2u * (scb[j] & 0xFu)), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(1u + 2u * (scb[j] & 0xFu)), acc[j]);
             }
         }
     } else if constexpr (KIND == 6 || KIND == 10) {
@@ -1033,12 +1033,8 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b1 = i8m_iq2_apply_sign(__byte_perm(MAG_LUT, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
                 int32_t dl = i8m_dp4a_s8s8(b0, a0, 0);
                 int32_t dh_i = i8m_dp4a_s8s8(b1, a2, 0);
-                dl += __shfl_down_sync(0xFFFFFFFFu, dl, 2); dl += __shfl_down_sync(0xFFFFFFFFu, dl, 1);
-                dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 2); dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 1);
-                if (t == 0) {
-                    int32_t slo = (int32_t)(1u + 2u * (scp & 0xFu)), shi = (int32_t)(1u + 2u * (scp >> 4));
-                    acc[j] = fmaf(float(dl * slo + dh_i * shi), da * __half2float(dh[j]), acc[j]);
-                }
+                int32_t slo = (int32_t)(1u + 2u * (scp & 0xFu)), shi = (int32_t)(1u + 2u * (scp >> 4));
+                acc[j] = fmaf(float(dl * slo + dh_i * shi), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 7) {
@@ -1063,20 +1059,17 @@ __device__ __forceinline__ void i8m_m1_impl(
             float da = *reinterpret_cast<const float*>(bp);
             uint32_t a0 = *reinterpret_cast<const uint32_t*>(bp + 8 + t * 4);
             uint32_t a2 = *reinterpret_cast<const uint32_t*>(bp + 24 + t * 4);
-            int32_t sl = i8m_quad_sum(a0), sh_s = i8m_quad_sum(a2);
+            int32_t sl = i8m_dp4a_u8s8(0x01010101u, a0, 0);
+            int32_t sh_s = i8m_dp4a_u8s8(0x01010101u, a2, 0);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 uint32_t q16 = qw[j], sm_lo = smb[j * 2], sm_hi = smb[j * 2 + 1];
                 int32_t dl = i8m_dp4a_u8s8(i8m_q2_u8(q16), a0, 0);
                 int32_t dh_i = i8m_dp4a_u8s8(i8m_q2_u8(q16 >> 8), a2, 0);
-                dl += __shfl_down_sync(0xFFFFFFFFu, dl, 2); dl += __shfl_down_sync(0xFFFFFFFFu, dl, 1);
-                dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 2); dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 1);
-                if (t == 0) {
-                    float dj = __half2float(dh[j]), mj = __half2float(mh[j]);
-                    float pos = float(dl) * (dj * float(sm_lo & 0xFu)) + float(dh_i) * (dj * float(sm_hi & 0xFu));
-                    float neg = float(sl) * (mj * float(sm_lo >> 4))   + float(sh_s) * (mj * float(sm_hi >> 4));
-                    acc[j] = fmaf(pos - neg, da, acc[j]);
-                }
+                float dj = __half2float(dh[j]), mj = __half2float(mh[j]);
+                float pos = float(dl) * (dj * float(sm_lo & 0xFu)) + float(dh_i) * (dj * float(sm_hi & 0xFu));
+                float neg = float(sl) * (mj * float(sm_lo >> 4))   + float(sh_s) * (mj * float(sm_hi >> 4));
+                acc[j] = fmaf(pos - neg, da, acc[j]);
             }
         }
     } else if constexpr (KIND == 8) {
@@ -1105,9 +1098,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t q16 = qw[j], hm8 = hmb[j];
                 int32_t dl = i8m_dp4a_s8s8(i8m_q3_s8(q16, hm8 & 0xFu), a0, 0);
                 int32_t dh_i = i8m_dp4a_s8s8(i8m_q3_s8(q16 >> 8, hm8 >> 4), a2, 0);
-                dl += __shfl_down_sync(0xFFFFFFFFu, dl, 2); dl += __shfl_down_sync(0xFFFFFFFFu, dl, 1);
-                dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 2); dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 1);
-                if (t == 0) acc[j] = fmaf(float(dl * (int32_t)scb[j * 2] + dh_i * (int32_t)scb[j * 2 + 1]), da * __half2float(dh[j]), acc[j]);
+                acc[j] = fmaf(float(dl * (int32_t)scb[j * 2] + dh_i * (int32_t)scb[j * 2 + 1]), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 9) {
@@ -1137,8 +1128,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = i8m_iq2_apply_sign(__byte_perm(0x00090701u, 0u, q16 & 0x3333u), sgb & 0xFu);
                 uint32_t b1 = i8m_iq2_apply_sign(__byte_perm(0x00090701u, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(1u + 2u * (scb[j] & 0xFu)), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(1u + 2u * (scb[j] & 0xFu)), acc[j]);
             }
         }
     } else if constexpr (KIND == 11) {
@@ -1161,8 +1151,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = __byte_perm(0x020100FFu, 0u, q16 & 0x3333u);
                 uint32_t b1 = __byte_perm(0x020100FFu, 0u, (q16 >> 2) & 0x3333u);
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 12) {
@@ -1185,12 +1174,8 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t u = qw[j];
                 int32_t dl = i8m_dp4a_s8s8(i8m_nvfp4_p16_to_s8(u), a0, 0);
                 int32_t dh_i = i8m_dp4a_s8s8(i8m_nvfp4_p16_to_s8(u >> 16), a2, 0);
-                dl += __shfl_down_sync(0xFFFFFFFFu, dl, 2); dl += __shfl_down_sync(0xFFFFFFFFu, dl, 1);
-                dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 2); dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 1);
-                if (t == 0) {
-                    float sl = i8m_ue4m3_half(scb[j * 2]), sh = i8m_ue4m3_half(scb[j * 2 + 1]);
-                    acc[j] = fmaf(fmaf(float(dl), sl, float(dh_i) * sh), da, acc[j]);
-                }
+                float sl = i8m_ue4m3_half(scb[j * 2]), sh = i8m_ue4m3_half(scb[j * 2 + 1]);
+                acc[j] = fmaf(fmaf(float(dl), sl, float(dh_i) * sh), da, acc[j]);
             }
         }
     } else if constexpr (KIND == 13) {
@@ -1217,8 +1202,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = i8m_q5_to_s8(u & 0x0F0F0F0Fu, h8 & 0xFu);
                 uint32_t b1 = i8m_q5_to_s8((u >> 4) & 0x0F0F0F0Fu, h8 >> 4);
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 14) {
@@ -1241,8 +1225,7 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = i8m_q1_to_s8(q8 & 0xFu);
                 uint32_t b1 = i8m_q1_to_s8(q8 >> 4);
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 15) {
@@ -1280,12 +1263,11 @@ __device__ __forceinline__ void i8m_m1_impl(
                 uint32_t b0 = (u & 0x0F0F0F0Fu) | i8m_q5_hi_u8(h8 & 0xFu);
                 uint32_t b1 = ((u >> 4) & 0x0F0F0F0Fu) | i8m_q5_hi_u8(h8 >> 4);
                 int32_t d = i8m_dp4a_u8s8(b1, a2, i8m_dp4a_u8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) {
-                    float sw = __half2float(dh[j]) * float(su[j]);
-                    float mn = __half2float(mh[j]) * float(mu[j]);
-                    acc[j] = fmaf(fmaf(float(d), sw, -float(sa) * mn), da, acc[j]);
-                }
+                float sw = __half2float(dh[j]) * float(su[j]);
+                float mn = __half2float(mh[j]) * float(mu[j]);
+                float term = float(d) * sw;
+                if (t == 0) term = fmaf(-float(sa), mn, term);
+                acc[j] = fmaf(term, da, acc[j]);
             }
         }
     } else if constexpr (KIND == 16) {
@@ -1309,15 +1291,17 @@ __device__ __forceinline__ void i8m_m1_impl(
             float da = *reinterpret_cast<const float*>(bp);
             uint32_t a0 = *reinterpret_cast<const uint32_t*>(bp + 8 + t * 4);
             uint32_t a2 = *reinterpret_cast<const uint32_t*>(bp + 24 + t * 4);
+            const int32_t sa0_n = -(i8m_dp4a_u8s8(0x01010101u, a0, 0) << 5);
+            const int32_t sa2_n = -(i8m_dp4a_u8s8(0x01010101u, a2, 0) << 5);
             const uint32_t qw[8] = {qlo.x,qlo.y,qlo.z,qlo.w,qhi.x,qhi.y,qhi.z,qhi.w};
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 uint32_t u = qw[j], h16 = hw[j];
-                int32_t dl = i8m_dp4a_s8s8(i8m_q6_to_s8(u & 0x0F0F0F0Fu, h16 & 0xFFu), a0, 0);
-                int32_t dh_i = i8m_dp4a_s8s8(i8m_q6_to_s8((u >> 4) & 0x0F0F0F0Fu, h16 >> 8), a2, 0);
-                dl += __shfl_down_sync(0xFFFFFFFFu, dl, 2); dl += __shfl_down_sync(0xFFFFFFFFu, dl, 1);
-                dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 2); dh_i += __shfl_down_sync(0xFFFFFFFFu, dh_i, 1);
-                if (t == 0) acc[j] = fmaf(float(dl * (int32_t)scb[j * 2] + dh_i * (int32_t)scb[j * 2 + 1]), da * __half2float(dh[j]), acc[j]);
+                uint32_t u6_lo = (u & 0x0F0F0F0Fu) | i8m_q6_hi_u8(h16 & 0xFFu);
+                uint32_t u6_hi = ((u >> 4) & 0x0F0F0F0Fu) | i8m_q6_hi_u8(h16 >> 8);
+                int32_t dl = i8m_dp4a_u8s8(u6_lo, a0, sa0_n);
+                int32_t dh_i = i8m_dp4a_u8s8(u6_hi, a2, sa2_n);
+                acc[j] = fmaf(float(dl * (int32_t)scb[j * 2] + dh_i * (int32_t)scb[j * 2 + 1]), da * __half2float(dh[j]), acc[j]);
             }
         }
     } else if constexpr (KIND == 17 || KIND == 18 || KIND == 19) {
@@ -1347,11 +1331,8 @@ __device__ __forceinline__ void i8m_m1_impl(
                 else if constexpr (KIND == 18) { b0 = i8m_iq4nl_nibs_to_s8(lo); b1 = i8m_iq4nl_nibs_to_s8(hi); }
                 else                           { b0 = i8m_nvfp4_nibs_to_s8(lo); b1 = i8m_nvfp4_nibs_to_s8(hi); }
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) {
-                    float dj = (KIND == 19) ? i8m_e8m0_half(sb[j]) : __half2float(sh[j]);
-                    acc[j] = fmaf(float(d), da * dj, acc[j]);
-                }
+                float dj = (KIND == 19) ? i8m_e8m0_half(sb[j]) : __half2float(sh[j]);
+                acc[j] = fmaf(float(d), da * dj, acc[j]);
             }
         }
     } else {
@@ -1380,12 +1361,16 @@ __device__ __forceinline__ void i8m_m1_impl(
                 else if constexpr (KIND == 4) { b0 = i8m_lut16(lo, 0xBFAD9881u,0xF6EADDCFu,0x26190D01u,0x71594535u); b1 = i8m_lut16(hi, 0xBFAD9881u,0xF6EADDCFu,0x26190D01u,0x71594535u); }
                 else                          { b0 = i8m_iq2_q4_s8(u); b1 = i8m_iq2_q4_s8(u >> 16); }
                 int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
-                d += __shfl_down_sync(0xFFFFFFFFu, d, 2); d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
-                if (t == 0) acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(sc8[j]), acc[j]);
+                acc[j] = fmaf(float(d), da * __half2float(dh[j]) * float(sc8[j]), acc[j]);
             }
         }
     }
 
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        acc[j] += __shfl_down_sync(0xFFFFFFFFu, acc[j], 2);
+        acc[j] += __shfl_down_sync(0xFFFFFFFFu, acc[j], 1);
+    }
     if (warp > 0 && t == 0) {
         float* wp = i8m_sr + (warp - 1) * 64 + grp;
         #pragma unroll
@@ -1455,3 +1440,681 @@ DECL_I8_MOE_M1(tllm_i8_moe_m1_iq4nl,     18, false)
 DECL_I8_MOE_M1(tllm_i8_moe_m1_iq4nl_acc, 18, true)
 DECL_I8_MOE_M1(tllm_i8_moe_m1_mxfp4,     19, false)
 DECL_I8_MOE_M1(tllm_i8_moe_m1_mxfp4_acc, 19, true)
+
+
+/* ============================================================================================
+ * TLLM-INT8 Split-CTA Zero-Sort `M=1` `dp4a` MoE Decode (`m1x2`: 32 cols/CTA, 8 warps/CTA)
+ *   - Halves columns per CTA (64 -> 32) and doubles warps per CTA (4 -> 8, striding `kg += 8`),
+ *     giving 4x more active warps/SM on small `n_ff=512, top_k=8` MoE models!
+ *   - Every 64-col block `nb` splits into `nh = blockIdx.x & 1`, `nb = blockIdx.x >> 1`,
+ *     reading strictly contiguous 512 B (`32 * 16 B`) Q half-blocks with zero wasted DRAM bytes
+ *     for all 4-bit/5-bit/6-bit formats and L2-shared `__ldg` halves for compact formats.
+ *   - `grid_dim = (ceil(N_real/32), top_k, 1)`, `block_dim = (256, 1, 1)`, `smem = 7*32*4 = 896 B`.
+ *   - Existing `tllm_i8_moe_m1_*` kernels remain untouched for clean A/B (`TLLM_I8_MOE_M1X2=0`).
+ * ============================================================================================ */
+__device__ __forceinline__ int32_t i8m_red4(int32_t d) {
+    d += __shfl_down_sync(0xFFFFFFFFu, d, 2);
+    d += __shfl_down_sync(0xFFFFFFFFu, d, 1);
+    return d;
+}
+
+__device__ __forceinline__ void i8m_ld_half4(const uint2& v, float out_f[4]) {
+    half2 h0 = *reinterpret_cast<const half2*>(&v.x);
+    half2 h1 = *reinterpret_cast<const half2*>(&v.y);
+    float2 f0 = __half22float2(h0);
+    float2 f1 = __half22float2(h1);
+    out_f[0] = f0.x; out_f[1] = f0.y;
+    out_f[2] = f1.x; out_f[3] = f1.y;
+}
+
+__device__ __forceinline__ void i8m_ld_act_m1x2(
+    const uint8_t* __restrict__ bp, int t, uint32_t& a0, uint32_t& a2
+) {
+    a0 = __ldg(reinterpret_cast<const uint32_t*>(bp + 8 + (t << 2)));
+    a2 = __ldg(reinterpret_cast<const uint32_t*>(bp + 24 + (t << 2)));
+}
+
+__device__ __forceinline__ void i8m_m1x2_q8_0_step(
+    float acc[4], const uint4& qlo, const uint4& qhi, const uint2* __restrict__ sp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    float sf[4]; i8m_ld_half4(__ldg(sp), sf);
+    int32_t d0 = i8m_dp4a_s8s8(qlo.y, a2, i8m_dp4a_s8s8(qlo.x, a0, 0));
+    int32_t d1 = i8m_dp4a_s8s8(qlo.w, a2, i8m_dp4a_s8s8(qlo.z, a0, 0));
+    int32_t d2 = i8m_dp4a_s8s8(qhi.y, a2, i8m_dp4a_s8s8(qhi.x, a0, 0));
+    int32_t d3 = i8m_dp4a_s8s8(qhi.w, a2, i8m_dp4a_s8s8(qhi.z, a0, 0));
+    acc[0] = fmaf(float(d0), da * sf[0], acc[0]);
+    acc[1] = fmaf(float(d1), da * sf[1], acc[1]);
+    acc[2] = fmaf(float(d2), da * sf[2], acc[2]);
+    acc[3] = fmaf(float(d3), da * sf[3], acc[3]);
+}
+
+__device__ __forceinline__ void i8m_m1x2_q4k_step(
+    float acc[4], const uint4& qv, const uint32_t* __restrict__ smp,
+    const uint2* __restrict__ ddp, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    int32_t sa = __ldg(reinterpret_cast<const int32_t*>(bp + 4));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint32_t su4 = __ldg(smp), mu4 = __ldg(smp + 2);
+    float df[4], mf[4];
+    i8m_ld_half4(__ldg(ddp), df);
+    i8m_ld_half4(__ldg(ddp + 2), mf);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j];
+        int32_t d = i8m_dp4a_u8s8((u >> 4) & 0x0F0F0F0Fu, a2, i8m_dp4a_u8s8(u & 0x0F0F0F0Fu, a0, 0));
+        float sw = df[j] * float((su4 >> (j << 3)) & 0xFFu);
+        float mn = mf[j] * float((mu4 >> (j << 3)) & 0xFFu);
+        float term = float(d) * sw;
+        if (t == 0) term = fmaf(-float(sa), mn, term);
+        acc[j] = fmaf(term, da, acc[j]);
+    }
+}
+
+template <int KIND>
+__device__ __forceinline__ void i8m_m1x2_q4c_step(
+    float acc[4], const uint4& qv, const uint32_t* __restrict__ scp,
+    const uint2* __restrict__ dp, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint32_t sc4 = __ldg(scp);
+    float df[4]; i8m_ld_half4(__ldg(dp), df);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j], lo = u & 0x0F0F0F0Fu, hi = (u >> 4) & 0x0F0F0F0Fu, b0, b1;
+        if constexpr (KIND == 2)      { b0 = i8m_iq3s_s8(lo); b1 = i8m_iq3s_s8(hi); }
+        else if constexpr (KIND == 3) { b0 = i8m_lut16(lo, 0xDCD4CCC2u,0xFCF4ECE4u,0x1C140C04u,0x3E342C24u); b1 = i8m_lut16(hi, 0xDCD4CCC2u,0xFCF4ECE4u,0x1C140C04u,0x3E342C24u); }
+        else                          { b0 = i8m_lut16(lo, 0xBFAD9881u,0xF6EADDCFu,0x26190D01u,0x71594535u); b1 = i8m_lut16(hi, 0xBFAD9881u,0xF6EADDCFu,0x26190D01u,0x71594535u); }
+        int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+        int32_t sc_i = (int32_t)(sc4 << (24 - (j << 3))) >> 24;
+        acc[j] = fmaf(float(d), da * df[j] * float(sc_i), acc[j]);
+    }
+}
+
+template <uint32_t MAG_LUT, bool SPLIT_SC>
+__device__ __forceinline__ void i8m_m1x2_iq_p3_step(
+    float acc[4], const uint2& mv, uint32_t sgv, uint32_t scv,
+    const uint2& dv, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    if constexpr (!SPLIT_SC) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t mw = (j < 2) ? mv.x : mv.y;
+            uint32_t q16 = (mw >> ((j & 1) << 4)) & 0xFFFFu;
+            uint32_t sgb = (sgv >> (j << 3)) & 0xFFu;
+            uint32_t b0 = i8m_iq2_apply_sign(__byte_perm(MAG_LUT, 0u, q16 & 0x3333u), sgb & 0xFu);
+            uint32_t b1 = i8m_iq2_apply_sign(__byte_perm(MAG_LUT, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+            int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+            uint32_t dw = (j < 2) ? dv.x : dv.y;
+            float2 df2 = __half22float2(*reinterpret_cast<const half2*>(&dw));
+            float dfj = (j & 1) ? df2.y : df2.x;
+            uint32_t scj = (scv >> (j << 3)) & 0xFFu;
+            acc[j] = fmaf(float(d), da * dfj * float(1u + 2u * (scj & 0xFu)), acc[j]);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t mw = (j < 2) ? mv.x : mv.y;
+            uint32_t q16 = (mw >> ((j & 1) << 4)) & 0xFFFFu;
+            uint32_t sgb = (sgv >> (j << 3)) & 0xFFu;
+            uint32_t b0 = i8m_iq2_apply_sign(__byte_perm(MAG_LUT, 0u, q16 & 0x3333u), sgb & 0xFu);
+            uint32_t b1 = i8m_iq2_apply_sign(__byte_perm(MAG_LUT, 0u, (q16 >> 2) & 0x3333u), sgb >> 4);
+            int32_t dl = i8m_dp4a_s8s8(b0, a0, 0);
+            int32_t dh_i = i8m_dp4a_s8s8(b1, a2, 0);
+            uint32_t dw = (j < 2) ? dv.x : dv.y;
+            float2 df2 = __half22float2(*reinterpret_cast<const half2*>(&dw));
+            float dfj = (j & 1) ? df2.y : df2.x;
+            uint32_t scj = (scv >> (j << 3)) & 0xFFu;
+            int32_t slo = (int32_t)(1u + 2u * (scj & 0xFu)), shi = (int32_t)(1u + 2u * (scj >> 4));
+            acc[j] = fmaf(float(dl * slo + dh_i * shi), da * dfj, acc[j]);
+        }
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q2k_step(
+    float acc[4], const uint2& qv, const uint2* __restrict__ smp,
+    const uint2* __restrict__ ddp, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint2 sv = __ldg(smp);
+    float df[4], mf[4];
+    i8m_ld_half4(__ldg(ddp), df);
+    i8m_ld_half4(__ldg(ddp + 2), mf);
+    int32_t sl = i8m_dp4a_u8s8(0x01010101u, a0, 0);
+    int32_t sh_s = i8m_dp4a_u8s8(0x01010101u, a2, 0);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t qw = (j < 2) ? qv.x : qv.y;
+        uint32_t q16 = (qw >> ((j & 1) << 4)) & 0xFFFFu;
+        int32_t dl = i8m_dp4a_u8s8(i8m_q2_u8(q16), a0, 0);
+        int32_t dh_i = i8m_dp4a_u8s8(i8m_q2_u8(q16 >> 8), a2, 0);
+        uint32_t sw = (j < 2) ? sv.x : sv.y;
+        uint32_t sm_pair = (sw >> ((j & 1) << 4)) & 0xFFFFu;
+        uint32_t sm_lo = sm_pair & 0xFFu, sm_hi = sm_pair >> 8;
+        float dj = df[j], mj = mf[j];
+        float pos = float(dl) * (dj * float(sm_lo & 0xFu)) + float(dh_i) * (dj * float(sm_hi & 0xFu));
+        float neg = float(sl) * (mj * float(sm_lo >> 4))   + float(sh_s) * (mj * float(sm_hi >> 4));
+        acc[j] = fmaf(pos - neg, da, acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q3k_step(
+    float acc[4], const uint2& qv, uint32_t hmv, const uint2& scv,
+    const uint2& dv, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t qw = (j < 2) ? qv.x : qv.y;
+        uint32_t q16 = (qw >> ((j & 1) << 4)) & 0xFFFFu;
+        uint32_t hm8 = (hmv >> (j << 3)) & 0xFFu;
+        int32_t dl = i8m_dp4a_s8s8(i8m_q3_s8(q16, hm8 & 0xFu), a0, 0);
+        int32_t dh_i = i8m_dp4a_s8s8(i8m_q3_s8(q16 >> 8, hm8 >> 4), a2, 0);
+        uint32_t dw = (j < 2) ? dv.x : dv.y;
+        float2 df2 = __half22float2(*reinterpret_cast<const half2*>(&dw));
+        float dfj = (j & 1) ? df2.y : df2.x;
+        uint32_t sw = (j < 2) ? scv.x : scv.y;
+        uint32_t sh = (j & 1) << 4;
+        int32_t sc0 = (int32_t)(sw << (24 - sh)) >> 24;
+        int32_t sc1 = (int32_t)(sw << (16 - sh)) >> 24;
+        acc[j] = fmaf(float(dl * sc0 + dh_i * sc1), da * dfj, acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q2_0_step(
+    float acc[4], const uint2& qv, const uint2* __restrict__ dp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    float df[4]; i8m_ld_half4(__ldg(dp), df);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t qw = (j < 2) ? qv.x : qv.y;
+        uint32_t q16 = (qw >> ((j & 1) << 4)) & 0xFFFFu;
+        uint32_t b0 = __byte_perm(0x020100FFu, 0u, q16 & 0x3333u);
+        uint32_t b1 = __byte_perm(0x020100FFu, 0u, (q16 >> 2) & 0x3333u);
+        int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+        acc[j] = fmaf(float(d), da * df[j], acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_nvfp4_step(
+    float acc[4], const uint4& qv, const uint2* __restrict__ scp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint2 scv = __ldg(scp);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j];
+        int32_t dl = i8m_dp4a_s8s8(i8m_nvfp4_p16_to_s8(u), a0, 0);
+        int32_t dh_i = i8m_dp4a_s8s8(i8m_nvfp4_p16_to_s8(u >> 16), a2, 0);
+        uint32_t sw = (j < 2) ? scv.x : scv.y;
+        uint32_t sh = (j & 1) << 4;
+        float sl = i8m_ue4m3_half((sw >> sh) & 0xFFu);
+        float sf = i8m_ue4m3_half((sw >> (sh + 8)) & 0xFFu);
+        acc[j] = fmaf(fmaf(float(dl), sl, float(dh_i) * sf), da, acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q5_0_step(
+    float acc[4], const uint4& qv, uint32_t h4, const uint2* __restrict__ dp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    float df[4]; i8m_ld_half4(__ldg(dp), df);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j], h8 = (h4 >> (j << 3)) & 0xFFu;
+        uint32_t b0 = i8m_q5_to_s8(u & 0x0F0F0F0Fu, h8 & 0xFu);
+        uint32_t b1 = i8m_q5_to_s8((u >> 4) & 0x0F0F0F0Fu, h8 >> 4);
+        int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+        acc[j] = fmaf(float(d), da * df[j], acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q1_0_step(
+    float acc[4], uint32_t qv, const uint2* __restrict__ dp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    float df[4]; i8m_ld_half4(__ldg(dp), df);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t q8 = (qv >> (j << 3)) & 0xFFu;
+        uint32_t b0 = i8m_q1_to_s8(q8 & 0xFu);
+        uint32_t b1 = i8m_q1_to_s8(q8 >> 4);
+        int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+        acc[j] = fmaf(float(d), da * df[j], acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q5k_step(
+    float acc[4], const uint4& qv, uint32_t h4, const uint32_t* __restrict__ smp,
+    const uint2* __restrict__ ddp, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    int32_t sa = __ldg(reinterpret_cast<const int32_t*>(bp + 4));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint32_t su4 = __ldg(smp), mu4 = __ldg(smp + 2);
+    float df[4], mf[4];
+    i8m_ld_half4(__ldg(ddp), df);
+    i8m_ld_half4(__ldg(ddp + 2), mf);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j], h8 = (h4 >> (j << 3)) & 0xFFu;
+        uint32_t b0 = (u & 0x0F0F0F0Fu) | i8m_q5_hi_u8(h8 & 0xFu);
+        uint32_t b1 = ((u >> 4) & 0x0F0F0F0Fu) | i8m_q5_hi_u8(h8 >> 4);
+        int32_t d = i8m_dp4a_u8s8(b1, a2, i8m_dp4a_u8s8(b0, a0, 0));
+        float sw = df[j] * float((su4 >> (j << 3)) & 0xFFu);
+        float mn = mf[j] * float((mu4 >> (j << 3)) & 0xFFu);
+        float term = float(d) * sw;
+        if (t == 0) term = fmaf(-float(sa), mn, term);
+        acc[j] = fmaf(term, da, acc[j]);
+    }
+}
+
+__device__ __forceinline__ void i8m_m1x2_q6k_step(
+    float acc[4], const uint4& qv, const uint2& hv, const uint2& scv,
+    const uint2& dv, const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    const int32_t sa0_n = -(i8m_dp4a_u8s8(0x01010101u, a0, 0) << 5);
+    const int32_t sa2_n = -(i8m_dp4a_u8s8(0x01010101u, a2, 0) << 5);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j];
+        uint32_t hw = (j < 2) ? hv.x : hv.y;
+        uint32_t h16 = (hw >> ((j & 1) << 4)) & 0xFFFFu;
+        uint32_t u6_lo = (u & 0x0F0F0F0Fu) | i8m_q6_hi_u8(h16 & 0xFFu);
+        uint32_t u6_hi = ((u >> 4) & 0x0F0F0F0Fu) | i8m_q6_hi_u8(h16 >> 8);
+        int32_t dl = i8m_dp4a_u8s8(u6_lo, a0, sa0_n);
+        int32_t dh_i = i8m_dp4a_u8s8(u6_hi, a2, sa2_n);
+        uint32_t dw = (j < 2) ? dv.x : dv.y;
+        float2 df2 = __half22float2(*reinterpret_cast<const half2*>(&dw));
+        float dfj = (j & 1) ? df2.y : df2.x;
+        uint32_t sw = (j < 2) ? scv.x : scv.y;
+        uint32_t sh = (j & 1) << 4;
+        int32_t sc0 = (int32_t)(sw << (24 - sh)) >> 24;
+        int32_t sc1 = (int32_t)(sw << (16 - sh)) >> 24;
+        acc[j] = fmaf(float(dl * sc0 + dh_i * sc1), da * dfj, acc[j]);
+    }
+}
+
+template <int KIND>
+__device__ __forceinline__ void i8m_m1x2_b32_4_step(
+    float acc[4], const uint4& qv, const void* __restrict__ sp,
+    const uint8_t* __restrict__ bp, int t
+) {
+    float da = __ldg(reinterpret_cast<const float*>(bp));
+    uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
+    uint32_t sb4 = 0u; float sf[4];
+    if constexpr (KIND == 19) sb4 = __ldg(static_cast<const uint32_t*>(sp));
+    else                      i8m_ld_half4(__ldg(static_cast<const uint2*>(sp)), sf);
+    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t u = qw[j], lo = u & 0x0F0F0F0Fu, hi = (u >> 4) & 0x0F0F0F0Fu, b0, b1;
+        if constexpr (KIND == 17)      { b0 = __vsub4(lo, 0x08080808u); b1 = __vsub4(hi, 0x08080808u); }
+        else if constexpr (KIND == 18) { b0 = i8m_iq4nl_nibs_to_s8(lo); b1 = i8m_iq4nl_nibs_to_s8(hi); }
+        else                           { b0 = i8m_nvfp4_nibs_to_s8(lo); b1 = i8m_nvfp4_nibs_to_s8(hi); }
+        int32_t d = i8m_dp4a_s8s8(b1, a2, i8m_dp4a_s8s8(b0, a0, 0));
+        float dj = (KIND == 19) ? i8m_e8m0_half((sb4 >> (j << 3)) & 0xFFu) : sf[j];
+        acc[j] = fmaf(float(d), da * dj, acc[j]);
+    }
+}
+
+template <int KIND, bool ACCUM_OUT>
+__device__ __forceinline__ void i8m_m1x2_impl(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ act,
+    const uint32_t* __restrict__ eids,
+    const uint64_t* __restrict__ p0_ptrs,
+    const uint64_t* __restrict__ p1_ptrs,
+    const uint64_t* __restrict__ p2_ptrs,
+    const float* __restrict__ weights,
+    int K, int N_real, int x_per_pair
+) {
+    const int slot = blockIdx.y;
+    const uint32_t eid = eids[slot];
+    const void* vp0 = reinterpret_cast<const void*>(p0_ptrs[eid]);
+    const void* vp1 = reinterpret_cast<const void*>(p1_ptrs[eid]);
+    if (!vp0 || !vp1) return;
+    const void* vp2 = p2_ptrs ? reinterpret_cast<const void*>(p2_ptrs[eid]) : nullptr;
+
+    const int nh = blockIdx.x & 1, nb = blockIdx.x >> 1;
+    const int n_blks = (N_real + 63) >> 6, k_grps = K >> 5;
+    const int n0 = (nb << 6) + (nh << 5);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t = lane & 3;
+    const uint8_t* bp = act + (x_per_pair ? ((size_t)slot * k_grps * 40) : 0) + (size_t)warp * 40;
+    float acc[4] = {};
+    int kg = warp;
+
+    if constexpr (KIND == 0) {
+        const size_t q_step = (size_t)n_blks * 128, q_stride = q_step * 8;
+        const size_t s_step = (size_t)n_blks * 16,  s_stride = s_step * 8;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 128 + (nh << 6) + lane + (size_t)kg * q_step;
+        const uint2* sp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * s_step;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, sp += s_stride * 2, bp += 640) {
+            uint4 l0 = i8m_ld_cs_u4(qp), h0 = i8m_ld_cs_u4(qp + 32);
+            uint4 l1 = i8m_ld_cs_u4(qp + q_stride), h1 = i8m_ld_cs_u4(qp + q_stride + 32);
+            i8m_m1x2_q8_0_step(acc, l0, h0, sp, bp, t);
+            i8m_m1x2_q8_0_step(acc, l1, h1, sp + s_stride, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, sp += s_stride, bp += 320) {
+            uint4 l0 = i8m_ld_cs_u4(qp), h0 = i8m_ld_cs_u4(qp + 32);
+            i8m_m1x2_q8_0_step(acc, l0, h0, sp, bp, t);
+        }
+    } else if constexpr (KIND == 1) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t sm_step_u32 = (size_t)n_blks * 32, sm_stride = sm_step_u32 * 8;
+        const size_t dd_step_u2 = (size_t)n_blks * 32;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint32_t* smp = reinterpret_cast<const uint32_t*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sm_step_u32;
+        const uint2* ddp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 16 + (grp << 1)) + nh + (size_t)(kg >> 3) * dd_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, smp += sm_stride * 2, ddp += dd_step_u2 * 2, bp += 640) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            uint4 v1 = i8m_ld_cs_u4(qp + q_stride);
+            i8m_m1x2_q4k_step(acc, v0, smp, ddp, bp, t);
+            i8m_m1x2_q4k_step(acc, v1, smp + sm_stride, ddp + dd_step_u2, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, smp += sm_stride, ddp += dd_step_u2, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            i8m_m1x2_q4k_step(acc, v0, smp, ddp, bp, t);
+        }
+    } else if constexpr (KIND == 2 || KIND == 3 || KIND == 4) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t sc_step_u32 = (size_t)n_blks * 16, sc_stride = sc_step_u32 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint32_t* scp = reinterpret_cast<const uint32_t*>(static_cast<const uint2*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sc_step_u32;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 3) * d_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, scp += sc_stride * 2, dp += d_step_u2 * 2, bp += 640) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            uint4 v1 = i8m_ld_cs_u4(qp + q_stride);
+            i8m_m1x2_q4c_step<KIND>(acc, v0, scp, dp, bp, t);
+            i8m_m1x2_q4c_step<KIND>(acc, v1, scp + sc_stride, dp + d_step_u2, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, scp += sc_stride, dp += d_step_u2, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            i8m_m1x2_q4c_step<KIND>(acc, v0, scp, dp, bp, t);
+        }
+    } else if constexpr (KIND == 5 || KIND == 6 || KIND == 9 || KIND == 10) {
+        constexpr uint32_t MAG_LUT = (KIND == 9 || KIND == 10) ? 0x00090701u : 0x002B1908u;
+        constexpr bool SPLIT_SC = (KIND == 6 || KIND == 10);
+        const size_t m_step_u2 = (size_t)n_blks * 64, m_stride = m_step_u2 * 8;
+        const size_t sc_step_u32 = (size_t)n_blks * 16, sc_stride = sc_step_u32 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16;
+        const uint2* magp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)nb * 32 + lane) + nh + (size_t)kg * m_step_u2;
+        const uint32_t* sgnp = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)k_grps * n_blks * 32) + (size_t)nb * 32 + lane
+        ) + nh + (size_t)kg * m_step_u2;
+        const uint32_t* scp = reinterpret_cast<const uint32_t*>(static_cast<const uint2*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sc_step_u32;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 3) * d_step_u2;
+        #pragma unroll 1
+        for (; kg < k_grps; kg += 8, magp += m_stride, sgnp += m_stride, scp += sc_stride, dp += d_step_u2, bp += 320) {
+            uint2 m0 = __ldg(magp); uint32_t s0 = __ldg(sgnp);
+            i8m_m1x2_iq_p3_step<MAG_LUT, SPLIT_SC>(acc, m0, s0, __ldg(scp), __ldg(dp), bp, t);
+        }
+    } else if constexpr (KIND == 7) {
+        const size_t q_step_u2 = (size_t)n_blks * 64, q_stride = q_step_u2 * 8;
+        const size_t sm_step_u2 = (size_t)n_blks * 16, sm_stride = sm_step_u2 * 8;
+        const size_t dd_step_u2 = (size_t)n_blks * 32;
+        const uint2* qp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)nb * 32 + lane) + nh + (size_t)kg * q_step_u2;
+        const uint2* smp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sm_step_u2;
+        const uint2* ddp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 16 + (grp << 1)) + nh + (size_t)(kg >> 3) * dd_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, smp += sm_stride * 2, ddp += dd_step_u2 * 2, bp += 640) {
+            uint2 v0 = __ldg(qp), v1 = __ldg(qp + q_stride);
+            i8m_m1x2_q2k_step(acc, v0, smp, ddp, bp, t);
+            i8m_m1x2_q2k_step(acc, v1, smp + sm_stride, ddp + dd_step_u2, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, smp += sm_stride, ddp += dd_step_u2, bp += 320) {
+            uint2 v0 = __ldg(qp);
+            i8m_m1x2_q2k_step(acc, v0, smp, ddp, bp, t);
+        }
+    } else if constexpr (KIND == 8) {
+        const uint4* SCD = static_cast<const uint4*>(vp2);
+        const size_t q_step_u2 = (size_t)n_blks * 64, q_stride = q_step_u2 * 8;
+        const size_t sc_step_u2 = (size_t)n_blks * 16, sc_stride = sc_step_u2 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16;
+        const uint2* qp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)nb * 32 + lane) + nh + (size_t)kg * q_step_u2;
+        const uint32_t* hmp = reinterpret_cast<const uint32_t*>(static_cast<const uint2*>(vp1) + (size_t)nb * 32 + lane) + nh + (size_t)kg * q_step_u2;
+        const uint2* scp = reinterpret_cast<const uint2*>(SCD + (size_t)nb * 8 + grp) + nh + (size_t)kg * sc_step_u2;
+        const uint2* dp = reinterpret_cast<const uint2*>(SCD + (size_t)k_grps * n_blks * 8 + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 3) * d_step_u2;
+        #pragma unroll 1
+        for (; kg < k_grps; kg += 8, qp += q_stride, hmp += q_stride, scp += sc_stride, dp += d_step_u2, bp += 320) {
+            uint2 v0 = __ldg(qp); uint32_t h0 = __ldg(hmp);
+            i8m_m1x2_q3k_step(acc, v0, h0, __ldg(scp), __ldg(dp), bp, t);
+        }
+    } else if constexpr (KIND == 11) {
+        const size_t q_step_u2 = (size_t)n_blks * 64, q_stride = q_step_u2 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16, d_stride = d_step_u2 * 4;
+        const uint2* qp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)nb * 32 + lane) + nh + (size_t)kg * q_step_u2;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 1) * d_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, dp += d_stride * 2, bp += 640) {
+            uint2 v0 = __ldg(qp), v1 = __ldg(qp + q_stride);
+            i8m_m1x2_q2_0_step(acc, v0, dp, bp, t);
+            i8m_m1x2_q2_0_step(acc, v1, dp + d_stride, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, dp += d_stride, bp += 320) {
+            uint2 v0 = __ldg(qp);
+            i8m_m1x2_q2_0_step(acc, v0, dp, bp, t);
+        }
+    } else if constexpr (KIND == 12) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t sc_step_u2 = (size_t)n_blks * 16, sc_stride = sc_step_u2 * 8;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint2* scp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sc_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, scp += sc_stride * 2, bp += 640) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            uint4 v1 = i8m_ld_cs_u4(qp + q_stride);
+            i8m_m1x2_nvfp4_step(acc, v0, scp, bp, t);
+            i8m_m1x2_nvfp4_step(acc, v1, scp + sc_stride, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, scp += sc_stride, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            i8m_m1x2_nvfp4_step(acc, v0, scp, bp, t);
+        }
+    } else if constexpr (KIND == 13) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t h_step_u32 = (size_t)n_blks * 64, h_stride = h_step_u32 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16, d_stride = d_step_u2 * 8;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint32_t* hp = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)k_grps * n_blks * 64) + (size_t)nb * 32 + lane
+        ) + nh + (size_t)kg * h_step_u32;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * d_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, hp += h_stride * 2, dp += d_stride * 2, bp += 640) {
+            uint4 v0 = i8m_ld_cs_u4(qp), v1 = i8m_ld_cs_u4(qp + q_stride);
+            uint32_t h0 = __ldg(hp), h1 = __ldg(hp + h_stride);
+            i8m_m1x2_q5_0_step(acc, v0, h0, dp, bp, t);
+            i8m_m1x2_q5_0_step(acc, v1, h1, dp + d_stride, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, hp += h_stride, dp += d_stride, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp); uint32_t h0 = __ldg(hp);
+            i8m_m1x2_q5_0_step(acc, v0, h0, dp, bp, t);
+        }
+    } else if constexpr (KIND == 14) {
+        const size_t q_step_u32 = (size_t)n_blks * 64, q_stride = q_step_u32 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16, d_stride = d_step_u2 * 2;
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(static_cast<const uint2*>(vp0) + (size_t)nb * 32 + lane) + nh + (size_t)kg * q_step_u32;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 2) * d_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, dp += d_stride * 2, bp += 640) {
+            uint32_t v0 = __ldg(qp), v1 = __ldg(qp + q_stride);
+            i8m_m1x2_q1_0_step(acc, v0, dp, bp, t);
+            i8m_m1x2_q1_0_step(acc, v1, dp + d_stride, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, dp += d_stride, bp += 320) {
+            uint32_t v0 = __ldg(qp);
+            i8m_m1x2_q1_0_step(acc, v0, dp, bp, t);
+        }
+    } else if constexpr (KIND == 15) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t h_step_u32 = (size_t)n_blks * 64, h_stride = h_step_u32 * 8;
+        const size_t sm_step_u32 = (size_t)n_blks * 32, sm_stride = sm_step_u32 * 8;
+        const size_t dd_step_u2 = (size_t)n_blks * 32;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint32_t* hp = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp0) + (size_t)k_grps * n_blks * 64) + (size_t)nb * 32 + lane
+        ) + nh + (size_t)kg * h_step_u32;
+        const uint32_t* smp = reinterpret_cast<const uint32_t*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sm_step_u32;
+        const uint2* ddp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 16 + (grp << 1)) + nh + (size_t)(kg >> 3) * dd_step_u2;
+        #pragma unroll 1
+        for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, hp += h_stride * 2, smp += sm_stride * 2, ddp += dd_step_u2 * 2, bp += 640) {
+            uint4 v0 = i8m_ld_cs_u4(qp), v1 = i8m_ld_cs_u4(qp + q_stride);
+            uint32_t h0 = __ldg(hp), h1 = __ldg(hp + h_stride);
+            i8m_m1x2_q5k_step(acc, v0, h0, smp, ddp, bp, t);
+            i8m_m1x2_q5k_step(acc, v1, h1, smp + sm_stride, ddp + dd_step_u2, bp + 320, t);
+        }
+        for (; kg < k_grps; kg += 8, qp += q_stride, hp += h_stride, smp += sm_stride, ddp += dd_step_u2, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp); uint32_t h0 = __ldg(hp);
+            i8m_m1x2_q5k_step(acc, v0, h0, smp, ddp, bp, t);
+        }
+    } else if constexpr (KIND == 16) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t h_step_u2 = (size_t)n_blks * 64, h_stride = h_step_u2 * 8;
+        const size_t sc_step_u2 = (size_t)n_blks * 16, sc_stride = sc_step_u2 * 8;
+        const size_t d_step_u2 = (size_t)n_blks * 16;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        const uint2* hp = reinterpret_cast<const uint2*>(
+            static_cast<const uint4*>(vp0) + (size_t)k_grps * n_blks * 64 + (size_t)nb * 32 + lane
+        ) + nh + (size_t)kg * h_step_u2;
+        const uint2* scp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * sc_step_u2;
+        const uint2* dp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp2) + (size_t)nb * 8 + grp) + nh + (size_t)(kg >> 3) * d_step_u2;
+        #pragma unroll 1
+        for (; kg < k_grps; kg += 8, qp += q_stride, hp += h_stride, scp += sc_stride, dp += d_step_u2, bp += 320) {
+            uint4 v0 = i8m_ld_cs_u4(qp);
+            i8m_m1x2_q6k_step(acc, v0, __ldg(hp), __ldg(scp), __ldg(dp), bp, t);
+        }
+    } else if constexpr (KIND == 17 || KIND == 18 || KIND == 19) {
+        const size_t q_step = (size_t)n_blks * 64, q_stride = q_step * 8;
+        const size_t s_step = (size_t)n_blks * 16, s_stride = s_step * 8;
+        const uint4* qp = static_cast<const uint4*>(vp0) + (size_t)nb * 64 + (nh << 5) + lane + (size_t)kg * q_step;
+        if constexpr (KIND == 19) {
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(static_cast<const uint2*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * s_step;
+            #pragma unroll 1
+            for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, sp += s_stride * 2, bp += 640) {
+                uint4 v0 = i8m_ld_cs_u4(qp), v1 = i8m_ld_cs_u4(qp + q_stride);
+                i8m_m1x2_b32_4_step<KIND>(acc, v0, sp, bp, t);
+                i8m_m1x2_b32_4_step<KIND>(acc, v1, sp + s_stride, bp + 320, t);
+            }
+            for (; kg < k_grps; kg += 8, qp += q_stride, sp += s_stride, bp += 320) {
+                uint4 v0 = i8m_ld_cs_u4(qp);
+                i8m_m1x2_b32_4_step<KIND>(acc, v0, sp, bp, t);
+            }
+        } else {
+            const uint2* sp = reinterpret_cast<const uint2*>(static_cast<const uint4*>(vp1) + (size_t)nb * 8 + grp) + nh + (size_t)kg * s_step;
+            #pragma unroll 1
+            for (; kg + 8 < k_grps; kg += 16, qp += q_stride * 2, sp += s_stride * 2, bp += 640) {
+                uint4 v0 = i8m_ld_cs_u4(qp), v1 = i8m_ld_cs_u4(qp + q_stride);
+                i8m_m1x2_b32_4_step<KIND>(acc, v0, sp, bp, t);
+                i8m_m1x2_b32_4_step<KIND>(acc, v1, sp + s_stride, bp + 320, t);
+            }
+            for (; kg < k_grps; kg += 8, qp += q_stride, sp += s_stride, bp += 320) {
+                uint4 v0 = i8m_ld_cs_u4(qp);
+                i8m_m1x2_b32_4_step<KIND>(acc, v0, sp, bp, t);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        acc[j] += __shfl_down_sync(0xFFFFFFFFu, acc[j], 2);
+        acc[j] += __shfl_down_sync(0xFFFFFFFFu, acc[j], 1);
+    }
+    if (warp > 0 && t == 0) {
+        float* wp = i8m_sr + (warp - 1) * 32 + grp;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) wp[j * 8] = acc[j];
+    }
+    __syncthreads();
+    if (warp == 0 && t == 0) {
+        float rw = weights ? weights[slot] : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int col = n0 + j * 8 + grp;
+            if (col < N_real) {
+                float s = acc[j];
+                #pragma unroll
+                for (int w = 0; w < 7; ++w) s += i8m_sr[w * 32 + j * 8 + grp];
+                if (ACCUM_OUT) atomicAdd(&out[col], s * rw);
+                else out[(size_t)slot * N_real + col] = s * rw;
+            }
+        }
+    }
+}
+
+#define DECL_I8_MOE_M1X2(name, K, ACC) \
+extern "C" __global__ __launch_bounds__(256, 5) void name( \
+    float* o, const uint8_t* a, const uint32_t* e, \
+    const uint64_t* p0, const uint64_t* p1, const uint64_t* p2, const float* w, \
+    int KK, int N, int xpp \
+) { i8m_m1x2_impl<K, ACC>(o, a, e, p0, p1, p2, w, KK, N, xpp); }
+
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q8_0,      0, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q8_0_acc,  0, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q4k,       1, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q4k_acc,   1, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq3s,      2, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq3s_acc,  2, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq3xxs,     3, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq3xxs_acc, 3, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq4xs,     4, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq4xs_acc, 4, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq2xxs,     5, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq2xxs_acc, 5, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq2,       6, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq2_acc,   6, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q2k,       7, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q2k_acc,   7, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q3k,       8, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q3k_acc,   8, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq1s,      9, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq1s_acc,  9, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq1m,      10, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq1m_acc,  10, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q2_0,      11, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q2_0_acc,  11, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_nvfp4,     12, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_nvfp4_acc, 12, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q5_0,      13, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q5_0_acc,  13, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q1_0,      14, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q1_0_acc,  14, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q5k,       15, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q5k_acc,   15, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q6k,       16, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q6k_acc,   16, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q4_0,      17, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_q4_0_acc,  17, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq4nl,     18, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_iq4nl_acc, 18, true)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_mxfp4,     19, false)
+DECL_I8_MOE_M1X2(tllm_i8_moe_m1x2_mxfp4_acc, 19, true)

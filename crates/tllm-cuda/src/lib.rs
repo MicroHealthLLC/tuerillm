@@ -29,6 +29,7 @@ pub mod glm5;
 mod hf_quant_gpu_tests;
 pub mod hy4;
 pub mod inkling;
+mod io_uring;
 pub mod iq_repack;
 pub mod ling;
 pub mod media_st;

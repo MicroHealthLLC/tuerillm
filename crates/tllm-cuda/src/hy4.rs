@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use tllm_core::engine::{Backend, BackendInfo, ForwardItem};
 use tllm_core::gpu::ComputeCap;
@@ -36,7 +36,7 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 use crate::mla::{BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
-use crate::tp::TpGroup;
+use crate::tp::{TpEventBarrier, TpGroup};
 use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 use crate::w4_marlin::{CanonicalLinear, I8MoeKernels, I8tcKind, W4MarlinKernels};
 
@@ -2200,6 +2200,16 @@ fn canon_repack_bytes(w: &QuantWeight) -> usize {
     0
 }
 
+/// `TLLM_HY4_NO_GRAPH=1` disables per-rank CUDA Graph capture for `M = 1` decode (default ON).
+fn hy4_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_HY4_NO_GRAPH").map_or(true, |v| v != "1"))
+}
+
+struct SendGraph(CudaGraph);
+// SAFETY: each rank's CUDA graph exec is only launched from the single host thread owning `Hy4Backend`.
+unsafe impl Send for SendGraph {}
+
 struct DevW {
     s: Arc<CudaStream>,
     lk: Hy4Kernels,
@@ -2271,6 +2281,10 @@ struct Scratch {
     e_ids: CudaSlice<u32>,
     e_keep: CudaSlice<u32>,
     e_kv: CudaSlice<f32>,
+    /// Pre-gathered host-Engram rows for `M = 1` decode (one buffer per Engram layer, uploaded before the graph).
+    eng_bufs: Vec<CudaSlice<f32>>,
+    /// Pre-uploaded `eng_valid` flag for `M = 1` decode (avoids per-layer H2D copy inside `engram_apply_hy4`).
+    eng_valid_dev: CudaSlice<u32>,
     // moe / latent moe / dense ffn
     logits_r: CudaSlice<f32>,
     ids: CudaSlice<u32>,
@@ -2323,6 +2337,10 @@ pub struct Hy4LoadOpts {
 /// CUDA backend for Tencent Hy4.1-Flash (`Arch::Hy4`).
 pub struct Hy4Backend {
     cfg: Hy4Config,
+    /// Per-rank CUDA graphs for `M = 1` decode (`embed + all layers + rank-0 LM head`).
+    /// Declared before `tp` so graph handles are destroyed before the CUDA contexts/streams.
+    decode_graphs: Option<Vec<SendGraph>>,
+    graph_broken: bool,
     tp: TpGroup,
     devs: Vec<DevW>,
     scs: Vec<Scratch>,
@@ -2426,6 +2444,9 @@ pub fn estimate_hy4_scratch_bytes(
     total += (u(r) + f(r * half.max(1)) * 2) * n_ratios as u64; // b0, bcos, bsin
     total += u(r * nc) * 2; // e_ids, e_keep
     total += f(r * (hc + 1) * n); // e_kv
+    let n_eng = c.engram.as_ref().map_or(0, |e| e.layers.len());
+    total += f(nc * eng_hd) * n_eng as u64; // eng_bufs
+    total += u(1); // eng_valid_dev
     total += f(r * c.n_experts.max(1)); // logits_r
     total += u(r * tk) * 3; // ids, wts, order
     total += f(r * lat_in); // moe_in
@@ -3544,6 +3565,8 @@ impl Hy4Backend {
         );
         Ok(Self {
             cfg,
+            decode_graphs: None,
+            graph_broken: false,
             tp,
             devs,
             scs,
@@ -3661,6 +3684,11 @@ impl Hy4Backend {
             e_ids: u(r * nc)?,
             e_keep: u(r * nc)?,
             e_kv: f(r * (hc + 1) * n)?,
+            eng_bufs: match &c.engram {
+                Some(ec) => (0..ec.layers.len()).map(|_| f(ec.n_cols() * ec.head_dim)).collect::<Result<Vec<_>>>()?,
+                None => Vec::new(),
+            },
+            eng_valid_dev: u(1)?,
             logits_r: f(r * c.n_experts.max(1))?,
             ids: u(r * tk)?,
             wts: f(r * tk)?,
@@ -4136,8 +4164,29 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Exact llama.cpp PR #32517 `hy_v4_flash` Engram injection (`build_engram`).
-    fn engram_apply_hy4(&self, sc: &mut Scratch, w: &EngramLayerW, emb: &mut CudaSlice<f32>, cur: usize) -> Result<()> {
+    fn engram_apply_preloaded(&self, sc: &mut Scratch, w: &EngramLayerW, eng_slot: usize, cur: usize) -> Result<()> {
+        debug_assert!(w.is_dsv4_layout(self.c.hc, self.c.hidden));
+        let rows = self.h.rows;
+        w.kv.matmul(self.k, &mut sc.e_kv, &sc.eng_bufs[eng_slot], None, rows as u32)?;
+        let (n, eps) = (self.c.hidden as u32, self.c.eps);
+        let mut lb = self.s().launch_builder(&self.d.lk.engram_apply);
+        lb.arg(&mut sc.res[cur]).arg(&sc.e_kv).arg(&w.gate).arg(&n).arg(&eps);
+        // SAFETY: `res` holds `rows * 4 * n`, `e_kv` `rows * 5 * n`, `gate` `4 * n` floats (verified by `is_dsv4_layout`).
+        unsafe {
+            lb.launch(LaunchConfig { grid_dim: (rows as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+        }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engram_apply_hy4_inner(
+        &self,
+        res_cur: &mut CudaSlice<f32>,
+        e_kv: &mut CudaSlice<f32>,
+        valid: &CudaSlice<u32>,
+        w: &EngramLayerW,
+        emb: &mut CudaSlice<f32>,
+    ) -> Result<()> {
         let ec = self.c.engram.as_ref().context("no Engram config")?;
         let (nc, hd) = (ec.n_cols(), ec.head_dim);
         debug_assert!(w.is_hy4_layout(self.c.hc, self.c.hidden, nc, hd));
@@ -4147,12 +4196,11 @@ impl Ctx<'_> {
         let pre_gamma = w.pre_gamma.as_ref().context("missing engram_pre_gamma")?;
         let rows = self.h.rows;
         let eps = HY_V4_FLASH_ENGRAM_EPS;
-        self.s().memcpy_htod(&self.h.eng_valid, &mut sc.e_keep.slice_mut(0..rows))?;
         {
             let (hd32, nc32) = (hd as u32, nc as u32);
             let mut lb = self.s().launch_builder(&self.d.lk.engram_norm_rows);
-            lb.arg(&mut *emb).arg(lookup_norm).arg(&sc.e_keep).arg(&hd32).arg(&nc32).arg(&eps);
-            // SAFETY: `emb` holds `rows * nc * hd`, `lookup_norm` `nc * hd`, `e_keep` `rows` elements.
+            lb.arg(&mut *emb).arg(lookup_norm).arg(valid).arg(&hd32).arg(&nc32).arg(&eps);
+            // SAFETY: `emb` holds `rows * nc * hd`, `lookup_norm` `nc * hd`, `valid` `rows` elements.
             unsafe {
                 lb.launch(LaunchConfig {
                     grid_dim: ((rows * nc) as u32, 1, 1),
@@ -4161,17 +4209,17 @@ impl Ctx<'_> {
                 })
             }?;
         }
-        w.kv.matmul(self.k, &mut sc.e_kv, emb, None, rows as u32)?;
+        w.kv.matmul(self.k, e_kv, emb, None, rows as u32)?;
         {
             let n32 = self.c.hidden as u32;
             let mut lb = self.s().launch_builder(&self.d.lk.hy4_engram_apply);
-            lb.arg(&mut sc.res[cur])
-                .arg(&sc.e_kv)
+            lb.arg(res_cur)
+                .arg(&*e_kv)
                 .arg(kv_b)
                 .arg(&w.gate)
                 .arg(hc_scale)
                 .arg(pre_gamma)
-                .arg(&sc.e_keep)
+                .arg(valid)
                 .arg(&n32)
                 .arg(&eps);
             // SAFETY: dimensions validated by `EngramLayerW::is_hy4_layout`.
@@ -4180,6 +4228,25 @@ impl Ctx<'_> {
             }?;
         }
         Ok(())
+    }
+
+    /// Exact llama.cpp PR #32517 `hy_v4_flash` Engram injection (`build_engram`).
+    fn engram_apply_hy4(&self, sc: &mut Scratch, w: &EngramLayerW, emb: &mut CudaSlice<f32>, cur: usize) -> Result<()> {
+        let rows = self.h.rows;
+        self.s().memcpy_htod(&self.h.eng_valid, &mut sc.e_keep.slice_mut(0..rows))?;
+        self.engram_apply_hy4_inner(&mut sc.res[cur], &mut sc.e_kv, &sc.e_keep, w, emb)
+    }
+
+    /// Zero-H2D graph-capturable `hy_v4_flash` Engram injection using pre-uploaded `sc.eng_bufs[eng_slot]`
+    /// and `sc.eng_valid_dev`.
+    fn engram_apply_hy4_preloaded(
+        &self,
+        sc: &mut Scratch,
+        w: &EngramLayerW,
+        eng_slot: usize,
+        cur: usize,
+    ) -> Result<()> {
+        self.engram_apply_hy4_inner(&mut sc.res[cur], &mut sc.e_kv, &sc.eng_valid_dev, w, &mut sc.eng_bufs[eng_slot])
     }
 
     fn pre(&self, a: &mut CudaSlice<u8>, x: &CudaSlice<f32>, n: usize, rows: usize) -> Result<bool> {
@@ -5220,7 +5287,292 @@ enum Rows {
     All,
 }
 
+/// Graph-capturable `M = 1` decode body for a single rank (`embed + all layers + rank-0 LM head`).
+///
+/// Preconditions (enforced by `Hy4Backend::can_graph_decode_m1`):
+/// - Every layer uses absorbed MLA over paged `MlaPool` (position-independent GPU table lookup).
+/// - All MoE layers are resident (zero host routing readbacks).
+/// - All Engram layers (if any) are pre-gathered on host and uploaded into `sc.eng_bufs[e]` and
+///   `sc.eng_valid_dev` before the graph launches (zero H2D copies inside the graph).
+/// - Multi-GPU EP uses `TpEventBarrier::all_reduce_gpu_spin` unconditionally on every layer `0..c.n_layers`,
+///   so all ranks record the exact same number of spin collectives with identical message length `hidden`.
+#[allow(clippy::too_many_arguments)]
+fn run_rank_m1_body(
+    gi: usize,
+    w: usize,
+    c: &Hy4Config,
+    d: &DevW,
+    k: &Kernels,
+    tp_events: &TpEventBarrier,
+    sc: &mut Scratch,
+    mla_pools: &mut [Option<MlaPool>],
+    ar_ffn: &mut CudaSlice<f32>,
+    st_kv: &mut [CudaSlice<f32>],
+    h: &StepHost,
+    ratio_list: &[usize],
+    score_cap: usize,
+    mla_tstride: usize,
+) -> Result<()> {
+    let n = c.hidden;
+    let eps = c.eps;
+    let n32 = n as u32;
+    let ctx = Ctx { c, d, k, h, ratio_list, score_cap, mla_tstride };
+
+    d.token_embd.gather(k, &mut sc.x, &sc.ids_in, 1)?;
+    {
+        let mut lb = d.s.launch_builder(&d.lk.embed_expand);
+        lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+        // SAFETY: `res[0]` holds `4 * n`, `x` holds `n` floats.
+        unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+    }
+
+    for il in 0..c.n_layers {
+        if let Some(ec) = c.engram.as_ref() {
+            if let Some(e) = ec.index_of(il) {
+                if let Some(lw) = d.layers[il].engram.as_ref() {
+                    if lw.is_hy4_layout(c.hc, n, ec.n_cols(), ec.head_dim) {
+                        ctx.engram_apply_hy4_preloaded(sc, lw, e, 0)?;
+                    } else if lw.is_dsv4_layout(c.hc, n) {
+                        ctx.engram_apply_preloaded(sc, lw, e, 0)?;
+                    }
+                }
+            }
+        }
+
+        let l = &d.layers[il];
+        let id_hc_attn = l.hc_attn.kind == HcKind::IdentityPrePost;
+        let id_hc_ffn = l.hc_ffn.kind == HcKind::IdentityPrePost;
+        {
+            let (ra, _) = sc.res.split_at_mut(1);
+            ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_a, &l.hc_attn, &ra[0], 1)?;
+            if id_hc_attn {
+                ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_a), 1, 0)?;
+            } else if il == 0 {
+                ctx.hc_pre(&mut sc.cur, &ra[0], None, 1, 0)?;
+            } else {
+                ctx.hc_pre(&mut sc.cur, &ra[0], Some(&sc.mix_f[(il + 1) % 2]), 1, 0)?;
+            }
+        }
+        k.rms_norm(&mut sc.curn, &sc.cur, &l.attn_norm, eps, 1, n32)?;
+        let mla_pool = mla_pools.get_mut(il).and_then(Option::as_mut);
+        ctx.attention(sc, st_kv, mla_pool, il)?;
+        if let Some(pan) = &l.post_attn_norm {
+            k.rms_norm_inplace(&mut sc.att, pan, eps, 1, n32)?;
+        }
+        {
+            let (ra, rb) = sc.res.split_at_mut(1);
+            ctx.hc_post(&mut rb[0], &sc.att, &ra[0], &sc.mix_a, 1)?;
+            ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_f[il % 2], &l.hc_ffn, &rb[0], 1)?;
+            if id_hc_ffn {
+                ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_f[il % 2]), 1, 0)?;
+            } else {
+                ctx.hc_pre(&mut sc.cur, &rb[0], Some(&sc.mix_a), 1, 0)?;
+            }
+        }
+        k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, 1, n32)?;
+        match &l.ffn {
+            FfnDev::Dense(df) => ctx.dense_ffn(sc, df, ar_ffn, il, gi == 0)?,
+            FfnDev::Moe(mf) => ctx.moe(sc, mf, ar_ffn, il, gi == 0, w)?,
+        }
+        if w > 1 {
+            tp_events
+                .all_reduce_gpu_spin(gi, w, k, ar_ffn, n32)
+                .context("hy_v4_flash decode graph requires spin all-reduce")??;
+        }
+        if let Some(pfn) = &l.post_ffn_norm {
+            k.rms_norm_inplace(ar_ffn, pfn, eps, 1, n32)?;
+        }
+        {
+            let (ra, rb) = sc.res.split_at_mut(1);
+            ctx.hc_post(&mut ra[0], ar_ffn, &rb[0], &sc.mix_f[il % 2], 1)?;
+        }
+    }
+
+    if gi == 0 {
+        match &d.hc_head {
+            HcHeadDev::LastLayerMix => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_f[(c.n_layers - 1) % 2]), 1, 0)?;
+            }
+            HcHeadDev::ReadMix(mix_tbl) => {
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(mix_tbl), 1, 0)?;
+            }
+            HcHeadDev::Mixer(hc_h) => {
+                ctx.hc_mix(&mut sc.flat, &mut sc.mixraw, &mut sc.mix_head, hc_h, &sc.res[0], 1)?;
+                ctx.hc_pre(&mut sc.head, &sc.res[0], Some(&sc.mix_head), 1, 0)?;
+            }
+        }
+        k.rms_norm(&mut sc.headn, &sc.head, &d.output_norm, eps, 1, n32)?;
+        let lm = d.lm.as_ref().unwrap_or(&d.token_embd);
+        let mut lm_done = false;
+        if let Some(can) = &d.canon {
+            lm_done = can.try_matmul(k, lm, &mut sc.logits, &sc.headn, None, 1)?;
+        }
+        if !lm_done {
+            lm.matmul(k, &mut sc.logits, &sc.headn, None, 1)?;
+        }
+    }
+    Ok(())
+}
+
 impl Hy4Backend {
+    fn can_graph_decode_m1(&self, h: &StepHost, overrides: &[(usize, Arc<Vec<f32>>)], want: Rows) -> bool {
+        if h.rows != 1 || want != Rows::Last || !overrides.is_empty() {
+            return false;
+        }
+        if !hy4_graph_enabled() || self.graph_broken || self.prof || self.mla_alloc.is_none() {
+            return false;
+        }
+        let w = self.devs.len();
+        if w > 1
+            && (!self.tp.events.spin_enabled()
+                || self.cfg.hidden > 524_288
+                || std::env::var("TLLM_TP_SPIN_AR").is_ok_and(|v| v == "0"))
+        {
+            return false;
+        }
+        if self.cfg.engram.is_some() && !self.devs.iter().all(|d| matches!(d.engram, Some(EngramShard::Host { .. }))) {
+            return false;
+        }
+        for d in &self.devs {
+            for l in &d.layers {
+                if l.mla_absorb.is_none() {
+                    return false;
+                }
+                if let FfnDev::Moe(mf) = &l.ffn {
+                    if matches!(mf.experts, MoeExperts::Tiered { .. } | MoeExperts::Pending) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Single parallel host Engram gather across all Engram layers for `M = 1` decode, uploaded into
+    /// each GPU's dedicated `sc.eng_bufs[e]` and `sc.eng_valid_dev` before the layer loop / graph launch.
+    fn preload_host_engram_m1(&mut self, h: &StepHost) -> Result<()> {
+        let Some(ec) = &self.cfg.engram else {
+            return Ok(());
+        };
+        let ne = ec.layers.len();
+        let nc = ec.n_cols();
+        let hd = ec.head_dim;
+        let stride = nc * hd;
+        let EngramShard::Host { gguf, tensor_name, ty, cols, row_bytes, .. } =
+            self.devs[0].engram.as_ref().context("missing host Engram shard")?
+        else {
+            bail!("preload_host_engram_m1 requires EngramShard::Host");
+        };
+        ensure!(*cols == hd, "hy_v4_flash: Engram head_dim mismatch ({cols} != {hd})");
+        let t = gguf.tensor(tensor_name)?;
+        let raw = gguf.tensor_bytes(t)?;
+        let total_rows = raw.len() / (*row_bytes).max(1);
+        let mut all_rows = Vec::with_capacity(ne * nc);
+        for e in 0..ne {
+            all_rows.extend_from_slice(&h.eng_rows[e]);
+        }
+        let mut host_all = vec![0.0f32; ne * stride];
+        gather_engram_host_rows(*ty, raw, &all_rows, *cols, *row_bytes, 0, total_rows, &mut host_all)?;
+        for gi in 0..self.devs.len() {
+            let s = &self.devs[gi].s;
+            let sc = &mut self.scs[gi];
+            s.memcpy_htod(&h.eng_valid, &mut sc.eng_valid_dev.slice_mut(0..1))?;
+            for e in 0..ne {
+                s.memcpy_htod(&host_all[e * stride..(e + 1) * stride], &mut sc.eng_bufs[e].slice_mut(0..stride))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture (once, across all ranks before launching any rank) and launch the per-rank `M = 1`
+    /// decode CUDA graphs. Returns `Ok(false)` if capture failed on any rank (all ranks fall back to eager).
+    fn run_m1_graph(&mut self, st: &mut SeqState, h: &StepHost) -> Result<bool> {
+        let w = self.devs.len();
+        if self.decode_graphs.is_none() {
+            let mut captured = Vec::with_capacity(w);
+            let mut first_nodes = 0usize;
+            for gi in 0..w {
+                // SAFETY: bind live context owned by `self.tp.ctxs[gi]` before stream capture.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for CUDA graph capture
+                let _ = unsafe { cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx()) };
+                let s = &self.devs[gi].s;
+                if let Err(e) = s.synchronize() {
+                    tracing::warn!(rank = gi, err = %e, "hy_v4_flash: sync before graph capture failed; running eagerly");
+                    self.graph_broken = true;
+                    return Ok(false);
+                }
+                let begin = s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
+                let (rec, cap) = match begin {
+                    Ok(()) => {
+                        let rec = run_rank_m1_body(
+                            gi,
+                            w,
+                            &self.cfg,
+                            &self.devs[gi],
+                            &self.tp.kernels[gi],
+                            &self.tp.events,
+                            &mut self.scs[gi],
+                            &mut self.mla_pools[gi],
+                            &mut self.ar_ffn[gi],
+                            &mut st.kv[gi],
+                            h,
+                            &self.ratio_list,
+                            self.score_cap,
+                            self.mla_tstride,
+                        );
+                        (rec, s.end_capture(cu::CUgraphInstantiate_flags(0)))
+                    }
+                    Err(e) => (Err(e.into()), Ok(None)),
+                };
+                match (rec, cap) {
+                    (Ok(()), Ok(Some(g))) => {
+                        if let Err(e) = g.upload() {
+                            tracing::warn!(rank = gi, err = %e, "hy_v4_flash: graph upload failed; running eagerly");
+                            self.graph_broken = true;
+                            return Ok(false);
+                        }
+                        if gi == 0 {
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI query
+                            unsafe {
+                                let _ = cu::cuGraphGetNodes(g.cu_graph(), std::ptr::null_mut(), &mut first_nodes);
+                            }
+                        }
+                        captured.push(SendGraph(g));
+                    }
+                    (rec, cap) => {
+                        tracing::warn!(
+                            rank = gi,
+                            body = ?rec.err(),
+                            capture = ?cap.err(),
+                            "hy_v4_flash: M=1 decode graph capture failed; all ranks fall back to eager"
+                        );
+                        self.graph_broken = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            tracing::info!(
+                world = w,
+                layers = self.cfg.n_layers,
+                nodes = first_nodes,
+                "hy_v4_flash: captured per-rank M=1 decode CUDA graph"
+            );
+            self.decode_graphs = Some(captured);
+        }
+
+        let graphs = self.decode_graphs.as_ref().context("decode_graphs missing")?;
+        for gi in 0..w {
+            // SAFETY: bind live context owned by `self.tp.ctxs[gi]` before launching rank `gi`'s graph on its stream.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for CUDA graph launch
+            let _ = unsafe { cu::cuCtxSetCurrent(self.tp.ctxs[gi].cu_ctx()) };
+            // SAFETY: all input buffers (`ids_in`, `mla_*`, `eng_bufs`, `eng_valid_dev`) were updated on `self.devs[gi].s`
+            // before this async launch, and every rank executes the exact same 42 spin all-reduces in lockstep.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for CUDA graph launch
+            unsafe { cu::cuGraphLaunch(graphs[gi].0.cu_graph_exec(), self.devs[gi].s.cu_stream()) }.result()?;
+        }
+        Ok(true)
+    }
+
     fn run_chunk(
         &mut self,
         seq: SeqId,
@@ -5264,28 +5616,32 @@ impl Hy4Backend {
         let prof = self.prof;
         let t0 = std::time::Instant::now();
 
+        let use_m1_graph = self.can_graph_decode_m1(h, overrides, want);
+
         for gi in 0..w {
             let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
             let s = &d.s;
             s.memcpy_htod(&h.tokens, &mut sc.ids_in.slice_mut(0..rows))?;
-            let half = c.rope_dim / 2;
-            if half > 0 {
-                for (dst, src) in [
-                    (&mut sc.pcos, &h.pcos),
-                    (&mut sc.psin, &h.psin),
-                    (&mut sc.scos, &h.scos),
-                    (&mut sc.ssin, &h.ssin),
-                    (&mut sc.ycos, &h.ycos),
-                    (&mut sc.ysin, &h.ysin),
-                ] {
-                    s.memcpy_htod(src, &mut dst.slice_mut(0..rows * half))?;
-                }
-                for slot in 0..self.ratio_list.len() {
-                    let nb = h.b0[slot].len();
-                    if nb > 0 {
-                        s.memcpy_htod(&h.b0[slot], &mut sc.b0[slot].slice_mut(0..nb))?;
-                        s.memcpy_htod(&h.bcos[slot], &mut sc.bcos[slot].slice_mut(0..nb * half))?;
-                        s.memcpy_htod(&h.bsin[slot], &mut sc.bsin[slot].slice_mut(0..nb * half))?;
+            if !use_m1_graph {
+                let half = c.rope_dim / 2;
+                if half > 0 {
+                    for (dst, src) in [
+                        (&mut sc.pcos, &h.pcos),
+                        (&mut sc.psin, &h.psin),
+                        (&mut sc.scos, &h.scos),
+                        (&mut sc.ssin, &h.ssin),
+                        (&mut sc.ycos, &h.ycos),
+                        (&mut sc.ysin, &h.ysin),
+                    ] {
+                        s.memcpy_htod(src, &mut dst.slice_mut(0..rows * half))?;
+                    }
+                    for slot in 0..self.ratio_list.len() {
+                        let nb = h.b0[slot].len();
+                        if nb > 0 {
+                            s.memcpy_htod(&h.b0[slot], &mut sc.b0[slot].slice_mut(0..nb))?;
+                            s.memcpy_htod(&h.bcos[slot], &mut sc.bcos[slot].slice_mut(0..nb * half))?;
+                            s.memcpy_htod(&h.bsin[slot], &mut sc.bsin[slot].slice_mut(0..nb * half))?;
+                        }
                     }
                 }
             }
@@ -5301,6 +5657,9 @@ impl Hy4Backend {
                 if n_tab > 0 {
                     s.memcpy_htod(&st.mla_table, &mut sc.mla_tables.slice_mut(0..n_tab))?;
                 }
+            }
+            if use_m1_graph {
+                continue;
             }
             d.token_embd.gather(k, &mut sc.x, &sc.ids_in, rows as u32)?;
             for (off, flat) in overrides {
@@ -5318,6 +5677,28 @@ impl Hy4Backend {
             // SAFETY: `res` holds `rows * 4 * n`, `x` `rows * n` floats.
             unsafe { lb.launch(cfg1((n32.div_ceil(256), rows as u32), 256)) }?;
         }
+
+        if use_m1_graph {
+            self.preload_host_engram_m1(h)?;
+            if self.run_m1_graph(st, h)? {
+                st.len = h.start + 1;
+                let vocab = self.cfg.vocab;
+                let out = self.devs[0].s.clone_dtoh(&self.scs[0].logits.slice(0..vocab))?;
+                self.devs[0].s.synchronize()?;
+                return Ok(vec![out]);
+            }
+            // Capture failed on at least one rank (`self.graph_broken = true`); finish this step eagerly.
+            for gi in 0..w {
+                let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
+                d.token_embd.gather(k, &mut sc.x, &sc.ids_in, 1)?;
+                let n32 = n as u32;
+                let mut lb = d.s.launch_builder(&d.lk.embed_expand);
+                lb.arg(&mut sc.res[0]).arg(&sc.x).arg(&n32);
+                // SAFETY: `res` holds `4 * n`, `x` `n` floats.
+                unsafe { lb.launch(cfg1((n32.div_ceil(256), 1), 256)) }?;
+            }
+        }
+        let c = &self.cfg;
 
         let cur = 0usize;
         let mut ph = [0f64; 4];

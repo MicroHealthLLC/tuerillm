@@ -536,6 +536,9 @@ fn slice_cols(raw: &Raw2D<'_>, c0: usize, c1: usize) -> Result<Raw2D<'static>> {
     let rb = raw.ty.bytes_for(raw.n_in as u64);
     // Exact byte-slice fast paths (zero dequant/requant loss).
     let block_copy: Option<(usize, usize, usize)> = match raw.ty {
+        GgmlType::Q5_0 if c0.is_multiple_of(32) && new_in.is_multiple_of(32) => {
+            Some((c0 / 32 * 22, c1 / 32 * 22, new_in / 32 * 22))
+        }
         GgmlType::Q8_0 if c0.is_multiple_of(32) && new_in.is_multiple_of(32) => {
             Some((c0 / 32 * 34, c1 / 32 * 34, new_in / 32 * 34))
         }
@@ -1164,16 +1167,20 @@ pub(crate) fn upload_weight(s: &Arc<CudaStream>, raw: &Raw2D<'_>, keep_native: b
 /// Widest dense projection input the fragment kernels take (sizes the shared activation scratch).
 const DENSE_MAX_K: usize = 8192;
 
-/// [`upload_weight`] for a dense projection; `Q8_0` results also get a fragment-layout copy registered in
-/// `frag` (keyed by the plain weight's device address) when `want_frag`.
+/// [`upload_weight`] for a dense projection; when `keep_q5_0` is set, native `Q5_0` weights are
+/// uploaded verbatim so `CanonicalLinear` repacks them directly into `I8tcKind::Q5_0` (22 B vs 34 B
+/// per 32 elems, zero re-quantization loss). `Q8_0` results also get a fragment-layout copy
+/// registered in `frag` (keyed by the plain weight's device address) when `want_frag`.
 fn upload_dense(
     s: &Arc<CudaStream>,
     raw: &Raw2D<'_>,
     mx: bool,
     want_frag: bool,
+    keep_q5_0: bool,
     frag: &RefCell<HashMap<u64, FragDense>>,
 ) -> Result<QuantWeight> {
-    let w = upload_weight(s, raw, false, mx)?;
+    let native_q5 = keep_q5_0 && !mx && raw.ty == GgmlType::Q5_0 && raw.n_in.is_multiple_of(32);
+    let w = upload_weight(s, raw, native_q5, mx)?;
     if want_frag
         && w.ty == GgmlType::Q8_0
         && w.n_in.is_multiple_of(32)
@@ -1912,6 +1919,9 @@ struct NhRank {
     /// Per-rank scratch buffers for the `CUevent` P2P copy-engine all-reduce fallback.
     ar_acc: RefCell<CudaSlice<f32>>,
     ar_recv: RefCell<CudaSlice<f32>>,
+    /// Reusable output-head buffers (avoids per-token alloc + memset on `lm_rows`).
+    lm_logits: RefCell<CudaSlice<f32>>,
+    lm_ids: RefCell<CudaSlice<u32>>,
 }
 
 // SAFETY: `NhRank` is owned by `NemotronHBackend` and accessed either exclusively by its rank
@@ -2065,9 +2075,17 @@ impl NemotronHBackend {
             let mut n_res_raw = 0usize;
             let mut tiered_logged = false;
             let out_norm = (gi == 0).then(|| fvec(&src.global("norm"))).transpose()?;
+            let will_i8tc_repack = canon.is_some() && crate::w4_marlin::W4MarlinKernels::i8tc_enabled();
             let mut lm_head = if gi == 0 {
                 let n = src.global("out");
-                src.has(&n).then(|| src.raw2d(&n).and_then(|r| upload_weight(&s, &r, false, false))).transpose()?
+                src.has(&n)
+                    .then(|| {
+                        src.raw2d(&n).and_then(|r| {
+                            let native_q5 = will_i8tc_repack && r.ty == GgmlType::Q5_0 && r.n_in.is_multiple_of(32);
+                            upload_weight(&s, &r, native_q5, false)
+                        })
+                    })
+                    .transpose()?
             } else {
                 None
             };
@@ -2193,25 +2211,25 @@ impl NemotronHBackend {
                     let raw = src.raw2d(&src.name(i, key))?;
                     let sub = if world == 1 { None } else { Some(slice_rows(&raw, ranges)?) };
                     let r = sub.as_ref().unwrap_or(&raw);
-                    upload_dense(&s, r, false, want_dense_frag, &dense_frag)
+                    upload_dense(&s, r, false, want_dense_frag, will_i8tc_repack, &dense_frag)
                 };
                 let wd_rows = |key: K, ranges: &[(usize, usize)]| -> Result<QuantWeight> {
                     let raw = src.raw2d(&src.name(i, key))?;
                     let sub = if world == 1 { None } else { Some(slice_rows(&raw, ranges)?) };
                     let r = sub.as_ref().unwrap_or(&raw);
-                    upload_dense(&s, r, mx_dense, want_dense_frag, &dense_frag)
+                    upload_dense(&s, r, mx_dense, want_dense_frag, will_i8tc_repack, &dense_frag)
                 };
                 let w_cols = |key: K, c0: usize, c1: usize| -> Result<QuantWeight> {
                     let raw = src.raw2d(&src.name(i, key))?;
                     let sub = if world == 1 { None } else { Some(slice_cols(&raw, c0, c1)?) };
                     let r = sub.as_ref().unwrap_or(&raw);
-                    upload_dense(&s, r, false, want_dense_frag, &dense_frag)
+                    upload_dense(&s, r, false, want_dense_frag, will_i8tc_repack, &dense_frag)
                 };
                 let wd_cols = |key: K, c0: usize, c1: usize| -> Result<QuantWeight> {
                     let raw = src.raw2d(&src.name(i, key))?;
                     let sub = if world == 1 { None } else { Some(slice_cols(&raw, c0, c1)?) };
                     let r = sub.as_ref().unwrap_or(&raw);
-                    upload_dense(&s, r, mx_dense, want_dense_frag, &dense_frag)
+                    upload_dense(&s, r, mx_dense, want_dense_frag, will_i8tc_repack, &dense_frag)
                 };
                 let v = |key: K| fvec(&src.name(i, key));
                 let norm = v(K::Norm)?;
@@ -2717,6 +2735,8 @@ impl NemotronHBackend {
                 ssd_d: RefCell::new(s.alloc_zeros::<f32>(1)?),
                 ar_acc: RefCell::new(s.alloc_zeros::<f32>(1)?),
                 ar_recv: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                lm_logits: RefCell::new(s.alloc_zeros::<f32>(1)?),
+                lm_ids: RefCell::new(s.alloc_zeros::<u32>(1)?),
                 s,
                 k,
                 nk,
@@ -3783,7 +3803,12 @@ impl NhRank {
         let mut t0 = std::time::Instant::now();
         let mut acc = [0f64; 4];
         // Residual add + next layer's RMSNorm + ActQ8 quantization in one kernel (`TLLM_NH_FUSE=0` keeps them apart).
-        let fuse = nh_fuse() && h.is_multiple_of(32) && m > crate::moe::MAX_TOKENS;
+        // Prefill (`m > MAX_TOKENS`) fuses every layer; decode fuses every layer that consumes `ActQ8` (i.e. `i8tc`
+        // projections or `UnifiedMoeLayer`), turning 3 launches/layer (`add_assign` + `rms_norm` + `quantize_act_q8`)
+        // into 1. Non-MoE layers whose input projections are all `i8tc` skip storing the unused f32 `norm_out`.
+        let can_fuse = nh_fuse() && h.is_multiple_of(32);
+        let fuse_all = can_fuse && m > crate::moe::MAX_TOKENS;
+        let fuse_i8 = can_fuse && self.canon.is_some();
         fn norm_of(layer: &LayerW) -> &CudaSlice<f32> {
             match layer {
                 LayerW::Mamba(w) => &w.norm,
@@ -3792,27 +3817,49 @@ impl NhRank {
                 LayerW::Mlp(w) => &w.norm,
             }
         }
+        fn layer_needs_act(layer: &LayerW) -> bool {
+            match layer {
+                LayerW::Mamba(w) => w.in_proj.i8tc.is_some(),
+                LayerW::Attn(w) => w.q.i8tc.is_some() || w.k.i8tc.is_some() || w.v.i8tc.is_some(),
+                LayerW::Moe(w) => w.experts.is_i8() || w.up_sh.as_ref().is_some_and(|u| u.i8tc.is_some()),
+                LayerW::Mlp(w) => w.up.i8tc.is_some(),
+            }
+        }
+        fn layer_needs_f32(layer: &LayerW) -> bool {
+            match layer {
+                LayerW::Mamba(w) => w.in_proj.i8tc.is_none(),
+                LayerW::Attn(w) => w.q.i8tc.is_none() || w.k.i8tc.is_none() || w.v.i8tc.is_none(),
+                LayerW::Moe(_) => true, // router reads f32 `normed`
+                LayerW::Mlp(w) => w.up.i8tc.is_none(),
+            }
+        }
         let mut xact = self.x_act.borrow_mut();
-        if fuse || self.canon.is_some() {
+        if fuse_all || self.canon.is_some() {
             let need = self.rows_cap.get() * h.div_ceil(32) * 40;
             if xact.len() < need {
                 *xact = self.s.alloc_zeros::<u8>(need)?;
             }
         }
         let n_layers = self.layers.len();
-        let mut normed = self.norm(b, &x, norm_of(&self.layers[0]))?;
-        let mut have_act = false;
+        let (mut normed, mut have_act) = if fuse_i8 && layer_needs_act(&self.layers[0]) {
+            let mut nn = self.buf(h)?;
+            let out_f32 = layer_needs_f32(&self.layers[0]).then_some(&mut nn);
+            self.k.rms_norm_quantize_q8(
+                &mut xact,
+                out_f32,
+                &x,
+                norm_of(&self.layers[0]),
+                self.cfg.eps,
+                m as u32,
+                h as u32,
+            )?;
+            (nn, true)
+        } else {
+            (self.norm(b, &x, norm_of(&self.layers[0]))?, false)
+        };
         let len_u = (m * h) as u32;
         for (i, layer) in self.layers.iter().enumerate() {
-            let need_act = !have_act
-                && self.canon.is_some()
-                && h.is_multiple_of(32)
-                && match layer {
-                    LayerW::Mamba(w) => w.in_proj.i8tc.is_some(),
-                    LayerW::Attn(w) => w.q.i8tc.is_some() || w.k.i8tc.is_some() || w.v.i8tc.is_some(),
-                    LayerW::Moe(w) => w.experts.is_i8() || w.up_sh.as_ref().is_some_and(|u| u.i8tc.is_some()),
-                    LayerW::Mlp(w) => w.up.i8tc.is_some(),
-                };
+            let need_act = !have_act && self.canon.is_some() && h.is_multiple_of(32) && layer_needs_act(layer);
             if need_act {
                 self.k.quantize_act_q8(&mut xact, &normed, (m * h / 32) as u32)?;
             }
@@ -3847,11 +3894,13 @@ impl NhRank {
             }
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             let out = unsafe { &*ar_cells[self.rank].get() };
-            if fuse && i + 1 < n_layers {
+            let fuse_next = i + 1 < n_layers && (fuse_all || (fuse_i8 && layer_needs_act(&self.layers[i + 1])));
+            if fuse_next {
                 let mut nn = self.buf(h)?;
+                let want_f32 = fuse_all || layer_needs_f32(&self.layers[i + 1]);
                 self.k.rms_norm_add_quantize_q8(
                     &mut xact,
-                    Some(&mut nn),
+                    want_f32.then_some(&mut nn),
                     &mut x,
                     out,
                     norm_of(&self.layers[i + 1]),
@@ -3864,6 +3913,7 @@ impl NhRank {
             } else {
                 self.k.add_assign(&mut x, out, len_u)?;
                 normed = if i + 1 < n_layers { self.norm(b, &x, norm_of(&self.layers[i + 1]))? } else { self.buf(h)? };
+                have_act = false;
             }
             if prof {
                 self.s.synchronize()?;
@@ -3901,31 +3951,58 @@ impl NhRank {
     fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
         let n = rows.len();
-        let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
-        for (i, &r) in rows.iter().enumerate() {
-            self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
-        }
+        let contiguous_prefix = rows.iter().enumerate().all(|(i, &r)| r == i);
+        let sel_owned = if contiguous_prefix {
+            None
+        } else {
+            let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
+            for (i, &r) in rows.iter().enumerate() {
+                self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
+            }
+            Some(sel)
+        };
+        let inp = sel_owned.as_ref().unwrap_or(x);
         let out_norm = self.out_norm.as_ref().context("missing out_norm on rank 0")?;
-        let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
-        self.k.rms_norm(&mut normed, &sel, out_norm, self.cfg.eps, n as u32, h as u32)?;
-        let mut logits = self.s.alloc_zeros::<f32>(n * v)?;
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embd);
+        let mut logits = self.lm_logits.borrow_mut();
+        if logits.len() < n * v {
+            *logits = self.s.alloc_zeros::<f32>(n * v)?;
+        }
         let mut lm_done = false;
         if let Some(c) = &self.canon {
-            lm_done = c.try_matmul(&self.k, lm_w, &mut logits, &normed, None, n as u32)?;
+            if nh_fuse() && lm_w.i8tc.is_some() && h.is_multiple_of(32) {
+                let mut xact = self.x_act.borrow_mut();
+                let need_act = n * (h / 32) * 40;
+                if xact.len() < need_act {
+                    *xact = self.s.alloc_zeros::<u8>(need_act)?;
+                }
+                self.k.rms_norm_quantize_q8(&mut xact, None, inp, out_norm, self.cfg.eps, n as u32, h as u32)?;
+                lm_done = c.try_matmul(&self.k, lm_w, &mut logits, inp, Some(&*xact), n as u32)?;
+            }
         }
         if !lm_done {
-            lm_w.matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+            let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
+            self.k.rms_norm(&mut normed, inp, out_norm, self.cfg.eps, n as u32, h as u32)?;
+            if let Some(c) = &self.canon {
+                lm_done = c.try_matmul(&self.k, lm_w, &mut logits, &normed, None, n as u32)?;
+            }
+            if !lm_done {
+                lm_w.matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+            }
         }
         self.lap("lm_head");
-        let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
-        if greedy.iter().any(|&g| g) {
+        let any_greedy = greedy.iter().any(|&g| g);
+        let mut ids_dev = self.lm_ids.borrow_mut();
+        if any_greedy {
+            if ids_dev.len() < n {
+                *ids_dev = self.s.alloc_zeros::<u32>(n)?;
+            }
             self.k.argmax_rows(&mut ids_dev, &logits, n as u32, v as u32)?;
         }
         self.s.synchronize()?;
-        let ids = if greedy.iter().any(|&g| g) { self.s.clone_dtoh(&ids_dev)? } else { vec![] };
+        let ids = if any_greedy { self.s.clone_dtoh(&ids_dev.slice(0..n))? } else { vec![] };
         let all_greedy = greedy.len() == n && greedy.iter().all(|&g| g);
-        let host = if all_greedy { vec![] } else { self.s.clone_dtoh(&logits)? };
+        let host = if all_greedy { vec![] } else { self.s.clone_dtoh(&logits.slice(0..n * v))? };
         let out = (0..n)
             .map(|i| {
                 if greedy.get(i).copied().unwrap_or(false) {
@@ -4893,6 +4970,20 @@ mod tests {
             rebuilt.extend_from_slice(&q0.bytes[r * 34..(r + 1) * 34]);
             rebuilt.extend_from_slice(&q1.bytes[r * 34..(r + 1) * 34]);
             assert_eq!(&rebuilt[..], &q8_bytes[r * 68..(r + 1) * 68]);
+        }
+
+        // Q5_0 block-aligned column slice must be byte-exact (22 bytes per 32-element block).
+        let q5_bytes: Vec<u8> = (0..n_out * (n_in / 32) * 22).map(|i| (i * 31 % 251) as u8).collect();
+        let raw_q5 = Raw2D { ty: GgmlType::Q5_0, bytes: Cow::Owned(q5_bytes.clone()), n_in, n_out };
+        assert_eq!(GgmlType::Q5_0.bytes_for(32), 22);
+        let p0 = slice_cols(&raw_q5, 0, 32).unwrap();
+        let p1 = slice_cols(&raw_q5, 32, 64).unwrap();
+        assert_eq!((p0.ty, p1.ty), (GgmlType::Q5_0, GgmlType::Q5_0));
+        for r in 0..n_out {
+            let mut rebuilt = Vec::with_capacity(44);
+            rebuilt.extend_from_slice(&p0.bytes[r * 22..(r + 1) * 22]);
+            rebuilt.extend_from_slice(&p1.bytes[r * 22..(r + 1) * 22]);
+            assert_eq!(&rebuilt[..], &q5_bytes[r * 44..(r + 1) * 44]);
         }
 
         // Unaligned Q8_0 column slice falls back to exact F32 dequantized slice.

@@ -741,8 +741,30 @@ impl NvmePlane {
         }
 
         let direct_file = if use_direct { Self::try_open_direct(&path_buf) } else { None };
+        #[cfg(target_os = "macos")]
+        let direct_enabled = if use_direct { Self::disable_macos_cache_and_readahead(&file) } else { false };
+        #[cfg(not(target_os = "macos"))]
         let direct_enabled = direct_file.is_some();
         Ok(Self { path: path_buf, base_offset, len, file, direct_file, direct_enabled, align })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disable_macos_cache_and_readahead(file: &File) -> bool {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        const F_RDAHEAD: c_int = 45;
+        const F_NOCACHE: c_int = 48;
+        extern "C" {
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: plain fcntl flags on our open read-only file descriptor.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — macOS F_NOCACHE / F_RDAHEAD hint
+        let nocache_ok = unsafe { fcntl(fd, F_NOCACHE, 1 as c_int) } == 0;
+        // SAFETY: plain fcntl flag on our open read-only file descriptor.
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — macOS F_NOCACHE / F_RDAHEAD hint
+        let _ = unsafe { fcntl(fd, F_RDAHEAD, 0 as c_int) };
+        nocache_ok
     }
 
     #[cfg(unix)]
@@ -811,6 +833,152 @@ impl NvmePlane {
             .checked_add(off as u64)
             .ok_or_else(|| anyhow::anyhow!("NvmePlane: file offset overflow"))?;
         self.read_exact_at_impl(file_off, dst)
+    }
+
+    /// Read multiple `(off, dst)` slices from this plane in a single batched Linux `io_uring`
+    /// submission (high NVMe queue depth), honoring `O_DIRECT` when enabled and falling back
+    /// cleanly to buffered `FileExt::read_exact_at` when `io_uring` or direct I/O is unavailable.
+    pub fn read_batch_into(&self, reqs: &mut [(usize, &mut [u8])]) -> Result<()> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        let mut refs: Vec<(&NvmePlane, usize, &mut [u8])> =
+            reqs.iter_mut().map(|(off, dst)| (self, *off, &mut **dst)).collect();
+        Self::read_batch_planes_into(&mut refs)
+    }
+
+    /// Submit scattered reads across one or more [`NvmePlane`] handles in a single Linux
+    /// `io_uring` batch (e.g. `(p0, p1, p2)` for a cold expert load at QD=3).
+    /// Falls back transparently to `FileExt::read_exact_at` if `io_uring` is unavailable.
+    pub fn read_batch_planes_into(reqs: &mut [(&NvmePlane, usize, &mut [u8])]) -> Result<()> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        let mut file_offs = Vec::with_capacity(reqs.len());
+        for (plane, off, dst) in reqs.iter() {
+            let end = off.checked_add(dst.len()).ok_or_else(|| anyhow::anyhow!("NvmePlane: read range overflow"))?;
+            if end > plane.len {
+                bail!(
+                    "NvmePlane: read [{off}, {end}) out of bounds for plane len {} ({})",
+                    plane.len,
+                    plane.path.display()
+                );
+            }
+            let file_off = plane
+                .base_offset
+                .checked_add(*off as u64)
+                .ok_or_else(|| anyhow::anyhow!("NvmePlane: file offset overflow"))?;
+            file_offs.push(file_off);
+        }
+        Self::read_batch_impl(reqs, &file_offs)
+    }
+
+    #[cfg(unix)]
+    fn read_batch_impl(reqs: &mut [(&NvmePlane, usize, &mut [u8])], file_offs: &[u64]) -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        enum Plan {
+            Empty,
+            DirectZeroCopy { fd: i32, file_off: u64 },
+            DirectBounced { fd: i32, aligned_off: u64, head: usize, bounce_idx: usize },
+            Buffered { fd: i32, file_off: u64 },
+        }
+
+        let mut plans = Vec::with_capacity(reqs.len());
+        let mut bounces: Vec<AlignedBuf> = Vec::new();
+        for (i, (plane, _off, dst)) in reqs.iter().enumerate() {
+            if dst.is_empty() {
+                plans.push(Plan::Empty);
+                continue;
+            }
+            let file_off = file_offs[i];
+            if let Some(ref df) = plane.direct_file {
+                let align_u64 = plane.align as u64;
+                let dst_aligned = (dst.as_ptr() as usize).is_multiple_of(plane.align);
+                let off_aligned = file_off.is_multiple_of(align_u64);
+                let len_aligned = dst.len().is_multiple_of(plane.align);
+                if dst_aligned && off_aligned && len_aligned {
+                    plans.push(Plan::DirectZeroCopy { fd: df.as_raw_fd(), file_off });
+                    continue;
+                }
+                if let Some(al) = direct_align_range(file_off, dst.len(), plane.align) {
+                    if let Ok(scratch) = AlignedBuf::new(al.aligned_len, plane.align) {
+                        let bounce_idx = bounces.len();
+                        bounces.push(scratch);
+                        plans.push(Plan::DirectBounced {
+                            fd: df.as_raw_fd(),
+                            aligned_off: al.aligned_off,
+                            head: al.head,
+                            bounce_idx,
+                        });
+                        continue;
+                    }
+                }
+            }
+            plans.push(Plan::Buffered { fd: plane.file.as_raw_fd(), file_off });
+        }
+
+        // Build `ReadOp` list borrowing either caller buffers or aligned bounce buffers.
+        let mut bounce_slices: Vec<&mut [u8]> = bounces.iter_mut().map(AlignedBuf::as_mut_slice).collect();
+        let mut bounce_opts: Vec<Option<&mut [u8]>> = bounce_slices.iter_mut().map(|s| Some(&mut **s)).collect();
+        let mut op_to_req = Vec::with_capacity(reqs.len());
+        let mut ops: Vec<crate::io_uring::ReadOp<'_>> = Vec::with_capacity(reqs.len());
+
+        // Use raw indices carefully: split borrows so `reqs` and `bounces` remain disjoint.
+        for (i, ((_plane, _off, dst), plan)) in reqs.iter_mut().zip(plans.iter()).enumerate() {
+            match *plan {
+                Plan::Empty => {}
+                Plan::DirectZeroCopy { fd, file_off } | Plan::Buffered { fd, file_off } => {
+                    op_to_req.push(i);
+                    ops.push(crate::io_uring::ReadOp { fd, offset: file_off, dst });
+                }
+                Plan::DirectBounced { fd, aligned_off, bounce_idx, .. } => {
+                    let b = bounce_opts[bounce_idx].take().expect("unique bounce slot");
+                    op_to_req.push(i);
+                    ops.push(crate::io_uring::ReadOp { fd, offset: aligned_off, dst: b });
+                }
+            }
+        }
+
+        let uring_res =
+            if ops.is_empty() { Some(Ok(Vec::new())) } else { crate::io_uring::try_read_batch_results(&mut ops) };
+        drop(ops);
+        drop(bounce_opts);
+        drop(bounce_slices);
+
+        if let Some(Ok(results)) = uring_res {
+            let mut failed_reqs = Vec::new();
+            for (op_idx, res) in results.into_iter().enumerate() {
+                let req_idx = op_to_req[op_idx];
+                match (&plans[req_idx], res) {
+                    (Plan::DirectBounced { head, bounce_idx, .. }, Ok(())) => {
+                        let (_, _, ref mut dst) = reqs[req_idx];
+                        let buf = bounces[*bounce_idx].as_mut_slice();
+                        dst.copy_from_slice(&buf[*head..*head + dst.len()]);
+                    }
+                    (_, Ok(())) => {}
+                    (_, Err(_)) => failed_reqs.push(req_idx),
+                }
+            }
+            for req_idx in failed_reqs {
+                let (plane, _off, ref mut dst) = reqs[req_idx];
+                plane.read_exact_at_impl(file_offs[req_idx], dst)?;
+            }
+            return Ok(());
+        }
+
+        // `io_uring` unavailable or ring error: fall back cleanly to `read_exact_at`.
+        for (i, (plane, _off, dst)) in reqs.iter_mut().enumerate() {
+            if !dst.is_empty() {
+                plane.read_exact_at_impl(file_offs[i], dst)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn read_batch_impl(_reqs: &mut [(&NvmePlane, usize, &mut [u8])], _file_offs: &[u64]) -> Result<()> {
+        bail!("NvmePlane: positional reads require a Unix target")
     }
 
     #[cfg(unix)]
@@ -1636,41 +1804,86 @@ impl UnifiedI8Matrix {
             if stage_dirty {
                 t.h2d.synchronize()?;
             }
-            let used_stage0 = stage_plane_async(
-                &t.h2d,
-                &t.host_p0,
-                t.nvme_stage.as_mut().map(|st| &mut st.p0),
-                off0,
-                b0,
-                base0,
-                dst_off0,
-                dst_len0,
-            )?;
-            let used_stage1 = stage_plane_async(
-                &t.h2d,
-                &t.host_p1,
-                t.nvme_stage.as_mut().map(|st| &mut st.p1),
-                off1,
-                b1,
-                base1,
-                dst_off1,
-                dst_len1,
-            )?;
-            let mut used_stage2 = false;
-            if let (Some(hp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.p2_host_tbl, off2) {
-                used_stage2 = stage_plane_async(
+            // Fast path: when all present planes are NVMe-backed, submit p0/p1(/p2) reads
+            // together in one high-QD `io_uring` batch before issuing async H2D DMAs.
+            let nvme_batch_done = if let (HostBacking::Nvme(n0), HostBacking::Nvme(n1), Some(ref mut st)) =
+                (&t.host_p0, &t.host_p1, t.nvme_stage.as_mut())
+            {
+                let has_nvme_p2 =
+                    matches!((&t.host_p2, off2, st.p2.as_mut()), (Some(HostBacking::Nvme(_)), Some(_), Some(_)));
+                let all_nvme = t.host_p2.is_none() || has_nvme_p2;
+                if all_nvme {
+                    let mut reqs: Vec<(&NvmePlane, usize, &mut [u8])> = Vec::with_capacity(3);
+                    if b0 > 0 {
+                        reqs.push((n0, off0, st.p0.slice_mut(0, b0)));
+                    }
+                    if b1 > 0 {
+                        reqs.push((n1, off1, st.p1.slice_mut(0, b1)));
+                    }
+                    if let (Some(HostBacking::Nvme(n2)), Some(o2), Some(st2)) = (&t.host_p2, off2, &mut st.p2) {
+                        if b2 > 0 {
+                            reqs.push((n2, o2, st2.slice_mut(0, b2)));
+                        }
+                    }
+                    NvmePlane::read_batch_planes_into(&mut reqs)?;
+                    drop(reqs);
+                    if b0 > 0 {
+                        h2d_copy_pinned_async(&t.h2d, &st.p0, 0, b0, base0, dst_off0, dst_len0)?;
+                    }
+                    if b1 > 0 {
+                        h2d_copy_pinned_async(&t.h2d, &st.p1, 0, b1, base1, dst_off1, dst_len1)?;
+                    }
+                    if let (Some(st2), Some(ref mut tbl2), Some(_)) = (st.p2.as_ref(), &mut t.p2_host_tbl, off2) {
+                        if b2 > 0 {
+                            h2d_copy_pinned_async(&t.h2d, st2, 0, b2, base2, dst_off2, dst_len2)?;
+                        }
+                        tbl2[eid] = p2_addr;
+                    }
+                    stage_dirty = b0 > 0 || b1 > 0 || (has_nvme_p2 && b2 > 0);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !nvme_batch_done {
+                let used_stage0 = stage_plane_async(
                     &t.h2d,
-                    hp2,
-                    t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
-                    o2,
-                    b2,
-                    base2,
-                    dst_off2,
-                    dst_len2,
+                    &t.host_p0,
+                    t.nvme_stage.as_mut().map(|st| &mut st.p0),
+                    off0,
+                    b0,
+                    base0,
+                    dst_off0,
+                    dst_len0,
                 )?;
-                tbl2[eid] = p2_addr;
+                let used_stage1 = stage_plane_async(
+                    &t.h2d,
+                    &t.host_p1,
+                    t.nvme_stage.as_mut().map(|st| &mut st.p1),
+                    off1,
+                    b1,
+                    base1,
+                    dst_off1,
+                    dst_len1,
+                )?;
+                let mut used_stage2 = false;
+                if let (Some(hp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.p2_host_tbl, off2) {
+                    used_stage2 = stage_plane_async(
+                        &t.h2d,
+                        hp2,
+                        t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
+                        o2,
+                        b2,
+                        base2,
+                        dst_off2,
+                        dst_len2,
+                    )?;
+                    tbl2[eid] = p2_addr;
+                }
+                stage_dirty = used_stage0 || used_stage1 || used_stage2;
             }
-            stage_dirty = used_stage0 || used_stage1 || used_stage2;
             queued = true;
             t.p0_host_tbl[eid] = p0_addr;
             t.p1_host_tbl[eid] = p1_addr;

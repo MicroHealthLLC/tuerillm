@@ -468,11 +468,11 @@ fn parse_shard(path: &Path, shard_idx: usize) -> Result<ParsedShard> {
     // SAFETY: model files are treated as read-only for the lifetime of the server.
     // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — read-only mmap, madvise DONTNEED, or F_RDADVISE on open model file
     let mmap = unsafe { Mmap::map(&file) }.map_err(io)?;
-    // Normal read-ahead, not `Sequential`: routed experts are re-read in random order, and
-    // sequential advice lets the kernel drop pages right behind the reader.
+    // Random advice, not `Sequential`/`Normal`: routed experts are re-read in random order, so
+    // read-ahead wastes SSD bandwidth and sequential advice lets the kernel drop pages right behind the reader.
     #[cfg(unix)]
     {
-        let _ = mmap.advise(memmap2::Advice::Normal);
+        let _ = mmap.advise(memmap2::Advice::Random);
     }
     let (version, metadata, mut tensors, data_start) = parse_header(&mmap, path)?;
     for t in &mut tensors {

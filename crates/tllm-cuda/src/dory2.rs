@@ -300,6 +300,11 @@ struct DoryKernels {
     /// variants for up to 1 / 2 / 4 / 8 activation rows.
     quant16: CudaFunction,
     nv_gemv: [CudaFunction; 4],
+    /// Scalar `scale_f32` kernel from the same module so `m == 1` multi-part slices can be scaled in place.
+    scale: CudaFunction,
+    /// Direct `m == 1` NVFP4 `TLLM-INT8` kernels (`tllm_i8_m1x2_nvfp4`, `tllm_i8_m1_nvfp4`) so multi-part
+    /// projections (`in_proj`/`qkv`) write directly into `out.slice_mut(col..col + n_out)` with zero copy.
+    nv_i8_m1: Option<(CudaFunction, CudaFunction)>,
 }
 
 impl DoryKernels {
@@ -318,6 +323,18 @@ impl DoryKernels {
                 )
             })
         };
+        let nv_i8_m1 = if crate::w4_marlin::W4MarlinKernels::enabled()
+            && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+            && s.context().compute_capability().unwrap_or((0, 0)).0 >= 8
+        {
+            let m_i8 = s
+                .context()
+                .load_module(Ptx::from_src(crate::w4_marlin::I8TC_PTX))
+                .context("JIT-load tllm_int8_marlin PTX for Dory2")?;
+            Some((m_i8.load_function("tllm_i8_m1x2_nvfp4")?, m_i8.load_function("tllm_i8_m1_nvfp4")?))
+        } else {
+            None
+        };
         Ok(Self {
             conv: f("nemh_conv_silu_f32")?,
             conv_state: f("nemh_conv_state_f32")?,
@@ -332,6 +349,8 @@ impl DoryKernels {
             mul_rows: f("dory_mul_rows_f32")?,
             quant16: f("ink_quant16_f32")?,
             nv_gemv: [f("d2_nvfp4_gemv_m1")?, f("d2_nvfp4_gemv_m2")?, f("d2_nvfp4_gemv_m4")?, f("d2_nvfp4_gemv_m8")?],
+            scale: f("scale_f32")?,
+            nv_i8_m1,
         })
     }
 }
@@ -824,6 +843,27 @@ pub fn default_max_seqs() -> usize {
 // Backend
 // ---------------------------------------------------------------------------------------------
 
+struct LmScratch {
+    cap: usize,
+    sel: CudaSlice<f32>,
+    normed: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    ids_dev: CudaSlice<u32>,
+}
+
+impl LmScratch {
+    fn alloc(s: &Arc<CudaStream>, cap: usize, hidden: usize, vocab: usize) -> Result<Self> {
+        let cap = cap.max(1);
+        Ok(Self {
+            cap,
+            sel: s.alloc_zeros::<f32>(cap * hidden)?,
+            normed: s.alloc_zeros::<f32>(cap * hidden)?,
+            logits: s.alloc_zeros::<f32>(cap * vocab)?,
+            ids_dev: s.alloc_zeros::<u32>(cap)?,
+        })
+    }
+}
+
 pub struct Dory2Backend {
     cfg: Dory2Config,
     s: Arc<CudaStream>,
@@ -848,6 +888,8 @@ pub struct Dory2Backend {
     free_snaps: Vec<CudaSlice<f32>>,
     pending: HashMap<SeqId, Pending>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
+    act_q8: RefCell<CudaSlice<u8>>,
+    lm_scratch: RefCell<LmScratch>,
     rows_cap: Cell<usize>,
     dec_graphs: RefCell<HashMap<GraphKey, GraphSlot>>,
     max_rows: usize,
@@ -1081,7 +1123,7 @@ impl Dory2Backend {
             let mut nvfp4_total = 0u64;
             for_each_dense(&mut lm_head, &mut su, &mut layers, |w| {
                 if w.ty == GgmlType::NVFP4 {
-                    // Companion repack keeps raw `w.bytes` intact for fast `m <= 8` dp4a GEMV.
+                    // Companion TLLM-INT8 repack keeps raw `w.bytes` only when `TLLM_D2_NVFP4_DP4A=1`.
                     if w.i8tc.is_none() && w.n_in.is_multiple_of(64) {
                         nvfp4_total = nvfp4_total.saturating_add(crate::w4_marlin::W4MarlinKernels::i8tc_bytes(
                             GgmlType::NVFP4,
@@ -1120,7 +1162,7 @@ impl Dory2Backend {
                     "Dory2: skipping canonical repack (insufficient VRAM headroom)"
                 );
             }
-            // Companion TLLM-INT8 repack for NVFP4 (`m > 8` Tensor Core) without stubbing raw `w.bytes`.
+            // Companion TLLM-INT8 repack for NVFP4 (stubs raw `w.bytes` unless `TLLM_D2_NVFP4_DP4A=1` is set).
             let nvfp4_i8tc_on = std::env::var("TLLM_I8TC_NVFP4").map_or(true, |v| v != "0")
                 && crate::w4_marlin::W4MarlinKernels::i8tc_enabled();
             if nvfp4_total > 0 && nvfp4_i8tc_on {
@@ -1133,10 +1175,14 @@ impl Dory2Backend {
                     let need_nv = nvfp4_total.saturating_add(3u64 << 30);
                     if free_nv > need_nv {
                         let mut n_nv = 0usize;
+                        let keep_raw = nvfp4_dp4a();
                         let t0 = std::time::Instant::now();
                         for_each_dense(&mut lm_head, &mut su, &mut layers, |w| {
                             if w.ty == GgmlType::NVFP4 && w.i8tc.is_none() && w.n_in.is_multiple_of(64) {
                                 let rep = c.k.repack_i8tc(&s, &w.bytes, GgmlType::NVFP4, w.n_in, w.n_out)?;
+                                if !keep_raw {
+                                    w.bytes = s.alloc_zeros::<u8>(16)?;
+                                }
                                 w.i8tc = Some(Box::new(rep));
                                 n_nv += 1;
                             }
@@ -1147,8 +1193,9 @@ impl Dory2Backend {
                             tracing::info!(
                                 repacked = n_nv,
                                 extra_mib = format_args!("{:.1}", nvfp4_total as f64 / (1u64 << 20) as f64),
+                                raw_kept = keep_raw,
                                 ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
-                                "Dory2: companion NVFP4 TLLM-INT8 repack complete (raw bytes kept for m<=8 GEMV)"
+                                "Dory2: companion NVFP4 TLLM-INT8 repack complete"
                             );
                         }
                     } else {
@@ -1227,6 +1274,8 @@ impl Dory2Backend {
         if opts.max_context > 0 {
             cfg.max_context = opts.max_context.min(cfg.max_context);
         }
+        let act_q8 = s.alloc_zeros::<u8>(4 * 1024 * 1024)?;
+        let lm_scratch = LmScratch::alloc(&s, SMALL_ITEM, cfg.hidden, cfg.vocab)?;
         Ok(Self {
             cfg,
             s,
@@ -1250,6 +1299,8 @@ impl Dory2Backend {
             free_snaps: Vec::new(),
             pending: HashMap::new(),
             pool: RefCell::new(HashMap::new()),
+            act_q8: RefCell::new(act_q8),
+            lm_scratch: RefCell::new(lm_scratch),
             rows_cap: Cell::new(0),
             dec_graphs: RefCell::new(HashMap::new()),
             max_rows,
@@ -1329,6 +1380,63 @@ impl Dory2Backend {
         self.pool.borrow_mut().entry(b.len()).or_default().push(b);
     }
 
+    fn ensure_act_q8(&self, need_bytes: usize) -> Result<std::cell::RefMut<'_, CudaSlice<u8>>> {
+        let mut buf = self.act_q8.borrow_mut();
+        if buf.len() < need_bytes {
+            *buf = self.s.alloc_zeros::<u8>(need_bytes.next_power_of_two().max(4 * 1024 * 1024))?;
+        }
+        Ok(buf)
+    }
+
+    fn try_nvfp4_i8_m1_into(
+        &self,
+        w: &QuantWeight,
+        sc: f32,
+        out: &mut CudaSlice<f32>,
+        col: usize,
+        act: &CudaSlice<u8>,
+    ) -> Result<bool> {
+        let (Some((ref m1x2, ref m1)), Some(ref i8)) = (&self.dk.nv_i8_m1, &w.i8tc) else {
+            return Ok(false);
+        };
+        if i8.is_sb || i8.kind != crate::w4_marlin::I8tcKind::Nvfp4 {
+            return Ok(false);
+        }
+        static M1X_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        static M1X_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static M1_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let env = *M1X_ENV.get_or_init(|| std::env::var("TLLM_I8TC_M1X").ok().map(|v| v != "0"));
+        let gx_m1x2 = i8.n_pad / 32;
+        let gx_m1 = i8.n_pad / 64;
+        let (f, cfg) = if env.unwrap_or(true)
+            && (gx_m1x2 >= 48 || *M1X_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1X_ALL").is_ok_and(|v| v != "0")))
+        {
+            (
+                m1x2,
+                LaunchConfig { grid_dim: (gx_m1x2 as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 7 * 32 * 4 },
+            )
+        } else if gx_m1 >= 80 || *M1_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1_ALL").is_ok_and(|v| v != "0")) {
+            (m1, LaunchConfig { grid_dim: (gx_m1 as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 3 * 64 * 4 })
+        } else {
+            return Ok(false);
+        };
+        let mut part_out = out.slice_mut(col..col + w.n_out);
+        let (k_i, n_i) = (i8.n_in as i32, i8.n_out as i32);
+        let mut lb = self.s.launch_builder(f);
+        lb.arg(&mut part_out).arg(act).arg(&i8.p0).arg(&i8.p1).arg(&k_i).arg(&n_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
+        unsafe { lb.launch(cfg) }?;
+        let eff_sc = sc * w.out_scale;
+        if eff_sc != 1.0 {
+            let n = w.n_out as u32;
+            let mut lb = self.s.launch_builder(&self.dk.scale);
+            lb.arg(&mut part_out).arg(&eff_sc).arg(&n);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
+            unsafe { lb.launch(LaunchConfig::for_num_elems(n)) }?;
+        }
+        Ok(true)
+    }
+
     // ---- ops -------------------------------------------------------------------------------
 
     /// Decode-sized projection of NVFP4 weights through the dp4a GEMV (int8 activations, native 4.5-bit weights).
@@ -1397,11 +1505,20 @@ impl Dory2Backend {
             return self.proj_nvfp4(p, x, m);
         }
         let mut out = self.buf(p.n_out)?;
+        let use_dp4a = nvfp4_dp4a();
         if p.parts.len() == 1 {
             let (w, sc) = &p.parts[0];
+            let can_canon = m > 1 || !use_dp4a || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16;
             let done = match &self.canon {
-                Some(c) if m > 1 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
-                    c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?
+                Some(c) if can_canon => {
+                    if w.i8tc.is_some() && w.n_in.is_multiple_of(32) && m > 0 {
+                        let nb = (m * w.n_in / 32) as u32;
+                        let mut act = self.ensure_act_q8((nb as usize) * 40)?;
+                        self.k.quantize_act_q8(&mut act, x, nb)?;
+                        c.try_matmul(&self.k, w, &mut out, x, Some(&act), m as u32)?
+                    } else {
+                        c.try_matmul(&self.k, w, &mut out, x, None, m as u32)?
+                    }
                 }
                 _ => false,
             };
@@ -1413,48 +1530,96 @@ impl Dory2Backend {
             }
             return Ok(out);
         }
+        // Multi-part projection (`in_proj`/`qkv`): quantize `x` into `ActQ8` once and share across all parts.
+        let n_in = p.parts[0].0.n_in;
+        let same_in = n_in.is_multiple_of(32) && m > 0 && p.parts.iter().all(|(w, _)| w.n_in == n_in);
+        let any_act = same_in
+            && p.parts.iter().any(|(w, _)| {
+                let part_dp4a =
+                    m == 1 && use_dp4a && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && n_in.is_multiple_of(64);
+                if part_dp4a {
+                    return false;
+                }
+                (self.canon.is_some() && w.i8tc.is_some())
+                    || (m <= 16 && self.k.w4_b8_supports(w.ty, n_in as u32))
+                    || (m == 1
+                        && matches!(
+                            w.ty,
+                            GgmlType::Q8_0
+                                | GgmlType::Q4_0
+                                | GgmlType::Q5_0
+                                | GgmlType::MXFP4
+                                | GgmlType::Q4K
+                                | GgmlType::Q5K
+                                | GgmlType::Q6K
+                        ))
+                    || ((2..=16).contains(&m) && matches!(w.ty, GgmlType::Q8_0 | GgmlType::MXFP4))
+            });
+        let act_guard = if any_act {
+            let nb = (m * n_in / 32) as u32;
+            let mut act = self.ensure_act_q8((nb as usize) * 40)?;
+            self.k.quantize_act_q8(&mut act, x, nb)?;
+            Some(act)
+        } else {
+            None
+        };
+        let act_ref = act_guard.as_deref();
         let mut col = 0usize;
         for (w, sc) in &p.parts {
+            let part_dp4a =
+                m == 1 && use_dp4a && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in.is_multiple_of(64);
+            if m == 1 && !part_dp4a {
+                if let Some(act) = act_ref {
+                    if self.try_nvfp4_i8_m1_into(w, *sc, &mut out, col, act)? {
+                        col += w.n_out;
+                        continue;
+                    }
+                }
+            }
             let mut tmp = self.buf(w.n_out)?;
             let mut scaled = false;
-            let done =
-                if m == 1 && nvfp4_dp4a() && w.ty == GgmlType::NVFP4 && w.bytes.len() > 16 && w.n_in.is_multiple_of(64)
-                {
-                    let (mut xq, mut xd) = (self.buf(w.n_in / 4)?, self.buf(w.n_in / 16)?);
-                    let nb = (m * w.n_in / 16) as u32;
-                    let mut lb = self.s.launch_builder(&self.dk.quant16);
-                    lb.arg(&mut xq).arg(&mut xd).arg(x).arg(&nb);
-                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
-                    unsafe { lb.launch(LaunchConfig::for_num_elems(nb)) }?;
-                    self.nvfp4_gemv_part(w, *sc, &mut tmp, &xq, &xd, m, w.n_out as u32)?;
-                    self.give(xq);
-                    self.give(xd);
-                    scaled = true;
-                    true
-                } else {
-                    match &self.canon {
-                        Some(c) if m > 1 || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16 => {
-                            c.try_matmul(&self.k, w, &mut tmp, x, None, m as u32)?
-                        }
-                        _ => false,
+            let done = if part_dp4a {
+                let (mut xq, mut xd) = (self.buf(w.n_in / 4)?, self.buf(w.n_in / 16)?);
+                let nb = (m * w.n_in / 16) as u32;
+                let mut lb = self.s.launch_builder(&self.dk.quant16);
+                lb.arg(&mut xq).arg(&mut xd).arg(x).arg(&nb);
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver context/stream FFI or kernel launch for Dory2 inference
+                unsafe { lb.launch(LaunchConfig::for_num_elems(nb)) }?;
+                self.nvfp4_gemv_part(w, *sc, &mut tmp, &xq, &xd, m, w.n_out as u32)?;
+                self.give(xq);
+                self.give(xd);
+                scaled = true;
+                true
+            } else {
+                let can_canon = m > 1 || !use_dp4a || w.ty != GgmlType::NVFP4 || w.bytes.len() <= 16;
+                match &self.canon {
+                    Some(c) if can_canon => {
+                        let xa = if w.i8tc.is_some() { act_ref } else { None };
+                        c.try_matmul(&self.k, w, &mut tmp, x, xa, m as u32)?
                     }
-                };
+                    _ => false,
+                }
+            };
             if !done {
-                w.matmul(&self.k, &mut tmp, x, None, m as u32)?;
+                w.matmul(&self.k, &mut tmp, x, act_ref, m as u32)?;
             }
             if !scaled && *sc != 1.0 {
                 self.k.scale(&mut tmp, *sc, (m * w.n_out) as u32)?;
             }
-            self.k.strided_copy_rows(
-                &mut out,
-                &tmp,
-                m as u32,
-                w.n_out as u32,
-                w.n_out as u32,
-                0,
-                p.n_out as u32,
-                col as u32,
-            )?;
+            if m == 1 {
+                self.s.memcpy_dtod(&tmp.slice(0..w.n_out), &mut out.slice_mut(col..col + w.n_out))?;
+            } else {
+                self.k.strided_copy_rows(
+                    &mut out,
+                    &tmp,
+                    m as u32,
+                    w.n_out as u32,
+                    w.n_out as u32,
+                    0,
+                    p.n_out as u32,
+                    col as u32,
+                )?;
+            }
             self.give(tmp);
             col += w.n_out;
         }
@@ -1830,30 +1995,44 @@ impl Dory2Backend {
     fn lm_rows(&self, x: &CudaSlice<f32>, rows: &[usize], greedy: &[bool]) -> Result<Vec<StepLogits>> {
         let (h, vsz) = (self.cfg.hidden, self.cfg.vocab);
         let n = rows.len();
-        let mut sel = self.s.alloc_zeros::<f32>(n * h)?;
-        for (i, &r) in rows.iter().enumerate() {
-            self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
+        let mut sc = self.lm_scratch.borrow_mut();
+        if sc.cap < n {
+            *sc = LmScratch::alloc(&self.s, n, h, vsz)?;
         }
-        let mut normed = self.s.alloc_zeros::<f32>(n * h)?;
-        self.k.rms_norm(&mut normed, &sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
-        let mut logits = self.s.alloc_zeros::<f32>(n * vsz)?;
+        let LmScratch { sel, normed, logits, ids_dev, .. } = &mut *sc;
+        if rows.len() == 1 && rows[0] == 0 {
+            self.k.rms_norm(normed, x, &self.out_norm, self.cfg.eps, 1, h as u32)?;
+        } else {
+            for (i, &r) in rows.iter().enumerate() {
+                self.s.memcpy_dtod(&x.slice(r * h..(r + 1) * h), &mut sel.slice_mut(i * h..(i + 1) * h))?;
+            }
+            self.k.rms_norm(normed, sel, &self.out_norm, self.cfg.eps, n as u32, h as u32)?;
+        }
         let lm_w = self.lm_head.as_ref().unwrap_or(&self.embd);
         let done = match &self.canon {
-            Some(c) => c.try_matmul(&self.k, lm_w, &mut logits, &normed, None, n as u32)?,
+            Some(c) => {
+                if lm_w.i8tc.is_some() && lm_w.n_in.is_multiple_of(32) && n > 0 {
+                    let nb = (n * lm_w.n_in / 32) as u32;
+                    let mut act = self.ensure_act_q8((nb as usize) * 40)?;
+                    self.k.quantize_act_q8(&mut act, normed, nb)?;
+                    c.try_matmul(&self.k, lm_w, logits, normed, Some(&act), n as u32)?
+                } else {
+                    c.try_matmul(&self.k, lm_w, logits, normed, None, n as u32)?
+                }
+            }
             None => false,
         };
         if !done {
-            lm_w.matmul(&self.k, &mut logits, &normed, None, n as u32)?;
+            lm_w.matmul(&self.k, logits, normed, None, n as u32)?;
         }
         let any_greedy = greedy.iter().any(|&g| g);
-        let mut ids_dev = self.s.alloc_zeros::<u32>(n)?;
         if any_greedy {
-            self.k.argmax_rows(&mut ids_dev, &logits, n as u32, vsz as u32)?;
+            self.k.argmax_rows(ids_dev, logits, n as u32, vsz as u32)?;
         }
         self.s.synchronize()?;
-        let ids = if any_greedy { self.s.clone_dtoh(&ids_dev)? } else { vec![] };
+        let ids = if any_greedy { self.s.clone_dtoh(&ids_dev.slice(0..n))? } else { vec![] };
         let all_greedy = greedy.len() == n && greedy.iter().all(|&g| g);
-        let host = if all_greedy { vec![] } else { self.s.clone_dtoh(&logits)? };
+        let host = if all_greedy { vec![] } else { self.s.clone_dtoh(&logits.slice(0..n * vsz))? };
         Ok((0..n)
             .map(|i| {
                 if greedy.get(i).copied().unwrap_or(false) {
