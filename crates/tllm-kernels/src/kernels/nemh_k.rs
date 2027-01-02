@@ -161,6 +161,65 @@ pub unsafe extern "ptx-kernel" fn nemh_conv_state_f32(
     }
 }
 
+/// Like [`nemh_conv_state_f32`] for a single sequence (`n_items == 1`), additionally saving the
+/// post-token conv state for every token `t` in `0..len` into
+/// `ring[t * ring_stride_floats + c * hist ..]`. Eliminates full-layer rollback replay during
+/// speculative verify (`truncate` copies `ring[n_keep - 1]` straight back into the live slab).
+/// Launch: `grid = (ceil(conv_dim / 128), 1, 1), block = (128, 1, 1)`.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_conv_state_ring_f32(
+    proj: *const f32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    ring: *mut f32,
+    ring_stride_floats: u32,
+    conv_dim: u32,
+    k: u32,
+    p_stride: u32,
+    x_off: u32,
+) {
+    let c = (_block_idx_x() as u32 * _block_dim_x() as u32 + _thread_idx_x() as u32) as usize;
+    if c >= conv_dim as usize {
+        return;
+    }
+    let start = *item_start as usize;
+    let len = *item_len as usize;
+    let st = *state_ptrs as *mut f32;
+    let hist = (k as usize).min(MAX_K) - 1;
+    let mut win = [0.0f32; MAX_K];
+    let mut j = 0usize;
+    while j < hist {
+        win[j] = *st.add(c * hist + j);
+        j += 1;
+    }
+    let stride = ring_stride_floats as usize;
+    let mut t = 0usize;
+    while t < len {
+        let x = *proj.add((start + t) * p_stride as usize + x_off as usize + c);
+        if hist > 0 {
+            j = 0;
+            while j + 1 < hist {
+                win[j] = win[j + 1];
+                j += 1;
+            }
+            win[hist - 1] = x;
+            let dst = ring.add(t * stride + c * hist);
+            j = 0;
+            while j < hist {
+                *dst.add(j) = win[j];
+                j += 1;
+            }
+        }
+        t += 1;
+    }
+    j = 0;
+    while j < hist {
+        *st.add(c * hist + j) = win[j];
+        j += 1;
+    }
+}
+
 /// 16-byte vector access (state / B / C rows are 16-byte aligned): one `ld.v4` / `st.v4` per 4 floats.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
@@ -264,10 +323,21 @@ macro_rules! unroll_hn4 {
 macro_rules! by_half_h {
     ($hn:expr, $f:ident, $h16:tt, ($($arg:expr),*)) => {
         match $hn {
-            64 => $f::<64, $h16>($($arg),*),
-            32 => $f::<32, $h16>($($arg),*),
-            16 => $f::<16, $h16>($($arg),*),
-            _ => $f::<8, $h16>($($arg),*),
+            64 => $f::<64, $h16, false>($($arg),*),
+            32 => $f::<32, $h16, false>($($arg),*),
+            16 => $f::<16, $h16, false>($($arg),*),
+            _ => $f::<8, $h16, false>($($arg),*),
+        }
+    };
+}
+
+macro_rules! by_half_h_ring {
+    ($hn:expr, $f:ident, $h16:tt, ($($arg:expr),*)) => {
+        match $hn {
+            64 => $f::<64, $h16, true>($($arg),*),
+            32 => $f::<32, $h16, true>($($arg),*),
+            16 => $f::<16, $h16, true>($($arg),*),
+            _ => $f::<8, $h16, true>($($arg),*),
         }
     };
 }
@@ -313,8 +383,25 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f32(
         ssm_seq,
         false,
         (
-            y, xbc, proj, dt_bias, a, d, state_ptrs, item_start, item_len, heads, head_dim, n_state, groups, conv_dim,
-            p_stride, dt_off, d_inner
+            y,
+            xbc,
+            proj,
+            dt_bias,
+            a,
+            d,
+            state_ptrs,
+            item_start,
+            item_len,
+            core::ptr::null_mut(),
+            0,
+            heads,
+            head_dim,
+            n_state,
+            groups,
+            conv_dim,
+            p_stride,
+            dt_off,
+            d_inner
         )
     )
 }
@@ -345,14 +432,34 @@ pub unsafe extern "ptx-kernel" fn nemh_ssm_f16(
         ssm_seq,
         true,
         (
-            y, xbc, proj, dt_bias, a, d, state_ptrs, item_start, item_len, heads, head_dim, n_state, groups, conv_dim,
-            p_stride, dt_off, d_inner
+            y,
+            xbc,
+            proj,
+            dt_bias,
+            a,
+            d,
+            state_ptrs,
+            item_start,
+            item_len,
+            core::ptr::null_mut(),
+            0,
+            heads,
+            head_dim,
+            n_state,
+            groups,
+            conv_dim,
+            p_stride,
+            dt_off,
+            d_inner
         )
     )
 }
 
-#[inline(always)]
-unsafe fn ssm_seq<const HN: usize, const H16: bool>(
+/// [`nemh_ssm_f32`] for a single sequence (`n_items == 1`), additionally saving the post-token
+/// SSM state for every token `t` in `0..len` into `ring[t * ring_stride_words * 4 + ...]`
+/// (aligned to 16 bytes) for O(1) speculative verify rollback.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_ring_f32(
     y: *mut f32,
     xbc: *const f32,
     proj: *const f32,
@@ -362,6 +469,109 @@ unsafe fn ssm_seq<const HN: usize, const H16: bool>(
     state_ptrs: *const u64,
     item_start: *const u32,
     item_len: *const u32,
+    ring: *mut u8,
+    ring_stride_words: u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    by_half_h_ring!(
+        n_state / 2,
+        ssm_seq,
+        false,
+        (
+            y,
+            xbc,
+            proj,
+            dt_bias,
+            a,
+            d,
+            state_ptrs,
+            item_start,
+            item_len,
+            ring,
+            ring_stride_words,
+            heads,
+            head_dim,
+            n_state,
+            groups,
+            conv_dim,
+            p_stride,
+            dt_off,
+            d_inner
+        )
+    )
+}
+
+/// [`nemh_ssm_ring_f32`] with f16 stored state (math stays f32).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn nemh_ssm_ring_f16(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    ring: *mut u8,
+    ring_stride_words: u32,
+    heads: u32,
+    head_dim: u32,
+    n_state: u32,
+    groups: u32,
+    conv_dim: u32,
+    p_stride: u32,
+    dt_off: u32,
+    d_inner: u32,
+) {
+    by_half_h_ring!(
+        n_state / 2,
+        ssm_seq,
+        true,
+        (
+            y,
+            xbc,
+            proj,
+            dt_bias,
+            a,
+            d,
+            state_ptrs,
+            item_start,
+            item_len,
+            ring,
+            ring_stride_words,
+            heads,
+            head_dim,
+            n_state,
+            groups,
+            conv_dim,
+            p_stride,
+            dt_off,
+            d_inner
+        )
+    )
+}
+
+#[inline(always)]
+unsafe fn ssm_seq<const HN: usize, const H16: bool, const RING: bool>(
+    y: *mut f32,
+    xbc: *const f32,
+    proj: *const f32,
+    dt_bias: *const f32,
+    a: *const f32,
+    d: *const f32,
+    state_ptrs: *const u64,
+    item_start: *const u32,
+    item_len: *const u32,
+    ring: *mut u8,
+    ring_stride_words: u32,
     heads: u32,
     head_dim: u32,
     n_state: u32,
@@ -423,6 +633,12 @@ unsafe fn ssm_seq<const HN: usize, const H16: bool>(
         acc += shfl_xor(acc, 1);
         if half == 0 {
             *y.add(row * d_inner as usize + h * hd + p) = acc + d_h * x;
+        }
+        if RING {
+            let rst = ring.add(t * ring_stride_words as usize * 4 + st_el * if H16 { 2 } else { 4 });
+            unroll_hn4!(HN, i, {
+                st_state4::<H16>(rst, i, F4(s[i], s[i + 1], s[i + 2], s[i + 3]));
+            });
         }
         t += 1;
     }

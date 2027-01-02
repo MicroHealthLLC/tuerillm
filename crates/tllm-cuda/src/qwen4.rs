@@ -15,7 +15,7 @@
 //!
 //! The kernels live in `tllm-kernels/src/kernels/q4_k.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -1060,6 +1060,7 @@ struct Q4DflashHead {
     flat: CudaSlice<u32>,
     vals: CudaSlice<f32>,
     normed: CudaSlice<f32>,
+    normed_act: CudaSlice<u8>,
     logits: CudaSlice<f32>,
     arg_out: CudaSlice<u32>,
     spec_k: Option<crate::dflash::SpecK>,
@@ -1141,14 +1142,15 @@ fn q4_dflash_head_mm(
     lm_head: &QuantWeight,
     out: &mut CudaSlice<f32>,
     x: &CudaSlice<f32>,
+    x_act: Option<&CudaSlice<u8>>,
     m: usize,
 ) -> Result<()> {
     if let Some(c) = canon {
-        if c.try_matmul(k, lm_head, out, x, None, m as u32)? {
+        if c.try_matmul(k, lm_head, out, x, x_act, m as u32)? {
             return Ok(());
         }
     }
-    lm_head.matmul(k, out, x, None, m as u32)
+    lm_head.matmul(k, out, x, x_act, m as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1170,7 +1172,7 @@ fn q4_dflash_head_host(
     let n_eff = rows - 1;
     let n_floats = n_eff * h;
     s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
-    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, None, n_eff)?;
     let (split, chunk) = (hb.split, hb.chunk);
     let n = n_eff * split * top_k;
     k.dsa_topk_select_rows(
@@ -1236,6 +1238,7 @@ fn q4_dflash_head_dev(
     vocab: usize,
     h: usize,
     normed: &CudaSlice<f32>,
+    normed_act: Option<&CudaSlice<u8>>,
     rows: usize,
     top_k: usize,
     cand_ids: &mut CudaSlice<u32>,
@@ -1252,9 +1255,23 @@ fn q4_dflash_head_dev(
     if cand_ids.len() < list || cand_vals.len() < list {
         return Ok(None);
     }
-    let n_floats = n_eff * h;
-    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
-    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let act_row_bytes = (h / 32) * 40;
+    let use_act = h.is_multiple_of(32) && normed_act.is_some_and(|a| a.len() >= rows * act_row_bytes);
+    let canon_uses_act_only = canon.is_some()
+        && (lm_head.i8tc.is_some() || lm_head.w4.is_some() || lm_head.w8.is_some() || lm_head.cu8.is_some());
+    let x_act = if use_act && hb.normed_act.len() >= n_eff * act_row_bytes {
+        let act = normed_act.expect("checked");
+        let n_bytes = n_eff * act_row_bytes;
+        s.memcpy_dtod(&act.slice(act_row_bytes..rows * act_row_bytes), &mut hb.normed_act.slice_mut(0..n_bytes))?;
+        Some(&hb.normed_act)
+    } else {
+        None
+    };
+    if x_act.is_none() || !canon_uses_act_only {
+        let n_floats = n_eff * h;
+        s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+    }
+    q4_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, x_act, n_eff)?;
     let (split, chunk) = (hb.split, hb.chunk);
     k.dsa_topk_select_rows(
         &mut hb.idx,
@@ -1301,8 +1318,9 @@ impl Q4Dflash {
             embd_t.ty
         );
         let embd_bytes = embd_t.ty.bytes_for(embd_t.n_elements()) as u64;
-        // Pass `allow_graph = false`: Qwen4's CUDA context uses `disable_event_tracking()`.
-        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), false)?;
+        // Explicit reusable `CU_EVENT_DISABLE_TIMING` events in `Dflash2Graph` keep draft CUDA
+        // graph capture/replay safe under Qwen4's `disable_event_tracking()` context.
+        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), true)?;
         let dc = draft.config().clone();
         ensure!(dc.hidden == cfg.hidden, "dflash hidden {} != target hidden {}", dc.hidden, cfg.hidden);
         let nl = cfg.n_layers;
@@ -1378,6 +1396,7 @@ impl Q4Dflash {
             flat: s.alloc_zeros::<u32>(max_n)?,
             vals: s.alloc_zeros::<f32>(max_n)?,
             normed: s.alloc_zeros::<f32>(blk * cfg.hidden)?,
+            normed_act: s.alloc_zeros::<u8>(blk * (cfg.hidden / 32) * 40)?,
             logits: s.alloc_zeros::<f32>(blk * cfg.vocab)?,
             arg_out: s.alloc_zeros::<u32>(blk)?,
             spec_k,
@@ -1478,8 +1497,10 @@ pub struct Qwen4Backend {
     prof: Option<std::cell::RefCell<Prof>>,
     /// `TLLM_Q4_GPROF=1`: GPU-time profile of the decode graph (events recorded inside the captured graph)
     gprof: Option<std::cell::RefCell<GProf>>,
-    /// decode CUDA graphs keyed by `(seq, kv capacity, sparse attention regime)`
-    graphs: std::cell::RefCell<HashMap<(SeqId, usize, bool), SendGraph>>,
+    /// decode / verify CUDA graphs keyed by `(seq, kv capacity, sparse attention regime, m, verify_mode)`
+    graphs: std::cell::RefCell<HashMap<Q4GraphKey, SendGraph>>,
+    /// verify graph buckets that failed capture and should stay eager
+    verify_graphs_broken: std::cell::RefCell<HashSet<Q4VerifyBucket>>,
     capturing: std::cell::Cell<bool>,
     /// `true` when any layer uses tiered VRAM slot streaming (`decode_graph` disabled).
     has_tiered: bool,
@@ -1487,6 +1508,9 @@ pub struct Qwen4Backend {
     skip: Vec<String>,
     dflash: Option<std::cell::RefCell<Q4Dflash>>,
 }
+
+type Q4GraphKey = (SeqId, usize, bool, usize, bool);
+type Q4VerifyBucket = (SeqId, usize, bool, usize);
 
 struct SendGraph(CudaGraph);
 // SAFETY: a graph exec is only launched from the one thread that owns the backend at a time.
@@ -1988,6 +2012,7 @@ impl Qwen4Backend {
             prof: std::env::var("TLLM_Q4_PROF").is_ok().then(Default::default),
             gprof: std::env::var("TLLM_Q4_GPROF").is_ok().then(Default::default),
             graphs: Default::default(),
+            verify_graphs_broken: Default::default(),
             capturing: std::cell::Cell::new(false),
             has_tiered: n_tiered > 0,
             graphs_broken: std::cell::Cell::new(false),
@@ -2624,7 +2649,11 @@ impl Qwen4Backend {
                 if let (true, Some(score_k)) = (batched, self.qk.idx_score.as_ref()) {
                     let iq_v = sc.iq.slice(r0 * c.idx_heads * c.idx_dim..(r0 + rn) * c.idx_heads * c.idx_dim);
                     let (ih, ngm, ru) = (c.idx_heads as u32, ng_max as u32, ratio as u32);
-                    let active = ((pos0 + r0 + rn) / ratio).max(1).div_ceil(256) as u32;
+                    let active = if self.capturing.get() {
+                        ((kv.k.len() / c.kv_row()) / ratio).min(ng_max).max(1).div_ceil(256) as u32
+                    } else {
+                        ((pos0 + r0 + rn) / ratio).max(1).div_ceil(256) as u32
+                    };
                     let mut lb = self.s.launch_builder(score_k);
                     lb.arg(&mut sc.score)
                         .arg(&iq_v)
@@ -3397,21 +3426,33 @@ impl Qwen4Backend {
         Ok(())
     }
 
-    /// Replay (capturing first if needed) the decode graph of `seq` at the current KV capacity / attention regime.
-    fn decode_graph(&self, sc: &mut Scratch, seq: SeqId, st: &mut SeqState, start_pos: usize) -> Result<bool> {
+    /// Replay (capturing first if needed) the decode or speculative-verify graph of `seq` at the current
+    /// KV capacity, attention regime, and chunk width `m`.
+    fn decode_graph(
+        &self,
+        sc: &mut Scratch,
+        seq: SeqId,
+        st: &mut SeqState,
+        start_pos: usize,
+        m: usize,
+        verify_mode: bool,
+    ) -> Result<bool> {
         let c = &self.cfg;
-        let sparse = (start_pos + 1) / c.idx_ratio > c.idx_budget / c.idx_ratio;
-        if self.gprof.is_some() {
+        let sparse = (start_pos + m) / c.idx_ratio > c.idx_budget / c.idx_ratio;
+        if !verify_mode && m == 1 && self.gprof.is_some() {
             self.gprof_step(sc, seq, st, start_pos)?;
             return Ok(true);
         }
-        let key = (seq, st.cap, sparse);
+        if verify_mode && self.verify_graphs_broken.borrow().contains(&(seq, st.cap, sparse, m)) {
+            return Ok(false);
+        }
+        let key = (seq, st.cap, sparse, m, verify_mode);
         if !self.graphs.borrow().contains_key(&key) {
             self.capturing.set(true);
             let begin = self.s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED);
             let (rec, cap) = match begin {
                 Ok(()) => {
-                    let rec = self.device_step(sc, st, start_pos, 1, true, false);
+                    let rec = self.device_step(sc, st, start_pos, m, true, verify_mode);
                     (rec, self.s.end_capture(sys::CUgraphInstantiate_flags(0)))
                 }
                 Err(e) => (Err(e.into()), Ok(None)),
@@ -3423,23 +3464,37 @@ impl Qwen4Backend {
                     g
                 }
                 (rec, cap) => {
-                    tracing::warn!(
-                        "Qwen4 decode graph capture failed ({:?} / {:?}); running eagerly",
-                        rec.err(),
-                        cap.err()
-                    );
-                    self.graphs_broken.set(true);
+                    if verify_mode {
+                        tracing::warn!(
+                            "Qwen4 verify graph capture failed (seq {seq}, cap {}, sparse {sparse}, m {m}: {:?} / {:?}); disabling bucket",
+                            st.cap,
+                            rec.err(),
+                            cap.err()
+                        );
+                        self.verify_graphs_broken.borrow_mut().insert((seq, st.cap, sparse, m));
+                    } else {
+                        tracing::warn!(
+                            "Qwen4 decode graph capture failed ({:?} / {:?}); running eagerly",
+                            rec.err(),
+                            cap.err()
+                        );
+                        self.graphs_broken.set(true);
+                    }
                     // a failed capture leaves the stream usable but the step unexecuted
                     return Ok(false);
                 }
             };
             let mut gr = self.graphs.borrow_mut();
-            if gr.len() >= 16 {
+            if gr.len() >= 32 {
                 if let Some(k) = gr.keys().next().copied() {
                     gr.remove(&k);
                 }
             }
-            tracing::info!("Qwen4 decode graph captured (seq {seq}, cap {}, sparse {sparse})", st.cap);
+            if verify_mode {
+                tracing::info!("Qwen4 verify graph captured (seq {seq}, cap {}, sparse {sparse}, m {m})", st.cap);
+            } else {
+                tracing::info!("Qwen4 decode graph captured (seq {seq}, cap {}, sparse {sparse})", st.cap);
+            }
             gr.insert(key, SendGraph(g));
         }
         self.graphs.borrow().get(&key).context("graph vanished")?.0.launch()?;
@@ -3983,7 +4038,7 @@ impl Qwen4Backend {
             && !self.graphs_broken.get()
             && std::env::var_os("TLLM_Q4_NO_GRAPH").is_none()
             && std::env::var_os("TLLM_Q4_TRACE").is_none();
-        let replayed = graphed && self.decode_graph(sc, seq, st, start_pos)?;
+        let replayed = graphed && self.decode_graph(sc, seq, st, start_pos, 1, false)?;
         if !replayed {
             self.device_step(sc, st, start_pos, m, need_logits, false)?;
         }
@@ -4169,7 +4224,17 @@ impl Qwen4Backend {
                 start_pos + m
             );
             self.upload_inputs(&mut sc, &mut st, tokens, start_pos)?;
-            self.device_step(&mut sc, &mut st, start_pos, m, true, true)?;
+            let graphed = m <= 16
+                && !self.has_tiered
+                && self.prof.is_none()
+                && self.gprof.is_none()
+                && std::env::var_os("TLLM_Q4_NO_GRAPH").is_none()
+                && std::env::var_os("TLLM_Q4_TRACE").is_none()
+                && std::env::var_os("TLLM_Q4_VERIFY_GRAPH").is_none_or(|v| v != "0");
+            let replayed = graphed && self.decode_graph(&mut sc, seq, &mut st, start_pos, m, true)?;
+            if !replayed {
+                self.device_step(&mut sc, &mut st, start_pos, m, true, true)?;
+            }
             Ok(())
         })();
         self.sc_put(sc);
@@ -4296,12 +4361,16 @@ impl Backend for Qwen4Backend {
             let mut hb = shared.borrow_mut();
             q4_dflash_head_host(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k)
         };
-        let mut head_dev =
-            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
-                let mut hb = shared.borrow_mut();
-                q4_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k, ci, cv)
-            };
-        let (out, _steady) = draft.draft_dev_tracked(
+        let mut head_dev = |normed: &CudaSlice<f32>,
+                            normed_act: Option<&CudaSlice<u8>>,
+                            rows: usize,
+                            top_k: usize,
+                            ci: &mut CudaSlice<u32>,
+                            cv: &mut CudaSlice<f32>| {
+            let mut hb = shared.borrow_mut();
+            q4_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, normed_act, rows, top_k, ci, cv)
+        };
+        let (out, _steady) = draft.draft_dev_tracked_act(
             seq,
             anchor,
             tokens.len() - 1,
@@ -4487,6 +4556,7 @@ impl Backend for Qwen4Backend {
         self.prof_report();
         self.seqs.remove(&seq);
         self.graphs.borrow_mut().retain(|k, _| k.0 != seq);
+        self.verify_graphs_broken.borrow_mut().retain(|k| k.0 != seq);
         if let Some(df_cell) = self.dflash.as_ref() {
             let mut df = df_cell.borrow_mut();
             df.draft.release(seq);

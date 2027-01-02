@@ -730,7 +730,9 @@ pub struct NhKernels {
     s: Arc<CudaStream>,
     conv: CudaFunction,
     conv_state: CudaFunction,
+    conv_state_ring: CudaFunction,
     ssm: CudaFunction,
+    ssm_ring: CudaFunction,
     chunk_state: CudaFunction,
     chunk_combine: CudaFunction,
     chunk_scan: CudaFunction,
@@ -739,6 +741,9 @@ pub struct NhKernels {
     ssd_scan: Option<CudaFunction>,
     gate_norm: CudaFunction,
 }
+
+/// Max speculative verify length backed by the per-token Mamba-2 snapshot ring (covers `K=1..=7` drafts).
+const NH_SNAP_RING_MAX_K: usize = 8;
 
 /// Dynamic shared memory of `nemh_ssd_state_tc` / `nemh_ssd_scan_tc`.
 const SSD_STATE_SMEM: u32 = (64 * 72 + 64 * 136 + 3 * 64 + 1) * 4;
@@ -798,7 +803,9 @@ impl NhKernels {
             s: s.clone(),
             conv: f("nemh_conv_silu_f32")?,
             conv_state: f("nemh_conv_state_f32")?,
+            conv_state_ring: f("nemh_conv_state_ring_f32")?,
             ssm: f(if nh_ssm_f16() { "nemh_ssm_f16" } else { "nemh_ssm_f32" })?,
+            ssm_ring: f(if nh_ssm_f16() { "nemh_ssm_ring_f16" } else { "nemh_ssm_ring_f32" })?,
             chunk_state: f("nemh_ssm_chunk_state_f32")?,
             chunk_combine: f(if nh_ssm_f16() { "nemh_ssm_chunk_combine_f16" } else { "nemh_ssm_chunk_combine_f32" })?,
             chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
@@ -1760,6 +1767,12 @@ fn nh_graph_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("TLLM_NH_GRAPH").map_or(true, |v| v != "0"))
 }
 
+/// `TLLM_NH_VERIFY_GRAPH=0` disables CUDA-graph replay of single-sequence speculative verify.
+fn nh_verify_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TLLM_NH_VERIFY_GRAPH").map_or(true, |v| v != "0"))
+}
+
 /// Host-side per-step tables, uploaded into a fresh [`Batch`] or refilled into a captured one.
 struct HostTables {
     ids: Vec<u32>,
@@ -1782,6 +1795,8 @@ struct Batch {
     m: usize,
     n_items: usize,
     all_decode: bool,
+    /// Single-sequence short speculative verify using per-token `paged_attn_decode` tables.
+    verify_decode_attn: bool,
     item_start: CudaSlice<u32>,
     item_len: CudaSlice<u32>,
     /// SSD chunk table: per chunk its item, token offset in the item, first row and length.
@@ -1794,6 +1809,9 @@ struct Batch {
     item_n_chunks: CudaSlice<u32>,
     /// Use the chunked three-phase SSD scan (some row is longer than [`seq_ssm_max`]).
     chunked_ssm: bool,
+    /// Optional per-token Mamba-2 snapshot ring `[len, n_mamba, conv+ssm]` for O(1) speculative rollback.
+    ring_base: Option<u64>,
+    ring_stride_words: usize,
     /// `[n_mamba, n_items]` device addresses of each item's conv / SSM state.
     conv_ptrs: CudaSlice<u64>,
     ssm_ptrs: CudaSlice<u64>,
@@ -1947,6 +1965,7 @@ struct NhDflashHead {
     flat: CudaSlice<u32>,
     vals: CudaSlice<f32>,
     normed: CudaSlice<f32>,
+    x_act: CudaSlice<u8>,
     logits: CudaSlice<f32>,
     spec_k: Option<crate::dflash::SpecK>,
     pk_ids: CudaSlice<u32>,
@@ -1971,14 +1990,15 @@ fn nh_dflash_head_mm(
     lm_head: &QuantWeight,
     out: &mut CudaSlice<f32>,
     x: &CudaSlice<f32>,
+    x_act: Option<&CudaSlice<u8>>,
     m: usize,
 ) -> Result<()> {
     if let Some(c) = canon {
-        if c.try_matmul(k, lm_head, out, x, None, m as u32)? {
+        if c.try_matmul(k, lm_head, out, x, x_act, m as u32)? {
             return Ok(());
         }
     }
-    lm_head.matmul(k, out, x, None, m as u32)
+    lm_head.matmul(k, out, x, x_act, m as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2000,7 +2020,7 @@ fn nh_dflash_head_host(
     let n_eff = rows - 1;
     let n_floats = n_eff * h;
     s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
-    nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, None, n_eff)?;
     let (split, chunk) = (hb.split, hb.chunk);
     let n = n_eff * split * top_k;
     k.dsa_topk_select_rows(
@@ -2068,6 +2088,7 @@ fn nh_dflash_head_dev(
     vocab: usize,
     h: usize,
     normed: &CudaSlice<f32>,
+    normed_act: Option<&CudaSlice<u8>>,
     rows: usize,
     top_k: usize,
     cand_ids: &mut CudaSlice<u32>,
@@ -2084,9 +2105,25 @@ fn nh_dflash_head_dev(
     if cand_ids.len() < list || cand_vals.len() < list {
         return Ok(None);
     }
-    let n_floats = n_eff * h;
-    s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
-    nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, n_eff)?;
+    let act_row_bytes = (h / 32) * 40;
+    let use_act = normed_act.is_some_and(|a| a.len() >= rows * act_row_bytes)
+        && hb.x_act.len() >= n_eff * act_row_bytes
+        && h.is_multiple_of(32)
+        && ((canon.is_some()
+            && (lm_head.i8tc.is_some() || lm_head.w4.is_some() || lm_head.w8.is_some() || lm_head.cu8.is_some()))
+            || matches!(lm_head.ty, GgmlType::Q8_0 | GgmlType::MXFP4));
+    if use_act {
+        let act = normed_act.unwrap();
+        s.memcpy_dtod(
+            &act.slice(act_row_bytes..rows * act_row_bytes),
+            &mut hb.x_act.slice_mut(0..n_eff * act_row_bytes),
+        )?;
+        nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, Some(&hb.x_act), n_eff)?;
+    } else {
+        let n_floats = n_eff * h;
+        s.memcpy_dtod(&normed.slice(h..rows * h), &mut hb.normed.slice_mut(0..n_floats))?;
+        nh_dflash_head_mm(k, canon, lm_head, &mut hb.logits, &hb.normed, None, n_eff)?;
+    }
     let (split, chunk) = (hb.split, hb.chunk);
     k.dsa_topk_select_rows(
         &mut hb.idx,
@@ -2126,7 +2163,7 @@ impl NhDflash {
         max_rows: usize,
     ) -> Result<Self> {
         // `allow_graph = false`: `TpGroup::new` calls `disable_event_tracking()`.
-        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), false)?;
+        let mut draft = crate::dflash::Dflash2Draft::load_with_opts(path, ctx, s.clone(), true)?;
         let dc = draft.config().clone();
         ensure!(dc.hidden == cfg.hidden, "dflash hidden {} != target hidden {}", dc.hidden, cfg.hidden);
         let nl = cfg.n_layers();
@@ -2173,6 +2210,7 @@ impl NhDflash {
             flat: s.alloc_zeros::<u32>(max_n)?,
             vals: s.alloc_zeros::<f32>(max_n)?,
             normed: s.alloc_zeros::<f32>(blk * cfg.hidden)?,
+            x_act: s.alloc_zeros::<u8>(blk * cfg.hidden.div_ceil(32).max(1) * 40)?,
             logits: s.alloc_zeros::<f32>(blk * cfg.vocab)?,
             spec_k,
             pk_ids: s.alloc_zeros::<u32>(blk * top_k)?,
@@ -2217,9 +2255,14 @@ struct NhRank {
     free_slabs: Vec<CudaSlice<f32>>,
     snaps: HashMap<SeqId, CudaSlice<f32>>,
     free_snaps: Vec<CudaSlice<f32>>,
+    /// Reusable per-token Mamba-2 snapshot ring `[NH_SNAP_RING_MAX_K, state_floats]` for O(1)
+    /// speculative verify rollback (eliminates 52-layer replay on partial rejection).
+    verify_ring: Option<CudaSlice<f32>>,
+    verify_ring_owner: Option<SeqId>,
     pool: RefCell<HashMap<usize, Vec<CudaSlice<f32>>>>,
     rows_cap: Cell<usize>,
-    dec_graphs: RefCell<HashMap<(usize, usize), DecGraph>>,
+    /// Captured CUDA graphs keyed by `(n_items, max_blocks, m, ring_active)`.
+    dec_graphs: RefCell<HashMap<(usize, usize, usize, bool), DecGraph>>,
     top_ids: RefCell<CudaSlice<u32>>,
     top_w: RefCell<CudaSlice<f32>>,
     moe_bufs: RefCell<MoeScratch>,
@@ -2258,8 +2301,8 @@ pub struct NemotronHBackend {
     /// Metadata for speculative verify rollback (paired with per-rank `snaps`).
     pending_meta: HashMap<SeqId, PendingMeta>,
     rows_cap: usize,
-    /// Lockstep CUDA-graph slot states shared across all ranks.
-    dec_graph_states: HashMap<(usize, usize), TpGraphState>,
+    /// Lockstep CUDA-graph slot states shared across all ranks, keyed by `(n_items, max_blocks, m, ring_active)`.
+    dec_graph_states: HashMap<(usize, usize, usize, bool), TpGraphState>,
     /// True when any MoE layer uses tiered VRAM streaming (CUDA graphs disabled).
     has_tiered_moe: bool,
     max_rows: usize,
@@ -3082,6 +3125,8 @@ impl NemotronHBackend {
                 free_slabs: Vec::new(),
                 snaps: HashMap::new(),
                 free_snaps: Vec::new(),
+                verify_ring: None,
+                verify_ring_owner: None,
                 pool: RefCell::new(HashMap::new()),
                 rows_cap: Cell::new(0),
                 dec_graphs: RefCell::new(HashMap::new()),
@@ -3289,6 +3334,9 @@ impl NemotronHBackend {
             if let Some(snap) = r.snaps.remove(&seq) {
                 r.free_snaps.push(snap);
             }
+            if r.verify_ring_owner == Some(seq) {
+                r.verify_ring_owner = None;
+            }
         }
     }
 }
@@ -3416,15 +3464,39 @@ impl NhRank {
             };
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             unsafe { lb.launch(cfg) }?;
-            let mut lb = s.launch_builder(&self.nk.conv_state);
-            lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
-            let cfg = LaunchConfig {
-                grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
-            unsafe { lb.launch(cfg) }?;
+            if let (Some(ring_base), 1) = (b.ring_base, ni) {
+                let per_layer_words = (sh.conv_floats(c) + sh.ssm_words(c)) as u64;
+                let layer_conv_ptr = ring_base + j as u64 * per_layer_words * 4;
+                let stride_w = b.ring_stride_words as u32;
+                let mut lb = s.launch_builder(&self.nk.conv_state_ring);
+                lb.arg(&proj)
+                    .arg(&conv_ptrs)
+                    .arg(&b.item_start)
+                    .arg(&b.item_len)
+                    .arg(&layer_conv_ptr)
+                    .arg(&stride_w)
+                    .arg(&cdu)
+                    .arg(&ku)
+                    .arg(&pu)
+                    .arg(&xo);
+                let cfg = LaunchConfig {
+                    grid_dim: ((cd as u32).div_ceil(128), 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                unsafe { lb.launch(cfg) }?;
+            } else {
+                let mut lb = s.launch_builder(&self.nk.conv_state);
+                lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+                let cfg = LaunchConfig {
+                    grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                unsafe { lb.launch(cfg) }?;
+            }
         }
         self.lap("conv");
         let mut y = self.buf(di)?;
@@ -3441,13 +3513,27 @@ impl NhRank {
             );
             let block = (c.m_head_dim as u32 * 2, 1, 1);
             if !b.chunked_ssm {
-                let mut lb = s.launch_builder(&self.nk.ssm);
-                lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
-                lb.arg(&b.item_start).arg(&b.item_len);
-                lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
-                let cfg = LaunchConfig { grid_dim: (hu, ni as u32, 1), block_dim: block, shared_mem_bytes: 0 };
-                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
-                unsafe { lb.launch(cfg) }?;
+                if let (Some(ring_base), 1) = (b.ring_base, ni) {
+                    let per_layer_words = (sh.conv_floats(c) + sh.ssm_words(c)) as u64;
+                    let layer_ssm_ptr = ring_base + (j as u64 * per_layer_words + sh.conv_floats(c) as u64) * 4;
+                    let stride_w = b.ring_stride_words as u32;
+                    let mut lb = s.launch_builder(&self.nk.ssm_ring);
+                    lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
+                    lb.arg(&b.item_start).arg(&b.item_len);
+                    lb.arg(&layer_ssm_ptr).arg(&stride_w);
+                    lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, 1, 1), block_dim: block, shared_mem_bytes: 0 };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                    unsafe { lb.launch(cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.nk.ssm);
+                    lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
+                    lb.arg(&b.item_start).arg(&b.item_len);
+                    lb.arg(&hu).arg(&hdu).arg(&nsu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig { grid_dim: (hu, ni as u32, 1), block_dim: block, shared_mem_bytes: 0 };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                    unsafe { lb.launch(cfg) }?;
+                }
             } else {
                 let mut sb = self.ssd_s.borrow_mut();
                 let mut db = self.ssd_d.borrow_mut();
@@ -3557,7 +3643,7 @@ impl NhRank {
             let mut pool = self.kv_pool.borrow_mut();
             pool.write_layer(&self.k, a, &kk, &vv, &b.slots, m as u32)?;
             let (bs, dt) = (pool.block_size as u32, pool.dtype.code());
-            if b.all_decode {
+            if b.all_decode || b.verify_decode_attn {
                 self.k.paged_attn_decode(
                     &mut attn,
                     &q,
@@ -3565,7 +3651,7 @@ impl NhRank {
                     &pool.v_pools[a],
                     &b.btables,
                     &b.seq_lens,
-                    m as u32,
+                    b.m as u32,
                     b.max_blocks as u32,
                     bs,
                     sh.n_q as u32,
@@ -4414,13 +4500,19 @@ impl NhRank {
         Ok(out)
     }
 
-    fn build_host_tables(&self, items: &[ForwardItem], max_blocks: usize) -> Result<HostTables> {
+    fn build_host_tables(
+        &self,
+        items: &[ForwardItem],
+        max_blocks: usize,
+        verify_decode_attn: bool,
+    ) -> Result<HostTables> {
         let cfg = &self.cfg;
         let sh = &self.shard;
         let n_items = items.len();
         let (mut ids, mut slots) = (vec![], vec![]);
         let (mut item_start, mut item_len, mut seq_lens) = (vec![], vec![], vec![]);
-        let mut btables = vec![0u32; n_items * max_blocks];
+        let bt_rows = if verify_decode_attn { items[0].tokens.len() } else { n_items };
+        let mut btables = vec![0u32; bt_rows * max_blocks];
         let n_mamba = cfg.n_mamba();
         let mut conv_ptrs = vec![0u64; (n_mamba * n_items).max(1)];
         let mut ssm_ptrs = vec![0u64; (n_mamba * n_items).max(1)];
@@ -4431,13 +4523,24 @@ impl NhRank {
                 ids.extend_from_slice(&it.tokens);
                 if cfg.n_attn() > 0 {
                     slots.extend(pool.build_slots(&it.block_table, it.start_pos, it.tokens.len())?);
-                    btables[i * max_blocks..i * max_blocks + it.block_table.len()].copy_from_slice(&it.block_table);
+                    if verify_decode_attn {
+                        for r in 0..it.tokens.len() {
+                            btables[r * max_blocks..r * max_blocks + it.block_table.len()]
+                                .copy_from_slice(&it.block_table);
+                        }
+                    } else {
+                        btables[i * max_blocks..i * max_blocks + it.block_table.len()].copy_from_slice(&it.block_table);
+                    }
                 } else {
                     slots.extend(std::iter::repeat_n(0u32, it.tokens.len()));
                 }
                 item_start.push(row);
                 item_len.push(it.tokens.len() as u32);
-                seq_lens.push((it.start_pos + it.tokens.len()) as u32);
+                if verify_decode_attn {
+                    seq_lens.extend((0..it.tokens.len()).map(|t| (it.start_pos + t + 1) as u32));
+                } else {
+                    seq_lens.push((it.start_pos + it.tokens.len()) as u32);
+                }
                 row += it.tokens.len() as u32;
                 let slab = &self.slabs[&it.seq];
                 let base = slab.device_ptr(&self.s).0;
@@ -4519,6 +4622,18 @@ impl NemotronHBackend {
                 df.feats_cap = m;
             }
         }
+        let use_ring = record_pending
+            && items.len() == 1
+            && items[0].tokens.len() <= NH_SNAP_RING_MAX_K
+            && items[0].tokens.len() <= seq_ssm_max()
+            && self.cfg.n_mamba() > 0
+            && self.ranks.iter().all(|r| {
+                let slab_len = r.slabs.get(&items[0].seq).map_or(0, |s| s.len());
+                slab_len > 0
+                    && slab_len.is_multiple_of(4)
+                    && r.shard.conv_floats(&r.cfg).is_multiple_of(4)
+                    && r.shard.ssm_words(&r.cfg).is_multiple_of(4)
+            });
         for it in items {
             if !record_pending {
                 self.pending_meta.remove(&it.seq);
@@ -4526,11 +4641,41 @@ impl NemotronHBackend {
                     if let Some(snap) = r.snaps.remove(&it.seq) {
                         r.free_snaps.push(snap);
                     }
+                    if r.verify_ring_owner == Some(it.seq) {
+                        r.verify_ring_owner = None;
+                    }
                 }
             }
             self.ensure_state(it.seq, it.start_pos)?;
             if record_pending {
                 self.snapshot_all(it.seq)?;
+                if use_ring {
+                    let mut ring_realloc = false;
+                    for (gi, r) in self.ranks.iter_mut().enumerate() {
+                        self.tp.ctxs[gi].bind_to_thread()?;
+                        let slab_len = r.slabs[&it.seq].len();
+                        let need = NH_SNAP_RING_MAX_K * slab_len;
+                        if r.verify_ring.as_ref().is_none_or(|b| b.len() < need) {
+                            ring_realloc = true;
+                            r.dec_graphs.borrow_mut().retain(|k, _| !k.3);
+                            match r.s.alloc_zeros::<f32>(need) {
+                                Ok(buf) => r.verify_ring = Some(buf),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        rank = gi,
+                                        "Nemotron-H verify ring alloc ({} MiB) failed, falling back to replay: {e:#}",
+                                        (need * 4) >> 20
+                                    );
+                                    r.verify_ring = None;
+                                }
+                            }
+                        }
+                        r.verify_ring_owner = r.verify_ring.is_some().then_some(it.seq);
+                    }
+                    if ring_realloc {
+                        self.dec_graph_states.retain(|k, _| !k.3);
+                    }
+                }
                 self.pending_meta.insert(
                     it.seq,
                     PendingMeta {
@@ -4541,8 +4686,9 @@ impl NemotronHBackend {
                 );
             }
         }
+        let ring_active = use_ring && self.ranks.iter().all(|r| r.verify_ring_owner == Some(items[0].seq));
         let verify_t0 = record_pending.then(std::time::Instant::now);
-        let res = self.run_group(items, all_rows, capture_dflash, greedy);
+        let res = self.run_group(items, all_rows, capture_dflash, greedy, ring_active);
         if res.is_err() {
             for it in items {
                 self.remove_seq_state(it.seq);
@@ -4567,18 +4713,20 @@ impl NemotronHBackend {
         all_rows: bool,
         capture_dflash: bool,
         greedy: &[bool],
+        ring_active: bool,
     ) -> Result<Vec<Vec<StepLogits>>> {
         let m: usize = items.iter().map(|it| it.tokens.len()).sum();
         let n_items = items.len();
         let mut max_blocks = items.iter().map(|it| it.block_table.len()).max().unwrap_or(1).max(1);
+        let chunked_ssm = items.iter().any(|it| it.tokens.len() > seq_ssm_max());
         let all_decode = items.iter().all(|it| it.tokens.len() == 1);
-        if all_decode {
+        let verify_decode_attn = !all_decode && n_items == 1 && ring_active && !chunked_ssm && m <= NH_SNAP_RING_MAX_K;
+        if all_decode || verify_decode_attn {
             max_blocks = max_blocks.next_power_of_two();
         }
         let starts: Vec<usize> = items.iter().map(|it| it.start_pos).collect();
         let lens: Vec<usize> = items.iter().map(|it| it.tokens.len()).collect();
         let tables: Vec<Vec<u32>> = items.iter().map(|it| it.block_table.clone()).collect();
-        let chunked_ssm = items.iter().any(|it| it.tokens.len() > seq_ssm_max());
 
         let mut sel = Vec::new();
         let mut sel_greedy = Vec::new();
@@ -4620,14 +4768,16 @@ impl NemotronHBackend {
         };
         let ar_bytes_ok =
             world == 1 || (self.tp.events.spin_enabled() && m * self.cfg.hidden < TpEventBarrier::seg_min());
-        let gkey = (all_decode
+        let graph_shape_ok =
+            if ring_active { nh_verify_graph_enabled() && (all_decode || verify_decode_attn) } else { all_decode };
+        let gkey = (graph_shape_ok
             && nh_graph_enabled()
             && !nh_profile()
             && !chunked_ssm
             && ar_bytes_ok
             && !self.has_tiered_moe
             && (capture_dflash || !has_dflash))
-            .then_some((n_items, max_blocks));
+            .then_some((n_items, max_blocks, m, ring_active));
         let gaction = gkey.and_then(|key| match self.dec_graph_states.get(&key).copied() {
             None => Some((key, GraphAction::Warm)),
             Some(TpGraphState::Warmed) => Some((key, GraphAction::Capture)),
@@ -4635,7 +4785,8 @@ impl NemotronHBackend {
                 if self.ranks.iter().all(|r| r.dec_graphs.borrow().contains_key(&key)) {
                     Some((key, GraphAction::Replay))
                 } else {
-                    tracing::warn!("Nemotron-H decode graph {key:?} missing on a rank; disabling");
+                    let kind = if key.3 { "verify" } else { "decode" };
+                    tracing::warn!("Nemotron-H {kind} graph {key:?} missing on a rank; disabling");
                     self.dec_graph_states.insert(key, TpGraphState::Disabled);
                     for r in &self.ranks {
                         r.dec_graphs.borrow_mut().remove(&key);
@@ -4662,7 +4813,7 @@ impl NemotronHBackend {
         let rank_outs_res = self.tp.parallel_for(|gi| -> Result<Vec<Vec<StepLogits>>> {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
             let r = unsafe { ranks_view.get(gi) };
-            let host = r.build_host_tables(items, max_blocks)?;
+            let host = r.build_host_tables(items, max_blocks, verify_decode_attn)?;
             let n_chunks = host.ch_item.len();
             if chunked_ssm {
                 let need_s = n_chunks * r.shard.ssm_floats(&r.cfg);
@@ -4672,11 +4823,13 @@ impl NemotronHBackend {
                 }
             }
             let s = &r.s;
+            let expected_ring_base = ring_active.then(|| r.verify_ring.as_ref().map(|b| b.device_ptr(s).0)).flatten();
             let mk = |h: &HostTables| -> Result<Batch> {
                 Ok(Batch {
                     m,
                     n_items,
                     all_decode,
+                    verify_decode_attn,
                     item_start: s.clone_htod(&h.item_start)?,
                     item_len: s.clone_htod(&h.item_len)?,
                     n_chunks,
@@ -4687,6 +4840,8 @@ impl NemotronHBackend {
                     item_first_chunk: s.clone_htod(&h.first_chunk)?,
                     item_n_chunks: s.clone_htod(&h.n_chunks_item)?,
                     chunked_ssm,
+                    ring_base: expected_ring_base,
+                    ring_stride_words: if ring_active { r.shard.state_floats(&r.cfg) } else { 0 },
                     conv_ptrs: s.clone_htod(&h.conv_ptrs)?,
                     ssm_ptrs: s.clone_htod(&h.ssm_ptrs)?,
                     slots: s.clone_htod(&h.slots)?,
@@ -4733,6 +4888,8 @@ impl NemotronHBackend {
                         ensure!(d.batch.conv_ptrs.len() == h.conv_ptrs.len(), "graph conv_ptrs len mismatch");
                         ensure!(d.batch.slots.len() == h.slots.len(), "graph slots len mismatch");
                         ensure!(d.batch.btables.len() == h.btables.len(), "graph btables len mismatch");
+                        ensure!(d.batch.seq_lens.len() == h.seq_lens.len(), "graph seq_lens len mismatch");
+                        ensure!(d.batch.ring_base == expected_ring_base, "graph ring_base mismatch");
                         s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
                         s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
                         s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
@@ -4776,11 +4933,13 @@ impl NemotronHBackend {
                     })();
                     let ok = cap_res.is_ok();
                     if !ok {
+                        let kind = if key.3 { "verify" } else { "decode" };
                         tracing::warn!(
                             rank = gi,
-                            "Nemotron-H decode graph ({}, {}) disabled: {:?}",
+                            "Nemotron-H {kind} graph (n_items={}, max_blocks={}, m={}) disabled, falling back to eager: {:?}",
                             key.0,
                             key.1,
+                            key.2,
                             cap_res.as_ref().err()
                         );
                     }
@@ -4791,6 +4950,14 @@ impl NemotronHBackend {
                         let (xg, gr) = cap_res.unwrap();
                         s.context().bind_to_thread()?;
                         gr.launch()?;
+                        if gi == 0 && key.3 {
+                            tracing::info!(
+                                "Nemotron-H verify graph captured (n_items={}, max_blocks={}, m={})",
+                                key.0,
+                                key.1,
+                                key.2
+                            );
+                        }
                         dg = Some(DecGraph { batch: b, x: xg, graph: SendGraph(gr) });
                     } else {
                         if let Ok((xg, _)) = cap_res {
@@ -4850,7 +5017,8 @@ impl NemotronHBackend {
             Ok(outs) => outs,
             Err(e) => {
                 if let Some((key, action @ (GraphAction::Replay | GraphAction::Capture))) = gaction {
-                    tracing::warn!(?key, ?action, "Nemotron-H decode graph failed; disabling: {e:#}");
+                    let kind = if key.3 { "verify" } else { "decode" };
+                    tracing::warn!(?key, ?action, "Nemotron-H {kind} graph failed; disabling: {e:#}");
                     self.dec_graph_states.insert(key, TpGraphState::Disabled);
                     for r in &self.ranks {
                         r.dec_graphs.borrow_mut().remove(&key);
@@ -4950,13 +5118,24 @@ impl Backend for NemotronHBackend {
             let mut hb = shared.borrow_mut();
             nh_dflash_head_host(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k)
         };
-        let mut head_dev =
-            |normed: &CudaSlice<f32>, rows: usize, top_k: usize, ci: &mut CudaSlice<u32>, cv: &mut CudaSlice<f32>| {
-                let mut hb = shared.borrow_mut();
-                nh_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, rows, top_k, ci, cv)
-            };
-        let (out, _steady) =
-            draft.draft_dev_tracked(seq, anchor, tokens.len() - 1, max_draft, embd, &mut head, Some(&mut head_dev))?;
+        let mut head_dev = |normed: &CudaSlice<f32>,
+                            normed_act: Option<&CudaSlice<u8>>,
+                            rows: usize,
+                            top_k: usize,
+                            ci: &mut CudaSlice<u32>,
+                            cv: &mut CudaSlice<f32>| {
+            let mut hb = shared.borrow_mut();
+            nh_dflash_head_dev(s, k, canon, lm_head, &mut hb, vocab, h, normed, normed_act, rows, top_k, ci, cv)
+        };
+        let (out, _steady) = draft.draft_dev_tracked_act(
+            seq,
+            anchor,
+            tokens.len() - 1,
+            max_draft,
+            embd,
+            &mut head,
+            Some(&mut head_dev),
+        )?;
         if !out.is_empty() {
             stats.drafts += 1;
             stats.proposed += out.len() as u64;
@@ -5069,6 +5248,9 @@ impl NemotronHBackend {
                 if let Some(snap) = r.snaps.remove(&seq) {
                     r.free_snaps.push(snap);
                 }
+                if r.verify_ring_owner == Some(seq) {
+                    r.verify_ring_owner = None;
+                }
             }
             return;
         };
@@ -5078,34 +5260,71 @@ impl NemotronHBackend {
                 if let Some(snap) = r.snaps.remove(&seq) {
                     r.free_snaps.push(snap);
                 }
+                if r.verify_ring_owner == Some(seq) {
+                    r.verify_ring_owner = None;
+                }
             }
             return;
         }
         let n_keep = new_computed_len.saturating_sub(p.start_pos);
+        let ring_ok = n_keep > 0
+            && self.ranks.iter().all(|r| {
+                let slab_len = r.slabs.get(&seq).map_or(0, |s| s.len());
+                r.verify_ring_owner == Some(seq)
+                    && slab_len > 0
+                    && r.verify_ring.as_ref().is_some_and(|ring| ring.len() >= n_keep * slab_len)
+            });
         let mut restored = true;
         for (gi, r) in self.ranks.iter_mut().enumerate() {
-            let Some(snap) = r.snaps.remove(&seq) else {
-                restored = false;
-                continue;
-            };
+            let snap = r.snaps.remove(&seq);
+            let was_ring = r.verify_ring_owner == Some(seq);
+            if was_ring {
+                r.verify_ring_owner = None;
+            }
             if self.tp.ctxs[gi].bind_to_thread().is_err() {
-                r.free_snaps.push(snap);
+                if let Some(snap) = snap {
+                    r.free_snaps.push(snap);
+                }
                 restored = false;
                 continue;
             }
-            match r.slabs.get_mut(&seq) {
-                Some(slab) => {
-                    if let Err(e) = r.s.memcpy_dtod(&snap, slab) {
-                        tracing::warn!(seq, rank = gi, "Nemotron-H snapshot restore failed: {e:#}");
+            if ring_ok {
+                if let (Some(ring), Some(slab)) = (r.verify_ring.as_ref(), r.slabs.get_mut(&seq)) {
+                    let slab_len = slab.len();
+                    let off = (n_keep - 1) * slab_len;
+                    if let Err(e) = r.s.memcpy_dtod(&ring.slice(off..off + slab_len), slab) {
+                        tracing::warn!(seq, rank = gi, "Nemotron-H verify ring restore failed: {e:#}");
                         restored = false;
                     }
+                } else {
+                    restored = false;
                 }
-                None => restored = false,
+                if let Some(snap) = snap {
+                    r.free_snaps.push(snap);
+                }
+            } else {
+                match (snap, r.slabs.get_mut(&seq)) {
+                    (Some(snap), Some(slab)) => {
+                        if let Err(e) = r.s.memcpy_dtod(&snap, slab) {
+                            tracing::warn!(seq, rank = gi, "Nemotron-H snapshot restore failed: {e:#}");
+                            restored = false;
+                        }
+                        r.free_snaps.push(snap);
+                    }
+                    (Some(snap), None) => {
+                        r.free_snaps.push(snap);
+                        restored = false;
+                    }
+                    (None, _) => restored = false,
+                }
             }
-            r.free_snaps.push(snap);
         }
         if !restored {
             self.remove_seq_state(seq);
+            return;
+        }
+        if ring_ok {
+            self.seq_len.insert(seq, new_computed_len);
             return;
         }
         self.seq_len.insert(seq, p.start_pos);

@@ -24,7 +24,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use cudarc::driver::{sys as cu, CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 
-use crate::w4_marlin::{I8MoeKernels, I8tcKind, I8tcWeight};
+use tllm_gguf::GgmlType;
+
+use crate::w4_marlin::{I8MoeKernels, I8tcKind, I8tcWeight, W4MarlinKernels};
 
 /// Default per-token decay of expert use counts (LocalMaxxer `gmodel.rs`).
 pub const DEFAULT_DECAY: f32 = 0.995;
@@ -47,14 +49,17 @@ pub const DEFAULT_ADMISSION_RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 pub const HYBRID_SHARE_STEP: f64 = 0.05;
 /// Minimum non-zero VRAM miss-admission share in [`HybridShareController`].
 pub const HYBRID_SHARE_MIN: f64 = 0.10;
+/// Number of non-evicting off-slot VRAM scratch banks per [`TieredI8Matrix`].
+pub const SCRATCH_BANKS: usize = 2;
+/// Plane size threshold (`2 MiB`) above which full-duplex H2D/D2H transfers are split into
+/// [`H2D_CHUNK_BYTES`] pieces (MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:250-265`).
+pub const H2D_CHUNK_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+/// Transfer piece size (`1 MiB`) used when chunking planes larger than [`H2D_CHUNK_THRESHOLD_BYTES`].
+pub const H2D_CHUNK_BYTES: usize = 1024 * 1024;
 /// Size of the pinned-to-device DMA transfer used by [`probe_link`] (16 MiB).
 const LINK_PROBE_BYTES: usize = 16 * 1024 * 1024;
-#[cfg(target_os = "linux")]
 const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const PAGE_SIZE_BYTES: usize = 4096;
 /// Minimum host `MemAvailable` headroom above buffer size before issuing `madvise(MADV_HUGEPAGE)`.
-#[cfg(target_os = "linux")]
 const THP_HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
 /// Platform `O_DIRECT` open flag on Linux; `None` elsewhere.
@@ -131,6 +136,10 @@ pub struct SlotTracker {
     tick: u64,
     /// Deterministic `xorshift64` state for stochastic admission rounding.
     admission_rng: u64,
+    /// Reusable per-step scratch buffers to avoid heap allocations in `plan_step` / `plan_step_with_share`.
+    scratch_active: Vec<bool>,
+    scratch_locked: Vec<bool>,
+    scratch_missing: Vec<usize>,
     pub policy: TieredSlotPolicy,
     pub hits: u64,
     pub misses: u64,
@@ -503,6 +512,9 @@ impl SlotTracker {
             protected_until: vec![0; n_experts],
             tick: 0,
             admission_rng: DEFAULT_ADMISSION_RNG_SEED,
+            scratch_active: vec![false; n_experts],
+            scratch_locked: vec![false; n_slots],
+            scratch_missing: Vec::with_capacity(n_slots.min(n_experts)),
             policy,
             hits: 0,
             misses: 0,
@@ -605,24 +617,19 @@ impl SlotTracker {
 
     fn plan_step_inner(&mut self, unique_eids: &[usize], admission_share: Option<f64>) -> SlotPlan {
         self.tick += 1;
-        let mut active = vec![false; self.n_experts];
+        self.scratch_active.fill(false);
         for &e in unique_eids {
             if e < self.n_experts {
-                active[e] = true;
+                self.scratch_active[e] = true;
                 self.use_count[e] += 1.0;
                 self.last_touch[e] = self.tick;
             }
         }
 
-        let mut plan = SlotPlan {
-            load: Vec::new(),
-            active_resident: Vec::new(),
-            cpu_fallback: Vec::new(),
-            deferred_wave: Vec::new(),
-        };
+        let mut plan = SlotPlan::empty();
 
         // Pass 1: lock all currently resident hits so they cannot be evicted by a miss in this wave.
-        let mut missing = Vec::new();
+        self.scratch_missing.clear();
         for &e in unique_eids {
             if e >= self.n_experts {
                 continue;
@@ -632,30 +639,32 @@ impl SlotTracker {
                 plan.active_resident.push((e, slot));
             } else {
                 self.misses += 1;
-                missing.push(e);
+                self.scratch_missing.push(e);
             }
         }
 
         // Track slots pinned by hits or loads already planned for this wave.
-        let mut locked_slots = vec![false; self.n_slots];
+        self.scratch_locked.fill(false);
         for &(_, s) in &plan.active_resident {
-            locked_slots[s] = true;
+            self.scratch_locked[s] = true;
         }
 
+        let missing_len = self.scratch_missing.len();
         let mut admit_remaining = match admission_share {
-            Some(share) if !self.policy.gpu_only => admission_count(share, missing.len(), &mut self.admission_rng),
-            _ => missing.len(),
+            Some(share) if !self.policy.gpu_only => admission_count(share, missing_len, &mut self.admission_rng),
+            _ => missing_len,
         };
 
         // Pass 2: assign slots for missing experts.
-        for e in missing {
+        for idx in 0..missing_len {
+            let e = self.scratch_missing[idx];
             if !self.policy.gpu_only && admit_remaining == 0 {
                 plan.cpu_fallback.push(e);
                 continue;
             }
-            let slot = self.pick_victim_unlocked(&active, &locked_slots, true).or_else(|| {
+            let slot = self.pick_victim_unlocked(&self.scratch_active, &self.scratch_locked, true).or_else(|| {
                 if self.policy.gpu_only {
-                    self.pick_victim_unlocked(&active, &locked_slots, false)
+                    self.pick_victim_unlocked(&self.scratch_active, &self.scratch_locked, false)
                 } else {
                     None
                 }
@@ -680,7 +689,7 @@ impl SlotTracker {
             }
             self.slot_to_exp[slot] = Some(e);
             self.exp_to_slot[e] = Some(slot);
-            locked_slots[slot] = true;
+            self.scratch_locked[slot] = true;
             admit_remaining = admit_remaining.saturating_sub(1);
             plan.load.push((e, slot));
         }
@@ -861,8 +870,57 @@ pub(crate) fn parse_mem_available_bytes(meminfo: &str) -> Option<usize> {
 /// will not trigger aggressive `kcompactd` reclaim stalls.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn should_advise_hugepage(len: usize, mem_available: Option<usize>) -> bool {
-    const HEADROOM: usize = 8 * 1024 * 1024 * 1024;
-    mem_available.is_some_and(|avail| avail >= len.saturating_add(HEADROOM))
+    mem_available.is_some_and(|avail| avail >= len.saturating_add(THP_HEADROOM_BYTES))
+}
+
+/// Compute 2 MiB-rounded `(reg_len, mmap_len)` for an anonymous pinned mapping.
+/// Reserves one extra `HUGE_PAGE_BYTES` slack so any `base` address can be rounded up to a
+/// 2 MiB boundary while keeping `[aligned_ptr, aligned_ptr + reg_len)` strictly inside
+/// `[mmap_base, mmap_base + mmap_len)`.
+/// MIT-attributed: `tandem.cpp` `ggml/src/ggml-cuda/ggml-cuda.cu:2220-2231`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mmap_pin_lengths(len: usize) -> Option<(usize, usize)> {
+    let reg_len = len.checked_add(HUGE_PAGE_BYTES - 1)? & !(HUGE_PAGE_BYTES - 1);
+    let mmap_len = reg_len.checked_add(HUGE_PAGE_BYTES)?;
+    Some((reg_len, mmap_len))
+}
+
+/// Return `true` when Linux `/proc/buddyinfo` reports at least `min_pages` ready 2 MiB-equivalent
+/// hugepages (order 9 = 1 × 2 MiB, order 10 = 2 × 2 MiB, etc.) outside `DMA`/`DMA32`.
+/// MIT-attributed: `basalt` `memory_advise.cpp:400-441`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn buddyinfo_has_hugepages(text: &str, min_pages: usize) -> bool {
+    if min_pages == 0 {
+        return true;
+    }
+    let mut ready_2m = 0usize;
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        if !tokens.any(|t| t == "zone") {
+            continue;
+        }
+        let Some(zone_name) = tokens.next() else {
+            continue;
+        };
+        if matches!(zone_name, "DMA" | "DMA32") {
+            continue;
+        }
+        for (order, tok) in tokens.enumerate() {
+            if order < 9 {
+                continue;
+            }
+            let Ok(count) = tok.parse::<usize>() else {
+                break;
+            };
+            let shift = u32::try_from(order - 9).ok();
+            let mult = shift.and_then(|s| 1usize.checked_shl(s)).unwrap_or(usize::MAX);
+            ready_2m = ready_2m.saturating_add(count.saturating_mul(mult));
+            if ready_2m >= min_pages {
+                return true;
+            }
+        }
+    }
+    ready_2m >= min_pages
 }
 
 #[cfg(target_os = "linux")]
@@ -929,6 +987,37 @@ mod linux_mmap_pin {
     )))]
     const LINUX_MADV_HUGEPAGE: Option<c_int> = None;
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))]
+    const LINUX_MADV_NOHUGEPAGE: Option<c_int> = Some(15);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )))]
+    const LINUX_MADV_NOHUGEPAGE: Option<c_int> = None;
+
+    /// Serialize `cuMemHostRegister_v2` calls across EP rank threads to avoid `mmap_lock` and
+    /// CUDA driver registration-lock contention during parallel load.
+    static REGISTER_LOCK: Mutex<()> = Mutex::new(());
+
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
@@ -936,15 +1025,17 @@ mod linux_mmap_pin {
     }
 
     /// Allocate a 2 MiB-aligned anonymous Linux mapping for buffers `>= 256 MiB`, conditionally
-    /// advise `MADV_HUGEPAGE` when `MemAvailable >= len + 8 GiB`, and register with CUDA via
-    /// `cuMemHostRegister_v2(..., PORTABLE | DEVICEMAP)`.
-    /// MIT-attributed: `tandem.cpp` `ggml/src/ggml-cuda/ggml-cuda.cu:2203-2258`.
+    /// advise `MADV_HUGEPAGE` when `MemAvailable >= reg_len + 8 GiB` and `/proc/buddyinfo` has
+    /// ready order-9/10 hugepages (otherwise `MADV_NOHUGEPAGE`), and register with CUDA via
+    /// `cuMemHostRegister_v2(..., PORTABLE)`.
+    /// MIT-attributed: `tandem.cpp` `ggml/src/ggml-cuda/ggml-cuda.cu:2203-2258` and
+    /// `basalt` `memory_advise.cpp:400-441`.
     pub(crate) fn try_alloc(len: usize) -> Option<(*mut u8, HostAllocKind)> {
         if len < MMAP_PIN_THRESHOLD_BYTES {
             return None;
         }
         let map_anon = LINUX_MAP_ANONYMOUS?;
-        let mmap_len = len.checked_add(HUGE_PAGE_BYTES)?;
+        let (reg_len, mmap_len) = mmap_pin_lengths(len)?;
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — Linux anonymous mmap to avoid kcompactd pinned-RAM stalls
         let base =
             unsafe { mmap(std::ptr::null_mut(), mmap_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | map_anon, -1, 0) };
@@ -954,20 +1045,30 @@ mod linux_mmap_pin {
         let base_addr = base as usize;
         let aligned_addr = (base_addr + HUGE_PAGE_BYTES - 1) & !(HUGE_PAGE_BYTES - 1);
         let aligned_ptr = aligned_addr as *mut u8;
-        let reg_len = (len + PAGE_SIZE_BYTES - 1) & !(PAGE_SIZE_BYTES - 1);
         debug_assert!(aligned_addr - base_addr + reg_len <= mmap_len);
+        debug_assert!(reg_len.is_multiple_of(HUGE_PAGE_BYTES));
 
-        if let Some(madv_hp) = LINUX_MADV_HUGEPAGE {
-            let mem_avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| parse_mem_available_bytes(&s));
-            if should_advise_hugepage(reg_len, mem_avail) {
-                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — conditional MADV_HUGEPAGE on freshly mapped anon region
+        let min_hugepages = (reg_len / HUGE_PAGE_BYTES).max(1);
+        let mem_avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| parse_mem_available_bytes(&s));
+        let has_ready_hp =
+            std::fs::read_to_string("/proc/buddyinfo").ok().is_some_and(|s| buddyinfo_has_hugepages(&s, min_hugepages));
+        if should_advise_hugepage(reg_len, mem_avail) && has_ready_hp {
+            if let Some(madv_hp) = LINUX_MADV_HUGEPAGE {
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — conditional MADV_HUGEPAGE when ready order-9/10 hugepages and headroom exist
                 let _ = unsafe { madvise(aligned_ptr as *mut c_void, reg_len, madv_hp) };
             }
+        } else if let Some(madv_nohp) = LINUX_MADV_NOHUGEPAGE {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — advise MADV_NOHUGEPAGE to avoid synchronous kcompactd reclaim stalls
+            let _ = unsafe { madvise(aligned_ptr as *mut c_void, reg_len, madv_nohp) };
         }
 
-        let flags = cu::CU_MEMHOSTREGISTER_PORTABLE | cu::CU_MEMHOSTREGISTER_DEVICEMAP;
-        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — register 2 MiB-aligned anon mmap with CUDA driver
-        let rc = unsafe { cu::cuMemHostRegister_v2(aligned_ptr as *mut c_void, reg_len, flags) };
+        // DMA-only path (cuMemcpyHtoDAsync_v2): omit DEVICEMAP to avoid IOMMU/BAR mappings on large slabs.
+        let flags = cu::CU_MEMHOSTREGISTER_PORTABLE;
+        let rc = {
+            let _reg_guard = REGISTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — serialize 2 MiB-aligned anon mmap registration with CUDA driver
+            unsafe { cu::cuMemHostRegister_v2(aligned_ptr as *mut c_void, reg_len, flags) }
+        };
         if rc != cu::CUresult::CUDA_SUCCESS {
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — release anon mmap after registration failure
             unsafe {
@@ -975,7 +1076,6 @@ mod linux_mmap_pin {
             }
             return None;
         }
-        let _ = THP_HEADROOM_BYTES;
         Some((aligned_ptr, HostAllocKind::MmapRegistered { mmap_base: base as *mut u8, mmap_len }))
     }
 
@@ -1748,6 +1848,328 @@ fn h2d_copy_pinned_async(
     Ok(())
 }
 
+fn validate_d2h_copy_bounds(
+    src_base: u64,
+    src_off: usize,
+    src_total_len: usize,
+    len: usize,
+    dst_len: usize,
+) -> Result<Option<u64>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let src_end =
+        src_off.checked_add(len).ok_or_else(|| anyhow::anyhow!("d2h_copy_pinned_async: src range overflow"))?;
+    if src_end > src_total_len {
+        bail!("d2h_copy_pinned_async: src range {src_off}..{src_end} out of bounds (len={src_total_len})");
+    }
+    if len > dst_len {
+        bail!("d2h_copy_pinned_async: dst len {dst_len} < copy len {len}");
+    }
+    let src_addr = src_base
+        .checked_add(src_off as u64)
+        .ok_or_else(|| anyhow::anyhow!("d2h_copy_pinned_async: device ptr overflow"))?;
+    Ok(Some(src_addr))
+}
+
+/// Split a plane transfer of `total_len` bytes into `(rel_off, chunk_len)` pieces.
+///
+/// Planes `<= H2D_CHUNK_THRESHOLD_BYTES` (`2 MiB`) stay as a single transfer to avoid
+/// launching tiny calls; larger planes split into `H2D_CHUNK_BYTES` (`1 MiB`) chunks so
+/// full-duplex D2H/H2D engines interleave cleanly.
+/// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:250-265`.
+pub fn h2d_chunk_ranges(total_len: usize) -> Vec<(usize, usize)> {
+    if total_len == 0 {
+        return Vec::new();
+    }
+    if total_len <= H2D_CHUNK_THRESHOLD_BYTES {
+        return vec![(0, total_len)];
+    }
+    let mut out = Vec::with_capacity(total_len.div_ceil(H2D_CHUNK_BYTES));
+    let mut off = 0usize;
+    while off < total_len {
+        let len = (total_len - off).min(H2D_CHUNK_BYTES);
+        out.push((off, len));
+        off += len;
+    }
+    out
+}
+
+/// Partition promotion items carrying `has_victim` flags into the 3-pass `basalt`
+/// full-duplex ordering: `(pass1_d2h, pass2_independent_h2d, pass3_dependent_h2d)`.
+/// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:250-265`.
+pub fn partition_fullduplex_passes(has_victim: &[bool]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut pass1_d2h = Vec::new();
+    let mut pass2_indep_h2d = Vec::new();
+    let mut pass3_dep_h2d = Vec::new();
+    for (idx, &v) in has_victim.iter().enumerate() {
+        if v {
+            pass1_d2h.push(idx);
+            pass3_dep_h2d.push(idx);
+        } else {
+            pass2_indep_h2d.push(idx);
+        }
+    }
+    (pass1_d2h, pass2_indep_h2d, pass3_dep_h2d)
+}
+
+fn h2d_copy_pinned_chunked_async(
+    h2d: &Arc<CudaStream>,
+    src: &PinnedPlane,
+    off: usize,
+    len: usize,
+    dst_base: u64,
+    dst_off: usize,
+    dst_total_len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    for (rel_off, chunk_len) in h2d_chunk_ranges(len) {
+        h2d_copy_pinned_async(
+            h2d,
+            src,
+            off.checked_add(rel_off).ok_or_else(|| anyhow::anyhow!("h2d_copy_pinned_chunked_async: src overflow"))?,
+            chunk_len,
+            dst_base,
+            dst_off
+                .checked_add(rel_off)
+                .ok_or_else(|| anyhow::anyhow!("h2d_copy_pinned_chunked_async: dst overflow"))?,
+            dst_total_len,
+        )?;
+    }
+    Ok(())
+}
+
+fn d2h_copy_pinned_chunked_async(
+    evict: &Arc<CudaStream>,
+    src_base: u64,
+    src_off: usize,
+    src_total_len: usize,
+    len: usize,
+    dst: &mut PinnedPlane,
+) -> Result<()> {
+    if validate_d2h_copy_bounds(src_base, src_off, src_total_len, len, dst.len())?.is_none() {
+        return Ok(());
+    }
+    evict.context().bind_to_thread()?;
+    for (rel_off, chunk_len) in h2d_chunk_ranges(len) {
+        let src_addr = src_base
+            .checked_add((src_off + rel_off) as u64)
+            .ok_or_else(|| anyhow::anyhow!("d2h_copy_pinned_chunked_async: device ptr overflow"))?;
+        let dst_bytes = dst.slice_mut(rel_off, chunk_len);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked cuMemcpyDtoHAsync_v2 from VRAM slot to PinnedPlane during eviction
+        let rc = unsafe {
+            cu::cuMemcpyDtoHAsync_v2(dst_bytes.as_mut_ptr() as *mut c_void, src_addr, chunk_len, evict.cu_stream())
+        };
+        if rc != cu::CUresult::CUDA_SUCCESS {
+            bail!("cuMemcpyDtoHAsync_v2 failed: {rc:?} (len={chunk_len}, src=0x{src_addr:x})");
+        }
+    }
+    Ok(())
+}
+
+fn d2d_copy_async(stream: &Arc<CudaStream>, dst_addr: u64, src_addr: u64, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    stream.context().bind_to_thread()?;
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounds-checked cuMemcpyDtoDAsync_v2 promoting TieredScratchBank into TieredI8Matrix slot
+    let rc = unsafe { cu::cuMemcpyDtoDAsync_v2(dst_addr, src_addr, len, stream.cu_stream()) };
+    if rc != cu::CUresult::CUDA_SUCCESS {
+        bail!("cuMemcpyDtoDAsync_v2 failed: {rc:?} (len={len}, dst=0x{dst_addr:x}, src=0x{src_addr:x})");
+    }
+    Ok(())
+}
+
+fn flush_stream_async(stream: &Arc<CudaStream>) -> Result<()> {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — non-blocking driver submit nudge (matches basalt expert_tier_fetch.cpp:280-285)
+    match unsafe { cu::cuStreamQuery(stream.cu_stream()) } {
+        cu::CUresult::CUDA_SUCCESS | cu::CUresult::CUDA_ERROR_NOT_READY => Ok(()),
+        other => bail!("cuStreamQuery failed: {other:?}"),
+    }
+}
+
+/// Validate that a scratch bank index lies in `0..SCRATCH_BANKS`.
+#[inline]
+pub fn validate_scratch_bank_idx(bank_idx: usize) -> Result<usize> {
+    if bank_idx >= SCRATCH_BANKS {
+        bail!("TieredScratchBank: bank_idx {bank_idx} out of bounds (SCRATCH_BANKS={SCRATCH_BANKS})");
+    }
+    Ok(bank_idx)
+}
+
+/// Pure host-side state machine for double-buffered [`TieredScratchBank`] slots,
+/// enabling CPU unit testing of lazy allocation, bounds checks, bank flips, and
+/// promotion (`swap_from_scratch`) invariants without requiring a CUDA context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchBankState {
+    allocated: [bool; SCRATCH_BANKS],
+    staged_eid: [Option<usize>; SCRATCH_BANKS],
+    h2d_inflight: [bool; SCRATCH_BANKS],
+    d2d_inflight: [bool; SCRATCH_BANKS],
+    active_bank: usize,
+}
+
+impl Default for ScratchBankState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScratchBankState {
+    pub const fn new() -> Self {
+        Self {
+            allocated: [false; SCRATCH_BANKS],
+            staged_eid: [None; SCRATCH_BANKS],
+            h2d_inflight: [false; SCRATCH_BANKS],
+            d2d_inflight: [false; SCRATCH_BANKS],
+            active_bank: 0,
+        }
+    }
+
+    #[inline]
+    pub fn active_bank(&self) -> usize {
+        self.active_bank
+    }
+
+    /// Flip the active double-buffer bank (`0 <-> 1`) and return the new index.
+    #[inline]
+    pub fn flip_bank(&mut self) -> usize {
+        self.active_bank ^= 1;
+        self.active_bank
+    }
+
+    #[inline]
+    pub fn is_allocated(&self, bank_idx: usize) -> Result<bool> {
+        Ok(self.allocated[validate_scratch_bank_idx(bank_idx)?])
+    }
+
+    #[inline]
+    pub fn mark_allocated(&mut self, bank_idx: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.allocated[idx] = true;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn staged_eid(&self, bank_idx: usize) -> Result<Option<usize>> {
+        Ok(self.staged_eid[validate_scratch_bank_idx(bank_idx)?])
+    }
+
+    #[inline]
+    pub fn h2d_inflight(&self, bank_idx: usize) -> Result<bool> {
+        Ok(self.h2d_inflight[validate_scratch_bank_idx(bank_idx)?])
+    }
+
+    #[inline]
+    pub fn d2d_inflight(&self, bank_idx: usize) -> Result<bool> {
+        Ok(self.d2d_inflight[validate_scratch_bank_idx(bank_idx)?])
+    }
+
+    #[inline]
+    pub fn set_h2d_inflight(&mut self, bank_idx: usize, inflight: bool) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.h2d_inflight[idx] = inflight;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn set_d2d_inflight(&mut self, bank_idx: usize, inflight: bool) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.d2d_inflight[idx] = inflight;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn record_stage(&mut self, bank_idx: usize, eid: usize, h2d_inflight: bool) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.allocated[idx] = true;
+        self.staged_eid[idx] = Some(eid);
+        self.h2d_inflight[idx] = h2d_inflight;
+        self.d2d_inflight[idx] = false;
+        Ok(())
+    }
+
+    /// Validate all invariants before promoting `eid` from `bank_idx` into `dst_slot`.
+    pub fn validate_swap(&self, bank_idx: usize, eid: usize, dst_slot: usize, n_slots: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        if dst_slot >= n_slots {
+            bail!("TieredI8Matrix::swap_from_scratch: dst_slot {dst_slot} out of bounds (n_slots={n_slots})");
+        }
+        if !self.allocated[idx] {
+            bail!("TieredI8Matrix::swap_from_scratch: scratch bank {idx} is not allocated");
+        }
+        match self.staged_eid[idx] {
+            Some(cur) if cur == eid => Ok(()),
+            Some(cur) => {
+                bail!("TieredI8Matrix::swap_from_scratch: scratch bank {idx} holds eid {cur}, expected {eid}")
+            }
+            None => bail!("TieredI8Matrix::swap_from_scratch: scratch bank {idx} is empty (expected eid {eid})"),
+        }
+    }
+
+    #[inline]
+    pub fn record_swap(&mut self, bank_idx: usize, d2d_inflight: bool) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.h2d_inflight[idx] = false;
+        self.d2d_inflight[idx] = d2d_inflight;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self, bank_idx: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        self.staged_eid[idx] = None;
+        self.h2d_inflight[idx] = false;
+        self.d2d_inflight[idx] = false;
+        Ok(())
+    }
+}
+
+/// Non-evicting single-expert VRAM staging buffer for double-buffered cold fetches on
+/// [`TieredI8Matrix`] (MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:526-588`).
+///
+/// Allocated lazily via [`TieredI8Matrix::ensure_scratch_bank`] so idle layers pay zero VRAM.
+pub struct TieredScratchBank {
+    pub p0: CudaSlice<u8>,
+    pub p1: CudaSlice<u8>,
+    pub p2: Option<CudaSlice<u8>>,
+    ptrs: (u64, u64, u64),
+    h2d_event: Option<CudaEvent>,
+    release_event: Option<CudaEvent>,
+}
+
+impl TieredScratchBank {
+    /// Cached device base pointers `(p0, p1, p2)` (`p2 == 0` when the matrix has no `p2` plane).
+    #[inline]
+    pub fn device_ptrs(&self) -> (u64, u64, u64) {
+        self.ptrs
+    }
+}
+
+/// Victim eviction descriptor for a slot overwrite during [`TieredI8Matrix::stage_loads_fullduplex`].
+///
+/// Pass 1 writes the outgoing victim's `(p0, p1, p2)` VRAM planes into `(dst_p0, dst_p1, dst_p2)`
+/// on `evict_stream` and records a per-victim completion event; Pass 3 waits ONLY on that event
+/// before issuing the incoming H2D overwrite.
+pub struct VictimEviction<'a> {
+    pub dst_p0: &'a mut PinnedPlane,
+    pub dst_p1: &'a mut PinnedPlane,
+    pub dst_p2: Option<&'a mut PinnedPlane>,
+    /// Optional caller-owned event to record after D2H eviction completes.
+    pub done_event: Option<&'a CudaEvent>,
+}
+
+/// One load request in a 3-pass full-duplex promotion batch ([`TieredI8Matrix::stage_loads_fullduplex`]).
+pub struct FullDuplexLoad<'a> {
+    pub eid: usize,
+    pub slot: usize,
+    /// When `Some`, evicts the current slot contents D2H (Pass 1) and fences only this load (Pass 3).
+    /// When `None`, runs full-duplex alongside Pass 1 D2Hs (Pass 2).
+    pub evict: Option<VictimEviction<'a>>,
+}
+
 fn copy_u64_table_to_pinned(src: &[u64], dst: &mut PinnedPlane) -> Result<()> {
     let nbytes = src
         .len()
@@ -1825,6 +2247,39 @@ pub struct ResidentI8Matrix {
     _weights: Vec<I8tcWeight>,
 }
 
+/// Maximum number of compact native raw staging buffers per matrix for 2-pass batched H2D + repack.
+/// Max native-raw staging buffers allocated per tiered matrix (keeps extra VRAM small while still
+/// bursting multi-miss H2D DMAs ahead of `repack_i8tc_into`).
+const NATIVE_RAW_BATCH_CAP: usize = 8;
+
+/// Split `total` native loads into contiguous `(start, end)` batch ranges of at most `cap` items.
+fn native_raw_batch_ranges(total: usize, cap: usize) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = cap.max(1);
+    let mut out = Vec::with_capacity(total.div_ceil(step));
+    let mut start = 0usize;
+    while start < total {
+        let end = (start + step).min(total);
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
+/// Compact native GGUF bytes held in pinned host RAM for low-quant MoE formats
+/// (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) that expand under `TLLM-INT8` repack.
+/// Transferred compact over PCIe on `self.h2d` into reusable `gpu_tmps` and repacked straight
+/// into the destination VRAM slot on the same stream in 2-pass batches (all DMAs, then all repacks).
+struct NativeRawHost {
+    host: PinnedPlane,
+    ty: GgmlType,
+    expert_bytes: usize,
+    w4k: Arc<W4MarlinKernels>,
+    gpu_tmps: Vec<CudaSlice<u8>>,
+}
+
 /// Tiered `(p0, p1, p2)` backing for one MoE matrix (pinned host RAM or `O_DIRECT` NVMe SSD
 /// + bounded VRAM slot arena).
 pub struct TieredI8Matrix {
@@ -1841,6 +2296,7 @@ pub struct TieredI8Matrix {
     host_p0: HostBacking,
     host_p1: HostBacking,
     host_p2: Option<HostBacking>,
+    native_raw: Option<NativeRawHost>,
     nvme_stage: Option<NvmeStaging>,
     slot_p0: CudaSlice<u8>,
     slot_p1: CudaSlice<u8>,
@@ -1861,13 +2317,774 @@ pub struct TieredI8Matrix {
     h2d_events: [Option<CudaEvent>; 2],
     last_h2d_ev_idx: std::sync::atomic::AtomicUsize,
     h2d_pending: std::sync::atomic::AtomicBool,
+    /// Lazily allocated double-buffered non-evicting VRAM scratch banks for cold fetches.
+    scratch_banks: [Option<TieredScratchBank>; SCRATCH_BANKS],
+    scratch_state: ScratchBankState,
 }
 
 impl TieredI8Matrix {
+    /// Build a zero-copy tiered matrix backed by **compact native GGUF bytes** in pinned host
+    /// RAM for local experts `[e_lo, e_hi)`, transferring `raw_bytes` over PCIe on `h2d` and
+    /// repacking straight into the destination VRAM slot `(p0, p1, p2)` on the same stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tiered_native_pinned_sharded(
+        s: &Arc<CudaStream>,
+        h2d: Arc<CudaStream>,
+        w4k: Arc<W4MarlinKernels>,
+        ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+        n_experts: usize,
+        e_lo: usize,
+        e_hi: usize,
+        n_slots: usize,
+        raw_host: PinnedPlane,
+    ) -> Result<Self> {
+        if e_lo >= e_hi || e_hi > n_experts {
+            bail!("TieredI8Matrix::from_tiered_native_pinned_sharded: bad expert range {e_lo}..{e_hi} of {n_experts}");
+        }
+        let (kind, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(ty, n_in, n_out)?;
+        let raw_bytes = ty.bytes_for((n_in * n_out) as u64);
+        let i8_bytes = b0 + b1 + b2;
+        if raw_bytes == 0 || raw_bytes >= i8_bytes {
+            bail!(
+                "TieredI8Matrix::from_tiered_native_pinned_sharded: raw_bytes {raw_bytes} must be in 1..{i8_bytes} for {ty:?}"
+            );
+        }
+        let n_local = e_hi - e_lo;
+        let need_raw = n_local
+            .checked_mul(raw_bytes)
+            .ok_or_else(|| anyhow::anyhow!("from_tiered_native_pinned_sharded: raw host size overflow"))?;
+        if raw_host.len() != need_raw {
+            bail!(
+                "TieredI8Matrix::from_tiered_native_pinned_sharded: raw_host len {} != n_local*raw_bytes {need_raw}",
+                raw_host.len()
+            );
+        }
+        let ctx = s.context();
+        let slot_p0 = s.alloc_zeros::<u8>(n_slots * b0)?;
+        let slot_p1 = s.alloc_zeros::<u8>(n_slots * b1)?;
+        let slot_p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(n_slots * b2)).transpose()?;
+        let p0_host_tbl = vec![0u64; n_experts];
+        let p1_host_tbl = vec![0u64; n_experts];
+        let p2_host_tbl = (b2 > 0).then(|| vec![0u64; n_experts]);
+        let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let gpu_tmps = vec![h2d.alloc_zeros::<u8>(raw_bytes)?];
+        let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
+        Ok(Self {
+            kind,
+            n_in,
+            n_out,
+            n_experts,
+            e_lo,
+            e_hi,
+            b0,
+            b1,
+            b2,
+            host_p0: HostBacking::Pinned(PinnedPlane::zeros(0)),
+            host_p1: HostBacking::Pinned(PinnedPlane::zeros(0)),
+            host_p2: None,
+            native_raw: Some(NativeRawHost { host: raw_host, ty, expert_bytes: raw_bytes, w4k, gpu_tmps }),
+            nvme_stage: None,
+            slot_p0,
+            slot_p1,
+            slot_p2,
+            p0_host_tbl,
+            p1_host_tbl,
+            p2_host_tbl,
+            p0_ptrs,
+            p1_ptrs,
+            p2_ptrs,
+            h2d,
+            tbl_p0_pinned: sync.tbl_p0_pinned,
+            tbl_p1_pinned: sync.tbl_p1_pinned,
+            tbl_p2_pinned: sync.tbl_p2_pinned,
+            tbl_ring_idx: 0,
+            tbl_slot_used: [false; 2],
+            h2d_events: sync.h2d_events,
+            last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
+            h2d_pending: std::sync::atomic::AtomicBool::new(false),
+            scratch_banks: [None, None],
+            scratch_state: ScratchBankState::new(),
+        })
+    }
+
     /// True iff any backing plane streams from NVMe/SSD rather than pinned host RAM.
     #[inline]
     pub fn is_nvme(&self) -> bool {
         self.host_p0.is_nvme() || self.host_p1.is_nvme() || self.host_p2.as_ref().is_some_and(HostBacking::is_nvme)
+    }
+
+    /// Number of reusable VRAM expert slots allocated for this matrix.
+    #[inline]
+    pub fn n_slots(&self) -> usize {
+        self.slot_p0
+            .len()
+            .checked_div(self.b0)
+            .or_else(|| self.slot_p1.len().checked_div(self.b1))
+            .or_else(|| self.slot_p2.as_ref().and_then(|p2| p2.len().checked_div(self.b2)))
+            .unwrap_or(0)
+    }
+
+    /// Active scratch bank index (`0` or `1`).
+    #[inline]
+    pub fn active_scratch_bank(&self) -> usize {
+        self.scratch_state.active_bank()
+    }
+
+    /// Flip the active double-buffer scratch bank (`0 <-> 1`) and return the new index.
+    #[inline]
+    pub fn flip_scratch_bank(&mut self) -> usize {
+        self.scratch_state.flip_bank()
+    }
+
+    /// Device base pointers `(p0, p1, p2)` for scratch bank `bank_idx`, or `None` if `bank_idx`
+    /// is out of bounds or has not been lazily allocated yet.
+    #[inline]
+    pub fn scratch_device_ptrs(&self, bank_idx: usize) -> Option<(u64, u64, u64)> {
+        self.scratch_banks.get(bank_idx)?.as_ref().map(TieredScratchBank::device_ptrs)
+    }
+
+    /// Expert id currently staged in scratch bank `bank_idx` (if any).
+    #[inline]
+    pub fn scratch_staged_eid(&self, bank_idx: usize) -> Result<Option<usize>> {
+        self.scratch_state.staged_eid(bank_idx)
+    }
+
+    /// Lazily allocate scratch bank `bank_idx` (`0` or `1`) with exact `(b0, b1, b2)` VRAM bytes.
+    /// Zero VRAM cost until the first cold fetch calls this method.
+    pub fn ensure_scratch_bank(&mut self, bank_idx: usize) -> Result<&TieredScratchBank> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        if self.scratch_banks[idx].is_none() {
+            let ctx = self.h2d.context();
+            let p0 = self.h2d.alloc_zeros::<u8>(self.b0)?;
+            let p1 = self.h2d.alloc_zeros::<u8>(self.b1)?;
+            let p2 = (self.b2 > 0).then(|| self.h2d.alloc_zeros::<u8>(self.b2)).transpose()?;
+            let ptr0 = if self.b0 > 0 { p0.device_ptr(&self.h2d).0 } else { 0 };
+            let ptr1 = if self.b1 > 0 { p1.device_ptr(&self.h2d).0 } else { 0 };
+            let ptr2 = p2.as_ref().map_or(0, |b| b.device_ptr(&self.h2d).0);
+            let h2d_event = ctx.new_event(None).ok();
+            let release_event = ctx.new_event(None).ok();
+            self.scratch_banks[idx] =
+                Some(TieredScratchBank { p0, p1, p2, ptrs: (ptr0, ptr1, ptr2), h2d_event, release_event });
+            self.scratch_state.mark_allocated(idx)?;
+        }
+        Ok(self.scratch_banks[idx].as_ref().expect("scratch bank allocated"))
+    }
+
+    /// Async H2D cold fetch of `eid` from pinned host planes (or NVMe staging) into non-evicting
+    /// scratch bank `bank_idx` on `self.h2d`, **never evicting a warm LRU VRAM slot**.
+    ///
+    /// Waits on any prior `release_event` (GPU-only `cuStreamWaitEvent`) before overwriting the
+    /// bank, and records `h2d_event` on `self.h2d` so callers can overlap execution and fence via
+    /// [`Self::wait_scratch`] or promote via [`Self::swap_from_scratch`].
+    ///
+    /// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:526-566`.
+    pub fn stage_to_scratch(&mut self, _stream: &Arc<CudaStream>, eid: usize, bank_idx: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        if eid >= self.n_experts {
+            bail!("TieredI8Matrix::stage_to_scratch: eid {eid} out of bounds (n_experts={})", self.n_experts);
+        }
+        let _ = self.ensure_scratch_bank(idx)?;
+        let (b0, b1, b2) = (self.b0, self.b1, self.b2);
+        let bank = self.scratch_banks[idx].as_ref().expect("scratch bank allocated");
+        let (dst0, dst1, dst2) = bank.ptrs;
+
+        if self.scratch_state.d2d_inflight(idx)? {
+            if let Some(ref rel_ev) = bank.release_event {
+                if !rel_ev.is_complete() {
+                    self.h2d.wait(rel_ev)?;
+                }
+            }
+            self.scratch_state.set_d2d_inflight(idx, false)?;
+        }
+        if self.scratch_state.h2d_inflight(idx)? {
+            if let Some(ref ev) = bank.h2d_event {
+                if !ev.is_complete() {
+                    ev.synchronize()?;
+                }
+            } else {
+                self.h2d.synchronize()?;
+            }
+            self.scratch_state.set_h2d_inflight(idx, false)?;
+        }
+
+        if let Some(ref mut raw) = self.native_raw {
+            let raw_off = Self::shard_plane_offset(self.e_lo, self.e_hi, eid, raw.expert_bytes)?;
+            let tmp = &mut raw.gpu_tmps[0];
+            let tmp_len = tmp.len();
+            let (tmp_ptr, _wt) = tmp.device_ptr_mut(&self.h2d);
+            h2d_copy_pinned_async(&self.h2d, &raw.host, raw_off, raw.expert_bytes, tmp_ptr, 0, tmp_len)?;
+            drop(_wt);
+            raw.w4k.repack_i8tc_into(
+                &self.h2d,
+                &raw.gpu_tmps[0],
+                dst0,
+                dst1,
+                (b2 > 0).then_some(dst2),
+                raw.ty,
+                self.n_in,
+                self.n_out,
+            )?;
+            let bank = self.scratch_banks[idx].as_ref().expect("scratch bank allocated");
+            let inflight = if let Some(ref ev) = bank.h2d_event {
+                ev.record(&self.h2d)?;
+                let _ = flush_stream_async(&self.h2d);
+                true
+            } else {
+                self.h2d.synchronize()?;
+                false
+            };
+            self.scratch_state.record_stage(idx, eid, inflight)?;
+            return Ok(());
+        }
+
+        let off0 = Self::shard_plane_offset(self.e_lo, self.e_hi, eid, self.b0)?;
+        let off1 = Self::shard_plane_offset(self.e_lo, self.e_hi, eid, self.b1)?;
+        let off2 = if self.b2 > 0 { Some(Self::shard_plane_offset(self.e_lo, self.e_hi, eid, self.b2)?) } else { None };
+
+        // Fast path: when all present planes are NVMe-backed, read together in one io_uring batch.
+        let nvme_batch_done = if let (HostBacking::Nvme(n0), HostBacking::Nvme(n1), Some(ref mut st)) =
+            (&self.host_p0, &self.host_p1, self.nvme_stage.as_mut())
+        {
+            let has_nvme_p2 =
+                matches!((&self.host_p2, off2, st.p2.as_mut()), (Some(HostBacking::Nvme(_)), Some(_), Some(_)));
+            if self.host_p2.is_none() || has_nvme_p2 {
+                let mut reqs: Vec<(&NvmePlane, usize, &mut [u8])> = Vec::with_capacity(3);
+                if b0 > 0 {
+                    reqs.push((n0, off0, st.p0.slice_mut(0, b0)));
+                }
+                if b1 > 0 {
+                    reqs.push((n1, off1, st.p1.slice_mut(0, b1)));
+                }
+                if let (Some(HostBacking::Nvme(n2)), Some(o2), Some(st2)) = (&self.host_p2, off2, &mut st.p2) {
+                    if b2 > 0 {
+                        reqs.push((n2, o2, st2.slice_mut(0, b2)));
+                    }
+                }
+                NvmePlane::read_batch_planes_into(&mut reqs)?;
+                drop(reqs);
+                if b0 > 0 {
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p0, 0, b0, dst0, 0, b0)?;
+                }
+                if b1 > 0 {
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p1, 0, b1, dst1, 0, b1)?;
+                }
+                if let (Some(st2), Some(_)) = (st.p2.as_ref(), off2) {
+                    if b2 > 0 {
+                        h2d_copy_pinned_chunked_async(&self.h2d, st2, 0, b2, dst2, 0, b2)?;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !nvme_batch_done {
+            match &self.host_p0 {
+                HostBacking::Pinned(p) => h2d_copy_pinned_chunked_async(&self.h2d, p, off0, b0, dst0, 0, b0)?,
+                HostBacking::Nvme(n) if b0 > 0 => {
+                    let st = self
+                        .nvme_stage
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p0"))?;
+                    n.read_slice_into(off0, st.p0.slice_mut(0, b0))?;
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p0, 0, b0, dst0, 0, b0)?;
+                }
+                HostBacking::Nvme(_) => {}
+            }
+            match &self.host_p1 {
+                HostBacking::Pinned(p) => h2d_copy_pinned_chunked_async(&self.h2d, p, off1, b1, dst1, 0, b1)?,
+                HostBacking::Nvme(n) if b1 > 0 => {
+                    let st = self
+                        .nvme_stage
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p1"))?;
+                    n.read_slice_into(off1, st.p1.slice_mut(0, b1))?;
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p1, 0, b1, dst1, 0, b1)?;
+                }
+                HostBacking::Nvme(_) => {}
+            }
+            if let (Some(hp2), Some(o2)) = (&self.host_p2, off2) {
+                match hp2 {
+                    HostBacking::Pinned(p) => h2d_copy_pinned_chunked_async(&self.h2d, p, o2, b2, dst2, 0, b2)?,
+                    HostBacking::Nvme(n) if b2 > 0 => {
+                        let st = self
+                            .nvme_stage
+                            .as_mut()
+                            .and_then(|s| s.p2.as_mut())
+                            .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p2"))?;
+                        n.read_slice_into(o2, st.slice_mut(0, b2))?;
+                        h2d_copy_pinned_chunked_async(&self.h2d, st, 0, b2, dst2, 0, b2)?;
+                    }
+                    HostBacking::Nvme(_) => {}
+                }
+            }
+        }
+
+        let bank = self.scratch_banks[idx].as_ref().expect("scratch bank allocated");
+        let inflight = if let Some(ref ev) = bank.h2d_event {
+            ev.record(&self.h2d)?;
+            let _ = flush_stream_async(&self.h2d);
+            true
+        } else {
+            self.h2d.synchronize()?;
+            false
+        };
+        self.scratch_state.record_stage(idx, eid, inflight)?;
+        Ok(())
+    }
+
+    /// Insert a GPU-only wait on `compute` for scratch bank `bank_idx`'s pending H2D transfer.
+    pub fn wait_scratch(&self, compute: &Arc<CudaStream>, bank_idx: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        if !self.scratch_state.h2d_inflight(idx)? {
+            return Ok(());
+        }
+        if let Some(ev) = self.scratch_banks[idx].as_ref().and_then(|b| b.h2d_event.as_ref()) {
+            compute.wait(ev)?;
+        } else {
+            self.h2d.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Record a release event on `stream` after a kernel finishes reading scratch bank `bank_idx`,
+    /// preventing subsequent [`Self::stage_to_scratch`] calls from overwriting in-flight reads.
+    pub fn record_scratch_release(&mut self, stream: &Arc<CudaStream>, bank_idx: usize) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        let Some(ref bank) = self.scratch_banks[idx] else {
+            return Ok(());
+        };
+        if let Some(ref rel_ev) = bank.release_event {
+            rel_ev.record(stream)?;
+            self.scratch_state.set_d2d_inflight(idx, true)?;
+        } else {
+            stream.synchronize()?;
+            self.scratch_state.set_d2d_inflight(idx, false)?;
+        }
+        Ok(())
+    }
+
+    /// Promote a scratch-staged expert into permanent VRAM slot `dst_slot` via async D2D
+    /// `cuMemcpyDtoDAsync_v2` instead of paying a second H2D transfer over PCIe.
+    ///
+    /// Also updates and uploads the device pointer tables asynchronously on `stream`, and
+    /// records a release event on the scratch bank before returning.
+    ///
+    /// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:568-588`.
+    pub fn swap_from_scratch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        eid: usize,
+        dst_slot: usize,
+        bank_idx: usize,
+    ) -> Result<()> {
+        let idx = validate_scratch_bank_idx(bank_idx)?;
+        let n_slots = self.n_slots();
+        self.scratch_state.validate_swap(idx, eid, dst_slot, n_slots)?;
+        if eid >= self.n_experts {
+            bail!("TieredI8Matrix::swap_from_scratch: eid {eid} out of bounds (n_experts={})", self.n_experts);
+        }
+        if self.h2d_pending.load(Ordering::Acquire) {
+            self.wait_loads(stream)?;
+        }
+
+        let (b0, b1, b2) = (self.b0, self.b1, self.b2);
+        let dst_off0 =
+            dst_slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: slot*b0 overflow"))?;
+        let dst_off1 =
+            dst_slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: slot*b1 overflow"))?;
+        let dst_off2 =
+            dst_slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: slot*b2 overflow"))?;
+
+        let (src0, src1, src2) = self.scratch_banks[idx].as_ref().expect("scratch bank validated").ptrs;
+        let h2d_inflight = self.scratch_state.h2d_inflight(idx)?;
+        if h2d_inflight {
+            if let Some(ev) = self.scratch_banks[idx].as_ref().and_then(|b| b.h2d_event.as_ref()) {
+                stream.wait(ev)?;
+            } else {
+                self.h2d.synchronize()?;
+            }
+        }
+
+        let (base0, _w0) = self.slot_p0.device_ptr_mut(stream);
+        let (base1, _w1) = self.slot_p1.device_ptr_mut(stream);
+        let w2_pair = self.slot_p2.as_mut().map(|p| p.device_ptr_mut(stream));
+        let base2 = w2_pair.as_ref().map_or(0, |(ptr, _)| *ptr);
+        let p0_addr =
+            base0.checked_add(dst_off0 as u64).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: p0 ptr overflow"))?;
+        let p1_addr =
+            base1.checked_add(dst_off1 as u64).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: p1 ptr overflow"))?;
+        let p2_addr =
+            base2.checked_add(dst_off2 as u64).ok_or_else(|| anyhow::anyhow!("swap_from_scratch: p2 ptr overflow"))?;
+
+        d2d_copy_async(stream, p0_addr, src0, b0)?;
+        d2d_copy_async(stream, p1_addr, src1, b1)?;
+        if b2 > 0 {
+            if src2 == 0 || base2 == 0 {
+                bail!("TieredI8Matrix::swap_from_scratch: b2={b2} missing p2 buffer");
+            }
+            d2d_copy_async(stream, p2_addr, src2, b2)?;
+        }
+        drop(w2_pair);
+        drop(_w1);
+        drop(_w0);
+
+        let d2d_inflight = if let Some(rel_ev) = self.scratch_banks[idx].as_ref().and_then(|b| b.release_event.as_ref())
+        {
+            rel_ev.record(stream)?;
+            true
+        } else {
+            stream.synchronize()?;
+            false
+        };
+        self.scratch_state.record_swap(idx, d2d_inflight)?;
+
+        // Clear any previous owner of `dst_slot` and publish `eid` on `stream`.
+        for v in &mut self.p0_host_tbl {
+            if *v == p0_addr {
+                *v = 0;
+            }
+        }
+        for v in &mut self.p1_host_tbl {
+            if *v == p1_addr {
+                *v = 0;
+            }
+        }
+        if let Some(ref mut v2) = self.p2_host_tbl {
+            for v in v2.iter_mut() {
+                if *v == p2_addr {
+                    *v = 0;
+                }
+            }
+            v2[eid] = p2_addr;
+        }
+        self.p0_host_tbl[eid] = p0_addr;
+        self.p1_host_tbl[eid] = p1_addr;
+        self.upload_ptr_tables_async(stream)?;
+        Ok(())
+    }
+
+    fn upload_ptr_tables_async(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
+        let ring_idx = self.tbl_ring_idx;
+        if self.tbl_slot_used[ring_idx] {
+            if let Some(ref ev) = self.h2d_events[ring_idx] {
+                if !ev.is_complete() {
+                    ev.synchronize()?;
+                }
+            } else {
+                stream.synchronize()?;
+            }
+        }
+        copy_u64_table_to_pinned(&self.p0_host_tbl, &mut self.tbl_p0_pinned[ring_idx])?;
+        copy_u64_table_to_pinned(&self.p1_host_tbl, &mut self.tbl_p1_pinned[ring_idx])?;
+        let ptrs_bytes0 = self.p0_ptrs.num_bytes();
+        let (ptrs_base0, _wp0) = self.p0_ptrs.device_ptr_mut(stream);
+        h2d_copy_pinned_async(
+            stream,
+            &self.tbl_p0_pinned[ring_idx],
+            0,
+            self.tbl_p0_pinned[ring_idx].len(),
+            ptrs_base0,
+            0,
+            ptrs_bytes0,
+        )?;
+        let ptrs_bytes1 = self.p1_ptrs.num_bytes();
+        let (ptrs_base1, _wp1) = self.p1_ptrs.device_ptr_mut(stream);
+        h2d_copy_pinned_async(
+            stream,
+            &self.tbl_p1_pinned[ring_idx],
+            0,
+            self.tbl_p1_pinned[ring_idx].len(),
+            ptrs_base1,
+            0,
+            ptrs_bytes1,
+        )?;
+        if let (Some(tbl2), Some(pinned2), Some(d2)) = (&self.p2_host_tbl, &mut self.tbl_p2_pinned, &mut self.p2_ptrs) {
+            copy_u64_table_to_pinned(tbl2, &mut pinned2[ring_idx])?;
+            let ptrs_bytes2 = d2.num_bytes();
+            let (ptrs_base2, _wp2) = d2.device_ptr_mut(stream);
+            h2d_copy_pinned_async(stream, &pinned2[ring_idx], 0, pinned2[ring_idx].len(), ptrs_base2, 0, ptrs_bytes2)?;
+        }
+        drop(_wp1);
+        drop(_wp0);
+
+        if let Some(ref ev) = self.h2d_events[ring_idx] {
+            ev.record(stream)?;
+            self.tbl_slot_used[ring_idx] = true;
+            self.last_h2d_ev_idx.store(ring_idx, Ordering::Release);
+            let on_h2d = std::ptr::eq(stream.cu_stream(), self.h2d.cu_stream());
+            self.h2d_pending.store(on_h2d, Ordering::Release);
+        } else {
+            stream.synchronize()?;
+            self.tbl_slot_used[ring_idx] = false;
+            self.h2d_pending.store(false, Ordering::Release);
+        }
+        self.tbl_ring_idx = 1 - ring_idx;
+        Ok(())
+    }
+
+    /// Fence `compute` on GPU (via CUDA event, no host block) for any pending H2D batch queued on
+    /// `self.h2d`.
+    pub fn wait_loads(&self, compute: &Arc<CudaStream>) -> Result<()> {
+        if !self.h2d_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let ev_idx = self.last_h2d_ev_idx.load(Ordering::Acquire);
+        if let Some(ref ev) = self.h2d_events[ev_idx] {
+            compute.wait(ev)?;
+        } else {
+            self.h2d.synchronize()?;
+        }
+        self.h2d_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// 3-pass full-duplex promotion pipelining across `evict_stream` (D2H) and `self.h2d` (H2D).
+    ///
+    /// - **Pass 1**: queues all victim D2H evictions on `evict_stream` (or `self.h2d` if `None`)
+    ///   and records one per-victim completion `CUevent`.
+    /// - **Pass 2**: queues all independent H2Ds (`evict: None`) on `self.h2d` full-duplex beside
+    ///   Pass 1 D2Hs.
+    /// - **Pass 3**: waits ONLY on each victim's own D2H event (not the whole batch), then queues
+    ///   its replacement H2D into the vacated slot.
+    ///
+    /// Planes larger than [`H2D_CHUNK_THRESHOLD_BYTES`] (`2 MiB`) are split into
+    /// [`H2D_CHUNK_BYTES`] (`1 MiB`) chunks so D2H and H2D engines interleave cleanly.
+    ///
+    /// MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:250-265`.
+    pub fn stage_loads_fullduplex(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        evict_stream: Option<&Arc<CudaStream>>,
+        loads: &mut [FullDuplexLoad<'_>],
+    ) -> Result<bool> {
+        if self.native_raw.is_some() {
+            bail!("TieredI8Matrix::stage_loads_fullduplex: unsupported for native-raw host backing");
+        }
+        let _ = compute;
+        if loads.is_empty() || !loads.iter().any(|l| l.eid < self.n_experts) {
+            return Ok(false);
+        }
+        let (n_experts, e_lo, e_hi, b0, b1, b2) = (self.n_experts, self.e_lo, self.e_hi, self.b0, self.b1, self.b2);
+        let n_slots = self.n_slots();
+
+        // Pre-validate bounds before issuing any GPU DMA.
+        let mut has_victim = Vec::with_capacity(loads.len());
+        for l in loads.iter() {
+            if l.eid >= n_experts {
+                has_victim.push(false);
+                continue;
+            }
+            if l.slot >= n_slots {
+                bail!("stage_loads_fullduplex: slot {} out of bounds (n_slots={n_slots})", l.slot);
+            }
+            let _ = Self::shard_plane_offset(e_lo, e_hi, l.eid, b0)?;
+            let _ = Self::shard_plane_offset(e_lo, e_hi, l.eid, b1)?;
+            if b2 > 0 {
+                let _ = Self::shard_plane_offset(e_lo, e_hi, l.eid, b2)?;
+            }
+            if let Some(ref ev) = l.evict {
+                if ev.dst_p0.len() < b0 {
+                    bail!("stage_loads_fullduplex: victim dst_p0 len {} < b0 {b0}", ev.dst_p0.len());
+                }
+                if ev.dst_p1.len() < b1 {
+                    bail!("stage_loads_fullduplex: victim dst_p1 len {} < b1 {b1}", ev.dst_p1.len());
+                }
+                if b2 > 0 {
+                    let dst2 = ev
+                        .dst_p2
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("stage_loads_fullduplex: b2={b2} requires victim dst_p2"))?;
+                    if dst2.len() < b2 {
+                        bail!("stage_loads_fullduplex: victim dst_p2 len {} < b2 {b2}", dst2.len());
+                    }
+                }
+                has_victim.push(true);
+            } else {
+                has_victim.push(false);
+            }
+        }
+        let (pass1_d2h, pass2_indep_h2d, pass3_dep_h2d) = partition_fullduplex_passes(&has_victim);
+
+        let dst_len0 = self.slot_p0.len();
+        let dst_len1 = self.slot_p1.len();
+        let dst_len2 = self.slot_p2.as_ref().map_or(0, CudaSlice::len);
+        let (base0, _w0) = self.slot_p0.device_ptr_mut(&self.h2d);
+        let (base1, _w1) = self.slot_p1.device_ptr_mut(&self.h2d);
+        let w2_pair = self.slot_p2.as_mut().map(|p| p.device_ptr_mut(&self.h2d));
+        let base2 = w2_pair.as_ref().map_or(0, |(ptr, _)| *ptr);
+
+        // Pass 1: queue all victim D2H evictions on `evict_stream` (or `self.h2d` if absent).
+        let d2h_stream = evict_stream.unwrap_or(&self.h2d);
+        let separate_evict = evict_stream.is_some();
+        let mut owned_evict_events: Vec<Option<CudaEvent>> = (0..loads.len()).map(|_| None).collect();
+        if !pass1_d2h.is_empty() {
+            let ctx = d2h_stream.context();
+            for &idx in &pass1_d2h {
+                let slot = loads[idx].slot;
+                let src_off0 = slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b0 overflow"))?;
+                let src_off1 = slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b1 overflow"))?;
+                let src_off2 = slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b2 overflow"))?;
+                let ev = loads[idx].evict.as_mut().expect("pass1 item has victim eviction");
+                d2h_copy_pinned_chunked_async(d2h_stream, base0, src_off0, dst_len0, b0, ev.dst_p0)?;
+                d2h_copy_pinned_chunked_async(d2h_stream, base1, src_off1, dst_len1, b1, ev.dst_p1)?;
+                if let (Some(dst2), true) = (ev.dst_p2.as_mut(), b2 > 0) {
+                    d2h_copy_pinned_chunked_async(d2h_stream, base2, src_off2, dst_len2, b2, dst2)?;
+                }
+                if separate_evict {
+                    if let Some(user_ev) = ev.done_event {
+                        user_ev.record(d2h_stream)?;
+                    } else if let Ok(tmp_ev) = ctx.new_event(None) {
+                        tmp_ev.record(d2h_stream)?;
+                        owned_evict_events[idx] = Some(tmp_ev);
+                    }
+                }
+            }
+            if separate_evict {
+                flush_stream_async(d2h_stream)?;
+            }
+        }
+
+        // Helper closure to queue one item's chunked H2D and update host pointer tables.
+        let mut stage_dirty = false;
+        let mut queued = false;
+        let mut queue_one_h2d = |eid: usize, slot: usize| -> Result<()> {
+            let off0 = Self::shard_plane_offset(e_lo, e_hi, eid, b0)?;
+            let off1 = Self::shard_plane_offset(e_lo, e_hi, eid, b1)?;
+            let off2 = if b2 > 0 { Some(Self::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
+            let dst_off0 = slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b0 overflow"))?;
+            let dst_off1 = slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b1 overflow"))?;
+            let dst_off2 = slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("fullduplex: slot*b2 overflow"))?;
+            let p0_addr =
+                base0.checked_add(dst_off0 as u64).ok_or_else(|| anyhow::anyhow!("fullduplex: p0 overflow"))?;
+            let p1_addr =
+                base1.checked_add(dst_off1 as u64).ok_or_else(|| anyhow::anyhow!("fullduplex: p1 overflow"))?;
+            let p2_addr =
+                base2.checked_add(dst_off2 as u64).ok_or_else(|| anyhow::anyhow!("fullduplex: p2 overflow"))?;
+            for v in &mut self.p0_host_tbl {
+                if *v == p0_addr {
+                    *v = 0;
+                }
+            }
+            for v in &mut self.p1_host_tbl {
+                if *v == p1_addr {
+                    *v = 0;
+                }
+            }
+            if let Some(ref mut v2) = self.p2_host_tbl {
+                for v in v2.iter_mut() {
+                    if *v == p2_addr {
+                        *v = 0;
+                    }
+                }
+            }
+            if stage_dirty {
+                self.h2d.synchronize()?;
+            }
+            let used0 = match &self.host_p0 {
+                HostBacking::Pinned(p) => {
+                    h2d_copy_pinned_chunked_async(&self.h2d, p, off0, b0, base0, dst_off0, dst_len0)?;
+                    false
+                }
+                HostBacking::Nvme(n) if b0 > 0 => {
+                    let st = self
+                        .nvme_stage
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p0"))?;
+                    n.read_slice_into(off0, st.p0.slice_mut(0, b0))?;
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p0, 0, b0, base0, dst_off0, dst_len0)?;
+                    true
+                }
+                HostBacking::Nvme(_) => false,
+            };
+            let used1 = match &self.host_p1 {
+                HostBacking::Pinned(p) => {
+                    h2d_copy_pinned_chunked_async(&self.h2d, p, off1, b1, base1, dst_off1, dst_len1)?;
+                    false
+                }
+                HostBacking::Nvme(n) if b1 > 0 => {
+                    let st = self
+                        .nvme_stage
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p1"))?;
+                    n.read_slice_into(off1, st.p1.slice_mut(0, b1))?;
+                    h2d_copy_pinned_chunked_async(&self.h2d, &st.p1, 0, b1, base1, dst_off1, dst_len1)?;
+                    true
+                }
+                HostBacking::Nvme(_) => false,
+            };
+            let mut used2 = false;
+            if let (Some(hp2), Some(tbl2), Some(o2)) = (&self.host_p2, &mut self.p2_host_tbl, off2) {
+                used2 = match hp2 {
+                    HostBacking::Pinned(p) => {
+                        h2d_copy_pinned_chunked_async(&self.h2d, p, o2, b2, base2, dst_off2, dst_len2)?;
+                        false
+                    }
+                    HostBacking::Nvme(n) if b2 > 0 => {
+                        let st = self
+                            .nvme_stage
+                            .as_mut()
+                            .and_then(|s| s.p2.as_mut())
+                            .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: missing NVMe stage p2"))?;
+                        n.read_slice_into(o2, st.slice_mut(0, b2))?;
+                        h2d_copy_pinned_chunked_async(&self.h2d, st, 0, b2, base2, dst_off2, dst_len2)?;
+                        true
+                    }
+                    HostBacking::Nvme(_) => false,
+                };
+                tbl2[eid] = p2_addr;
+            }
+            stage_dirty = used0 || used1 || used2;
+            self.p0_host_tbl[eid] = p0_addr;
+            self.p1_host_tbl[eid] = p1_addr;
+            queued = true;
+            Ok(())
+        };
+
+        // Pass 2: submit independent H2Ds full-duplex beside Pass 1 D2Hs.
+        for &idx in &pass2_indep_h2d {
+            let eid = loads[idx].eid;
+            if eid >= n_experts {
+                continue;
+            }
+            let slot = loads[idx].slot;
+            queue_one_h2d(eid, slot)?;
+        }
+
+        // Pass 3: submit victim-replacing H2Ds waiting ONLY on their victim's D2H event.
+        for &idx in &pass3_dep_h2d {
+            let eid = loads[idx].eid;
+            let slot = loads[idx].slot;
+            if separate_evict {
+                let user_ev = loads[idx].evict.as_ref().and_then(|ev| ev.done_event);
+                if let Some(ev) = user_ev.or(owned_evict_events[idx].as_ref()) {
+                    self.h2d.wait(ev)?;
+                } else {
+                    d2h_stream.synchronize()?;
+                }
+            }
+            queue_one_h2d(eid, slot)?;
+        }
+
+        drop(queue_one_h2d);
+        drop(w2_pair);
+        drop(_w1);
+        drop(_w0);
+
+        if !queued {
+            return Ok(false);
+        }
+        let h2d_stream = Arc::clone(&self.h2d);
+        self.upload_ptr_tables_async(&h2d_stream)?;
+        flush_stream_async(&self.h2d)?;
+        Ok(true)
     }
 
     /// Number of local experts backed by this matrix's host planes (`e_hi - e_lo`).
@@ -1880,6 +3097,14 @@ impl TieredI8Matrix {
     #[inline]
     pub fn expert_bytes(&self) -> usize {
         self.b0 + self.b1 + self.b2
+    }
+
+    /// Actual host-to-device PCIe transfer size in bytes for a single expert.
+    /// Smaller than [`Self::expert_bytes`] when backed by compact native GGUF bytes
+    /// that are repacked on GPU after H2D.
+    #[inline]
+    pub fn host_transfer_bytes(&self) -> usize {
+        self.native_raw.as_ref().map_or(self.b0 + self.b1 + self.b2, |r| r.expert_bytes)
     }
 
     /// Validate that global expert id `eid` lies in `[e_lo, e_hi)` and return its byte offset
@@ -1902,7 +3127,7 @@ impl TieredI8Matrix {
     #[inline]
     #[allow(clippy::type_complexity)]
     pub fn host_expert_planes(&self, eid: usize) -> Option<(&[u8], &[u8], Option<&[u8]>)> {
-        if eid < self.e_lo || eid >= self.e_hi {
+        if self.native_raw.is_some() || eid < self.e_lo || eid >= self.e_hi {
             return None;
         }
         let local = eid - self.e_lo;
@@ -1945,11 +3170,13 @@ impl TieredI8Matrix {
 // Wave 6E: Parallel AVX2/FMA CPU cold-expert matvec over canonical (p0, p1, p2) host planes
 // ============================================================================================
 
-/// True unless `TLLM_MOE_NO_CPU_FALLBACK` is set to a non-empty value other than `"0"`.
-/// Opt-in CPU cold-expert fallback for `UnifiedMoeLayer::Tiered` (`TLLM_MOE_CPU_FALLBACK=1`).
-/// Defaults to `false` (GPU-only) because live head-to-head A/B testing on `dsc-llmnode3`
-/// (`GLM-5.3-Flash`, 4× RTX A5000 + 2× Xeon E5-2697A v4) measured GPU-only faster at every batch
-/// (`B=1: 7.5 vs 5.5`, `B=5: 20.7 vs 13.2`, `B=32: 32.9 vs 16.6 tok/s`).
+/// Opt-in CPU cold-expert fallback for `UnifiedMoeLayer::Tiered` (defaults to `false`, GPU-only).
+///
+/// Enabled when `TLLM_MOE_CPU_FALLBACK` is set to a non-empty value other than `"0"`, or when
+/// `TLLM_MOE_NO_CPU_FALLBACK` is explicitly set to `"0"`. Defaults to `false` because live
+/// head-to-head A/B testing on `dsc-llmnode3` (`GLM-5.3-Flash`, 4× RTX A5000 + 2× Xeon E5-2697A v4)
+/// measured GPU-only faster at every batch (`B=1: 7.5 vs 5.5`, `B=5: 20.7 vs 13.2`,
+/// `B=32: 32.9 vs 16.6 tok/s`).
 pub fn cpu_fallback_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -3233,6 +4460,7 @@ impl UnifiedI8Matrix {
             host_p0: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p0)),
             host_p1: HostBacking::Pinned(PinnedPlane::from_bytes(raw_p1)),
             host_p2: raw_p2.map(|b| HostBacking::Pinned(PinnedPlane::from_bytes(b))),
+            native_raw: None,
             nvme_stage: None,
             slot_p0,
             slot_p1,
@@ -3252,6 +4480,8 @@ impl UnifiedI8Matrix {
             h2d_events: sync.h2d_events,
             last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
             h2d_pending: std::sync::atomic::AtomicBool::new(false),
+            scratch_banks: [None, None],
+            scratch_state: ScratchBankState::new(),
         }))
     }
 
@@ -3359,6 +4589,7 @@ impl UnifiedI8Matrix {
             host_p0: HostBacking::Pinned(p0),
             host_p1: HostBacking::Pinned(p1),
             host_p2: if b2 > 0 { p2.map(HostBacking::Pinned) } else { None },
+            native_raw: None,
             nvme_stage: None,
             slot_p0,
             slot_p1,
@@ -3378,7 +4609,31 @@ impl UnifiedI8Matrix {
             h2d_events: sync.h2d_events,
             last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
             h2d_pending: std::sync::atomic::AtomicBool::new(false),
+            scratch_banks: [None, None],
+            scratch_state: ScratchBankState::new(),
         }))
+    }
+
+    /// Build a zero-copy tiered matrix backed by compact native GGUF bytes in pinned host RAM
+    /// for local experts `[e_lo, e_hi)`, transferring native bytes over PCIe and repacking on GPU
+    /// straight into the VRAM slot pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tiered_native_pinned_sharded(
+        s: &Arc<CudaStream>,
+        h2d: Arc<CudaStream>,
+        w4k: Arc<W4MarlinKernels>,
+        ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+        n_experts: usize,
+        e_lo: usize,
+        e_hi: usize,
+        n_slots: usize,
+        raw_host: PinnedPlane,
+    ) -> Result<Self> {
+        Ok(Self::Tiered(TieredI8Matrix::from_tiered_native_pinned_sharded(
+            s, h2d, w4k, ty, n_in, n_out, n_experts, e_lo, e_hi, n_slots, raw_host,
+        )?))
     }
 
     /// Build a zero-repack tiered matrix backed by NVMe/SSD [`NvmePlane`] files (`O_DIRECT` with
@@ -3449,6 +4704,7 @@ impl UnifiedI8Matrix {
             host_p0: HostBacking::Nvme(p0),
             host_p1: HostBacking::Nvme(p1),
             host_p2: if b2 > 0 { p2.map(HostBacking::Nvme) } else { None },
+            native_raw: None,
             nvme_stage,
             slot_p0,
             slot_p1,
@@ -3468,7 +4724,18 @@ impl UnifiedI8Matrix {
             h2d_events: sync.h2d_events,
             last_h2d_ev_idx: std::sync::atomic::AtomicUsize::new(0),
             h2d_pending: std::sync::atomic::AtomicBool::new(false),
+            scratch_banks: [None, None],
+            scratch_state: ScratchBankState::new(),
         }))
+    }
+
+    /// Actual host-to-device PCIe transfer size in bytes for a single expert (`0` for `Resident`).
+    #[inline]
+    pub fn host_transfer_bytes(&self) -> usize {
+        match self {
+            Self::Resident(_) => 0,
+            Self::Tiered(t) => t.host_transfer_bytes(),
+        }
     }
 
     /// True iff this matrix streams `(p0, p1, p2)` bytes from NVMe/SSD rather than VRAM or pinned RAM.
@@ -3534,132 +4801,226 @@ impl UnifiedI8Matrix {
 
         let mut stage_dirty = false;
         let mut queued = false;
-        for &(eid, slot) in loads {
-            if eid >= n_experts {
-                continue;
-            }
-            let off0 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0)?;
-            let off1 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b1)?;
-            let off2 = if b2 > 0 { Some(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
-            let dst_off0 =
-                slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b0 overflow"))?;
-            let dst_off1 =
-                slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b1 overflow"))?;
-            let dst_off2 =
-                slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b2 overflow"))?;
-            let p0_addr = base0
-                .checked_add(dst_off0 as u64)
-                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p0 device ptr overflow"))?;
-            let p1_addr = base1
-                .checked_add(dst_off1 as u64)
-                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p1 device ptr overflow"))?;
-            let p2_addr = base2
-                .checked_add(dst_off2 as u64)
-                .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p2 device ptr overflow"))?;
-            // Clear any previous owner of this slot so stale pointers are never dereferenced.
-            for v in &mut t.p0_host_tbl {
-                if *v == p0_addr {
-                    *v = 0;
+        if let Some(ref mut raw) = t.native_raw {
+            // Prepare all native loads first (bounds checks, stale-owner clearing, host ptr tables)
+            // so DMA and repack can run in two strictly separated bursts per batch.
+            let mut pending: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(loads.len());
+            for &(eid, slot) in loads {
+                if eid >= n_experts {
+                    continue;
                 }
-            }
-            for v in &mut t.p1_host_tbl {
-                if *v == p1_addr {
-                    *v = 0;
-                }
-            }
-            if let Some(ref mut v2) = t.p2_host_tbl {
-                for v in v2.iter_mut() {
-                    if *v == p2_addr {
+                let dst_off0 =
+                    slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b0 overflow"))?;
+                let dst_off1 =
+                    slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b1 overflow"))?;
+                let dst_off2 =
+                    slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b2 overflow"))?;
+                let p0_addr = base0
+                    .checked_add(dst_off0 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p0 device ptr overflow"))?;
+                let p1_addr = base1
+                    .checked_add(dst_off1 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p1 device ptr overflow"))?;
+                let p2_addr = base2
+                    .checked_add(dst_off2 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p2 device ptr overflow"))?;
+                let raw_off = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, raw.expert_bytes)?;
+                // Clear any previous owner of this slot so stale pointers are never dereferenced.
+                for v in &mut t.p0_host_tbl {
+                    if *v == p0_addr {
                         *v = 0;
                     }
                 }
-            }
-            if stage_dirty {
-                t.h2d.synchronize()?;
-            }
-            // Fast path: when all present planes are NVMe-backed, submit p0/p1(/p2) reads
-            // together in one high-QD `io_uring` batch before issuing async H2D DMAs.
-            let nvme_batch_done = if let (HostBacking::Nvme(n0), HostBacking::Nvme(n1), Some(ref mut st)) =
-                (&t.host_p0, &t.host_p1, t.nvme_stage.as_mut())
-            {
-                let has_nvme_p2 =
-                    matches!((&t.host_p2, off2, st.p2.as_mut()), (Some(HostBacking::Nvme(_)), Some(_), Some(_)));
-                let all_nvme = t.host_p2.is_none() || has_nvme_p2;
-                if all_nvme {
-                    let mut reqs: Vec<(&NvmePlane, usize, &mut [u8])> = Vec::with_capacity(3);
-                    if b0 > 0 {
-                        reqs.push((n0, off0, st.p0.slice_mut(0, b0)));
+                for v in &mut t.p1_host_tbl {
+                    if *v == p1_addr {
+                        *v = 0;
                     }
-                    if b1 > 0 {
-                        reqs.push((n1, off1, st.p1.slice_mut(0, b1)));
-                    }
-                    if let (Some(HostBacking::Nvme(n2)), Some(o2), Some(st2)) = (&t.host_p2, off2, &mut st.p2) {
-                        if b2 > 0 {
-                            reqs.push((n2, o2, st2.slice_mut(0, b2)));
-                        }
-                    }
-                    NvmePlane::read_batch_planes_into(&mut reqs)?;
-                    drop(reqs);
-                    if b0 > 0 {
-                        h2d_copy_pinned_async(&t.h2d, &st.p0, 0, b0, base0, dst_off0, dst_len0)?;
-                    }
-                    if b1 > 0 {
-                        h2d_copy_pinned_async(&t.h2d, &st.p1, 0, b1, base1, dst_off1, dst_len1)?;
-                    }
-                    if let (Some(st2), Some(ref mut tbl2), Some(_)) = (st.p2.as_ref(), &mut t.p2_host_tbl, off2) {
-                        if b2 > 0 {
-                            h2d_copy_pinned_async(&t.h2d, st2, 0, b2, base2, dst_off2, dst_len2)?;
-                        }
-                        tbl2[eid] = p2_addr;
-                    }
-                    stage_dirty = b0 > 0 || b1 > 0 || (has_nvme_p2 && b2 > 0);
-                    true
-                } else {
-                    false
                 }
-            } else {
-                false
-            };
-            if !nvme_batch_done {
-                let used_stage0 = stage_plane_async(
-                    &t.h2d,
-                    &t.host_p0,
-                    t.nvme_stage.as_mut().map(|st| &mut st.p0),
-                    off0,
-                    b0,
-                    base0,
-                    dst_off0,
-                    dst_len0,
-                )?;
-                let used_stage1 = stage_plane_async(
-                    &t.h2d,
-                    &t.host_p1,
-                    t.nvme_stage.as_mut().map(|st| &mut st.p1),
-                    off1,
-                    b1,
-                    base1,
-                    dst_off1,
-                    dst_len1,
-                )?;
-                let mut used_stage2 = false;
-                if let (Some(hp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.p2_host_tbl, off2) {
-                    used_stage2 = stage_plane_async(
-                        &t.h2d,
-                        hp2,
-                        t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
-                        o2,
-                        b2,
-                        base2,
-                        dst_off2,
-                        dst_len2,
-                    )?;
+                if let Some(ref mut v2) = t.p2_host_tbl {
+                    for v in v2.iter_mut() {
+                        if *v == p2_addr {
+                            *v = 0;
+                        }
+                    }
+                }
+                if let Some(ref mut tbl2) = t.p2_host_tbl {
                     tbl2[eid] = p2_addr;
                 }
-                stage_dirty = used_stage0 || used_stage1 || used_stage2;
+                t.p0_host_tbl[eid] = p0_addr;
+                t.p1_host_tbl[eid] = p1_addr;
+                pending.push((raw_off, p0_addr, p1_addr, p2_addr));
             }
-            queued = true;
-            t.p0_host_tbl[eid] = p0_addr;
-            t.p1_host_tbl[eid] = p1_addr;
+            if !pending.is_empty() {
+                let n_slots = dst_len0.checked_div(b0).unwrap_or(NATIVE_RAW_BATCH_CAP);
+                let batch_cap = n_slots.clamp(1, NATIVE_RAW_BATCH_CAP);
+                let want_tmps = pending.len().min(batch_cap);
+                while raw.gpu_tmps.len() < want_tmps {
+                    let free_ok = cudarc::driver::result::mem_get_info()
+                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(2usize << 30))
+                        .unwrap_or(false);
+                    if !free_ok {
+                        break;
+                    }
+                    let Ok(buf) = t.h2d.alloc_zeros::<u8>(raw.expert_bytes) else {
+                        break;
+                    };
+                    raw.gpu_tmps.push(buf);
+                }
+                let batch_cap = raw.gpu_tmps.len().max(1);
+                for (start, end) in native_raw_batch_ranges(pending.len(), batch_cap) {
+                    let chunk = &pending[start..end];
+                    // Pass 1 (DMA ONLY): burst all compact H2D copies back-to-back with zero kernels interleaved.
+                    for (bi, &(raw_off, _, _, _)) in chunk.iter().enumerate() {
+                        let tmp = &mut raw.gpu_tmps[bi];
+                        let tmp_len = tmp.len();
+                        let (tmp_ptr, _wt) = tmp.device_ptr_mut(&t.h2d);
+                        h2d_copy_pinned_async(&t.h2d, &raw.host, raw_off, raw.expert_bytes, tmp_ptr, 0, tmp_len)?;
+                        drop(_wt);
+                    }
+                    // Pass 2 (COMPUTE ONLY): repack all staged raw experts into their destination VRAM slots.
+                    for (bi, &(_, p0_addr, p1_addr, p2_addr)) in chunk.iter().enumerate() {
+                        raw.w4k.repack_i8tc_into(
+                            &t.h2d,
+                            &raw.gpu_tmps[bi],
+                            p0_addr,
+                            p1_addr,
+                            (b2 > 0).then_some(p2_addr),
+                            raw.ty,
+                            t.n_in,
+                            t.n_out,
+                        )?;
+                    }
+                }
+                queued = true;
+            }
+        } else {
+            for &(eid, slot) in loads {
+                if eid >= n_experts {
+                    continue;
+                }
+                let dst_off0 =
+                    slot.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b0 overflow"))?;
+                let dst_off1 =
+                    slot.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b1 overflow"))?;
+                let dst_off2 =
+                    slot.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("stage_loads_async: slot*b2 overflow"))?;
+                let p0_addr = base0
+                    .checked_add(dst_off0 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p0 device ptr overflow"))?;
+                let p1_addr = base1
+                    .checked_add(dst_off1 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p1 device ptr overflow"))?;
+                let p2_addr = base2
+                    .checked_add(dst_off2 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("stage_loads_async: p2 device ptr overflow"))?;
+                // Clear any previous owner of this slot so stale pointers are never dereferenced.
+                for v in &mut t.p0_host_tbl {
+                    if *v == p0_addr {
+                        *v = 0;
+                    }
+                }
+                for v in &mut t.p1_host_tbl {
+                    if *v == p1_addr {
+                        *v = 0;
+                    }
+                }
+                if let Some(ref mut v2) = t.p2_host_tbl {
+                    for v in v2.iter_mut() {
+                        if *v == p2_addr {
+                            *v = 0;
+                        }
+                    }
+                }
+                let off0 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b0)?;
+                let off1 = TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b1)?;
+                let off2 = if b2 > 0 { Some(TieredI8Matrix::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
+                if stage_dirty {
+                    t.h2d.synchronize()?;
+                }
+                // Fast path: when all present planes are NVMe-backed, submit p0/p1(/p2) reads
+                // together in one high-QD `io_uring` batch before issuing async H2D DMAs.
+                let nvme_batch_done = if let (HostBacking::Nvme(n0), HostBacking::Nvme(n1), Some(ref mut st)) =
+                    (&t.host_p0, &t.host_p1, t.nvme_stage.as_mut())
+                {
+                    let has_nvme_p2 =
+                        matches!((&t.host_p2, off2, st.p2.as_mut()), (Some(HostBacking::Nvme(_)), Some(_), Some(_)));
+                    let all_nvme = t.host_p2.is_none() || has_nvme_p2;
+                    if all_nvme {
+                        let mut reqs: Vec<(&NvmePlane, usize, &mut [u8])> = Vec::with_capacity(3);
+                        if b0 > 0 {
+                            reqs.push((n0, off0, st.p0.slice_mut(0, b0)));
+                        }
+                        if b1 > 0 {
+                            reqs.push((n1, off1, st.p1.slice_mut(0, b1)));
+                        }
+                        if let (Some(HostBacking::Nvme(n2)), Some(o2), Some(st2)) = (&t.host_p2, off2, &mut st.p2) {
+                            if b2 > 0 {
+                                reqs.push((n2, o2, st2.slice_mut(0, b2)));
+                            }
+                        }
+                        NvmePlane::read_batch_planes_into(&mut reqs)?;
+                        drop(reqs);
+                        if b0 > 0 {
+                            h2d_copy_pinned_async(&t.h2d, &st.p0, 0, b0, base0, dst_off0, dst_len0)?;
+                        }
+                        if b1 > 0 {
+                            h2d_copy_pinned_async(&t.h2d, &st.p1, 0, b1, base1, dst_off1, dst_len1)?;
+                        }
+                        if let (Some(st2), Some(ref mut tbl2), Some(_)) = (st.p2.as_ref(), &mut t.p2_host_tbl, off2) {
+                            if b2 > 0 {
+                                h2d_copy_pinned_async(&t.h2d, st2, 0, b2, base2, dst_off2, dst_len2)?;
+                            }
+                            tbl2[eid] = p2_addr;
+                        }
+                        stage_dirty = b0 > 0 || b1 > 0 || (has_nvme_p2 && b2 > 0);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !nvme_batch_done {
+                    let used_stage0 = stage_plane_async(
+                        &t.h2d,
+                        &t.host_p0,
+                        t.nvme_stage.as_mut().map(|st| &mut st.p0),
+                        off0,
+                        b0,
+                        base0,
+                        dst_off0,
+                        dst_len0,
+                    )?;
+                    let used_stage1 = stage_plane_async(
+                        &t.h2d,
+                        &t.host_p1,
+                        t.nvme_stage.as_mut().map(|st| &mut st.p1),
+                        off1,
+                        b1,
+                        base1,
+                        dst_off1,
+                        dst_len1,
+                    )?;
+                    let mut used_stage2 = false;
+                    if let (Some(hp2), Some(tbl2), Some(o2)) = (&t.host_p2, &mut t.p2_host_tbl, off2) {
+                        used_stage2 = stage_plane_async(
+                            &t.h2d,
+                            hp2,
+                            t.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
+                            o2,
+                            b2,
+                            base2,
+                            dst_off2,
+                            dst_len2,
+                        )?;
+                        tbl2[eid] = p2_addr;
+                    }
+                    stage_dirty = used_stage0 || used_stage1 || used_stage2;
+                }
+                queued = true;
+                t.p0_host_tbl[eid] = p0_addr;
+                t.p1_host_tbl[eid] = p1_addr;
+            }
         }
         drop(w2_pair);
         drop(_w1);
@@ -3725,17 +5086,68 @@ impl UnifiedI8Matrix {
         let Self::Tiered(t) = self else {
             return Ok(());
         };
-        if !t.h2d_pending.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(());
+        t.wait_loads(compute)
+    }
+
+    /// Device base pointers `(p0, p1, p2)` for scratch bank `bank_idx`, or `None` for `Resident`
+    /// matrices or unallocated/out-of-bounds banks.
+    #[inline]
+    pub fn scratch_device_ptrs(&self, bank_idx: usize) -> Option<(u64, u64, u64)> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Tiered(t) => t.scratch_device_ptrs(bank_idx),
         }
-        let ev_idx = t.last_h2d_ev_idx.load(std::sync::atomic::Ordering::Acquire);
-        if let Some(ref ev) = t.h2d_events[ev_idx] {
-            compute.wait(ev)?;
-        } else {
-            t.h2d.synchronize()?;
+    }
+
+    /// Async H2D cold fetch of `eid` into non-evicting scratch bank `bank_idx` on `Tiered` matrices.
+    pub fn stage_to_scratch(&mut self, stream: &Arc<CudaStream>, eid: usize, bank_idx: usize) -> Result<()> {
+        match self {
+            Self::Resident(_) => bail!("UnifiedI8Matrix::stage_to_scratch called on Resident matrix"),
+            Self::Tiered(t) => t.stage_to_scratch(stream, eid, bank_idx),
         }
-        t.h2d_pending.store(false, std::sync::atomic::Ordering::Release);
-        Ok(())
+    }
+
+    /// Insert a GPU-only wait on `compute` for scratch bank `bank_idx`'s pending H2D transfer.
+    pub fn wait_scratch(&self, compute: &Arc<CudaStream>, bank_idx: usize) -> Result<()> {
+        match self {
+            Self::Resident(_) => Ok(()),
+            Self::Tiered(t) => t.wait_scratch(compute, bank_idx),
+        }
+    }
+
+    /// Record a release event on `stream` after a kernel finishes reading scratch bank `bank_idx`.
+    pub fn record_scratch_release(&mut self, stream: &Arc<CudaStream>, bank_idx: usize) -> Result<()> {
+        match self {
+            Self::Resident(_) => Ok(()),
+            Self::Tiered(t) => t.record_scratch_release(stream, bank_idx),
+        }
+    }
+
+    /// Promote a scratch-staged expert into permanent VRAM slot `dst_slot` via async D2D copy.
+    pub fn swap_from_scratch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        eid: usize,
+        dst_slot: usize,
+        bank_idx: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Resident(_) => bail!("UnifiedI8Matrix::swap_from_scratch called on Resident matrix"),
+            Self::Tiered(t) => t.swap_from_scratch(stream, eid, dst_slot, bank_idx),
+        }
+    }
+
+    /// 3-pass full-duplex promotion pipelining helper (`Resident` is an instant no-op).
+    pub fn stage_loads_fullduplex(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        evict_stream: Option<&Arc<CudaStream>>,
+        loads: &mut [FullDuplexLoad<'_>],
+    ) -> Result<bool> {
+        let Self::Tiered(t) = self else {
+            return Ok(false);
+        };
+        t.stage_loads_fullduplex(compute, evict_stream, loads)
     }
 
     /// Stage `(eid, slot)` experts into VRAM over the dedicated async H2D stream and fence
@@ -4583,6 +5995,64 @@ mod tests {
         assert!(should_advise_hugepage(len, Some(12 * gib)));
     }
 
+    #[test]
+    fn buddyinfo_hugepages_check() {
+        // DMA/DMA32 have order-9/10 pages, but Normal is fragmented to zero >=2 MiB blocks.
+        let fragmented = "\
+Node 0, zone      DMA      0      0      0      0      0      0      0      0      2      1      3
+Node 0, zone    DMA32      2      4      2      3      5      4      3      2      1      4      5
+Node 0, zone   Normal    120     95     60     40     30     20     12      8      5      0      0
+";
+        assert!(buddyinfo_has_hugepages(fragmented, 0));
+        assert!(!buddyinfo_has_hugepages(fragmented, 1));
+        assert!(!buddyinfo_has_hugepages("", 1));
+        assert!(!buddyinfo_has_hugepages("Node 0, zone Normal 1 2 3\n", 1));
+
+        // Normal has 4 order-9 (4 * 2 MiB) + 3 order-10 (6 * 2 MiB) = 10 ready 2 MiB pages.
+        let ready = "\
+Node 0, zone      DMA      0      0      0      0      0      0      0      0      0      0      0
+Node 0, zone   Normal     10      8      6      4      2      1      0      0      0      4      3
+";
+        assert!(buddyinfo_has_hugepages(ready, 10));
+        assert!(!buddyinfo_has_hugepages(ready, 11));
+
+        // Movable zone contributes ready hugepages across NUMA nodes.
+        let numa_movable = "\
+Node 0, zone   Normal     10      8      6      4      2      1      0      0      0      1      0
+Node 1, zone  Movable     10      8      6      4      2      1      0      0      0      2      1
+";
+        assert!(buddyinfo_has_hugepages(numa_movable, 5));
+        assert!(!buddyinfo_has_hugepages(numa_movable, 6));
+    }
+
+    #[test]
+    fn host_alloc_kind_and_mmap_pin_lengths() {
+        let mib = 1024 * 1024usize;
+        assert_eq!(mmap_pin_lengths(256 * mib), Some((256 * mib, 258 * mib)));
+        let (reg_len, mmap_len) = mmap_pin_lengths(256 * mib + 1).expect("2 MiB-rounded lengths");
+        assert_eq!(reg_len, 258 * mib);
+        assert_eq!(mmap_len, 260 * mib);
+        assert!(reg_len.is_multiple_of(HUGE_PAGE_BYTES));
+        // Worst-case alignment shift (< 2 MiB) still fits strictly inside mmap_len.
+        assert!((HUGE_PAGE_BYTES - 1) + reg_len < mmap_len);
+        assert_eq!(mmap_pin_lengths(usize::MAX), None);
+
+        let base = std::ptr::dangling_mut::<u8>();
+        let mmap_kind = HostAllocKind::MmapRegistered { mmap_base: base, mmap_len };
+        assert_eq!(HostAllocKind::Heap, HostAllocKind::Heap);
+        assert_ne!(HostAllocKind::Heap, HostAllocKind::CudaHostAlloc);
+        assert_ne!(HostAllocKind::CudaHostAlloc, mmap_kind);
+        assert_eq!(mmap_kind, HostAllocKind::MmapRegistered { mmap_base: base, mmap_len });
+        assert_ne!(mmap_kind, HostAllocKind::MmapRegistered { mmap_base: base, mmap_len: reg_len });
+
+        // SAFETY: null pointer short-circuits before any driver/munmap call.
+        unsafe {
+            free_host_alloc(std::ptr::null_mut(), HostAllocKind::Heap);
+            free_host_alloc(std::ptr::null_mut(), HostAllocKind::CudaHostAlloc);
+            free_host_alloc(std::ptr::null_mut(), mmap_kind);
+        }
+    }
+
     fn ref_put_f16(buf: &mut [u8], off: usize, v: f32) {
         let b = half::f16::from_f32(v).to_le_bytes();
         buf[off] = b[0];
@@ -5222,5 +6692,113 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn tiered_scratch_bank_state_invariants_and_bounds() {
+        let mut st = ScratchBankState::new();
+        assert_eq!(st.active_bank(), 0);
+        assert!(!st.is_allocated(0).unwrap());
+        assert!(!st.is_allocated(1).unwrap());
+        assert_eq!(st.staged_eid(0).unwrap(), None);
+        assert_eq!(st.staged_eid(1).unwrap(), None);
+
+        // Out-of-bounds bank indices must fail loudly everywhere.
+        assert!(validate_scratch_bank_idx(SCRATCH_BANKS).is_err());
+        assert!(validate_scratch_bank_idx(99).is_err());
+        assert!(st.is_allocated(2).is_err());
+        assert!(st.mark_allocated(2).is_err());
+        assert!(st.staged_eid(2).is_err());
+        assert!(st.record_stage(2, 0, true).is_err());
+        assert!(st.validate_swap(2, 0, 0, 4).is_err());
+        assert!(st.invalidate(2).is_err());
+
+        // Bank flip alternates cleanly between 0 and 1.
+        assert_eq!(st.flip_bank(), 1);
+        assert_eq!(st.active_bank(), 1);
+        assert_eq!(st.flip_bank(), 0);
+        assert_eq!(st.active_bank(), 0);
+
+        // swap_from_scratch must reject unallocated bank, empty bank, wrong eid, or bad dst_slot.
+        assert!(st.validate_swap(0, 7, 0, 4).is_err());
+        st.mark_allocated(0).unwrap();
+        assert!(st.validate_swap(0, 7, 0, 4).is_err());
+        st.record_stage(0, 7, true).unwrap();
+        assert!(st.is_allocated(0).unwrap());
+        assert!(!st.is_allocated(1).unwrap()); // lazy: bank 1 stays unallocated
+        assert_eq!(st.staged_eid(0).unwrap(), Some(7));
+        assert!(st.h2d_inflight(0).unwrap());
+        assert!(!st.d2d_inflight(0).unwrap());
+        assert!(st.validate_swap(0, 8, 0, 4).is_err()); // wrong eid
+        assert!(st.validate_swap(0, 7, 4, 4).is_err()); // dst_slot out of bounds
+        assert!(st.validate_swap(0, 7, 0, 0).is_err()); // zero-slot pool
+
+        // Valid promotion clears h2d_inflight and marks d2d_inflight while retaining staged_eid.
+        st.validate_swap(0, 7, 3, 4).unwrap();
+        st.record_swap(0, true).unwrap();
+        assert!(!st.h2d_inflight(0).unwrap());
+        assert!(st.d2d_inflight(0).unwrap());
+        assert_eq!(st.staged_eid(0).unwrap(), Some(7));
+
+        // Re-staging on bank 0 resets d2d_inflight and updates staged_eid; invalidate clears state.
+        st.record_stage(0, 11, false).unwrap();
+        assert!(!st.h2d_inflight(0).unwrap());
+        assert!(!st.d2d_inflight(0).unwrap());
+        assert_eq!(st.staged_eid(0).unwrap(), Some(11));
+        st.invalidate(0).unwrap();
+        assert_eq!(st.staged_eid(0).unwrap(), None);
+        assert!(st.is_allocated(0).unwrap());
+    }
+
+    #[test]
+    fn fullduplex_chunking_passes_and_d2h_bounds() {
+        // Chunking avoids tiny calls for <= 2 MiB planes and splits > 2 MiB into 1 MiB pieces.
+        assert!(h2d_chunk_ranges(0).is_empty());
+        assert_eq!(h2d_chunk_ranges(1), vec![(0, 1)]);
+        assert_eq!(h2d_chunk_ranges(H2D_CHUNK_THRESHOLD_BYTES), vec![(0, H2D_CHUNK_THRESHOLD_BYTES)]);
+        assert_eq!(
+            h2d_chunk_ranges(H2D_CHUNK_THRESHOLD_BYTES + 1),
+            vec![(0, H2D_CHUNK_BYTES), (H2D_CHUNK_BYTES, H2D_CHUNK_BYTES), (2 * H2D_CHUNK_BYTES, 1)]
+        );
+        let five_megs_plus = 5 * H2D_CHUNK_BYTES + 7;
+        let chunks = h2d_chunk_ranges(five_megs_plus);
+        assert_eq!(chunks.len(), 6);
+        assert_eq!(chunks.last(), Some(&(5 * H2D_CHUNK_BYTES, 7)));
+        let covered: usize = chunks.iter().map(|&(_, n)| n).sum();
+        assert_eq!(covered, five_megs_plus);
+
+        // 3-pass ordering: all D2Hs first, independent H2Ds second, dependent H2Ds third.
+        let (p1, p2, p3) = partition_fullduplex_passes(&[true, false, false, true, false]);
+        assert_eq!(p1, vec![0, 3]);
+        assert_eq!(p2, vec![1, 2, 4]);
+        assert_eq!(p3, vec![0, 3]);
+
+        // D2H bounds checks reject short host destination, OOB slot, and overflow.
+        assert_eq!(validate_d2h_copy_bounds(0x1000, 0, 0, 0, 0).unwrap(), None);
+        assert_eq!(validate_d2h_copy_bounds(0x1000, 64, 128, 32, 32).unwrap(), Some(0x1040));
+        assert!(validate_d2h_copy_bounds(0x1000, 64, 128, 32, 31).is_err());
+        assert!(validate_d2h_copy_bounds(0x1000, 100, 128, 32, 64).is_err());
+        assert!(validate_d2h_copy_bounds(u64::MAX, 1, 128, 8, 8).is_err());
+        assert!(validate_d2h_copy_bounds(0x1000, usize::MAX, 128, 1, 1).is_err());
+    }
+
+    #[test]
+    fn native_raw_batch_ranges_chunks_correctly() {
+        assert!(native_raw_batch_ranges(0, NATIVE_RAW_BATCH_CAP).is_empty());
+        assert_eq!(native_raw_batch_ranges(1, NATIVE_RAW_BATCH_CAP), vec![(0, 1)]);
+        assert_eq!(native_raw_batch_ranges(8, NATIVE_RAW_BATCH_CAP), vec![(0, 8)]);
+        assert_eq!(native_raw_batch_ranges(9, NATIVE_RAW_BATCH_CAP), vec![(0, 8), (8, 9)]);
+        assert_eq!(native_raw_batch_ranges(17, NATIVE_RAW_BATCH_CAP), vec![(0, 8), (8, 16), (16, 17)]);
+        // Degenerate cap=0 falls back to step=1 instead of looping.
+        assert_eq!(native_raw_batch_ranges(2, 0), vec![(0, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn cpu_fallback_defaults_false_for_doc_consistency() {
+        // Only run default check when neither env var is explicitly set in the caller shell.
+        if std::env::var_os("TLLM_MOE_CPU_FALLBACK").is_none() && std::env::var_os("TLLM_MOE_NO_CPU_FALLBACK").is_none()
+        {
+            assert!(!cpu_fallback_enabled());
+        }
     }
 }

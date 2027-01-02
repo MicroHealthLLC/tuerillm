@@ -50,7 +50,8 @@ All numbers below are live, uncached measurements with coherent output verificat
 | **Ripple-65B `Q4_K_M`** | `TP2` / `DP2×TP2` | **26.6–27.0** (`67.7%`) | **108.4** / **111.1** | **356.7** / **521.3** |
 | **Dory2 4B `NVFP4`** (`K=4`) | `TP1` | **82.0** (`64.0%`) | **176.7** | **676.9** |
 | **Nemotron Cascade-3 `Q4_K_S`** | `EP2` | **225.7** (`60.0%`) | **480.3** | **1,478.0** *(1,513.6 w/ DFlash2)* |
-| **Qwen4-35B-A3B `Q3_K`** | `TP1 + DFlash2` | **193.9** code (`73.4%`†) / **103.6** synth | **238.9** | **472.6** |
+| **Nemotron Cascade-3 `Q4_K_S`** | `EP2 + DFlash2` (`K=3` / `K=5`) | **247.2** code / **197.7** synth (`65.7%`†) | — | — |
+| **Qwen4-35B-A3B `Q3_K`** | `TP1 + DFlash2` (draft+verify graph) | **153.2–193.9** code / **141.9** synth (`73.4%`†) | **238.9** | **472.6** |
 | **Qwen4-35B-A3B `Q3_K`** | `DP2` (no spec) | **107.6** (`40.8%`) | **279.8** | **811.8** |
 | **NemoChonk 95B `IQ2_XXS`** | `EP2 + MTP` | **175.9** (`73.5%`†) | **458.5** | **975.6** |
 | **NemoChonk 95B `IQ2_XXS`** | `EP4 + MTP` | **207.6** | **472.1** | **1,144.3** |
@@ -58,10 +59,20 @@ All numbers below are live, uncached measurements with coherent output verificat
 | **Ling-3.2-air `IQ2_XXS`** | `EP4` | **89.4** (`33.4%`) | **229.3** | **626.8** |
 | **Inkling2 Mini `Q4_K_M`** | `TP1` | **76.4** | **198.0** | **570.7** |
 | **Hy4.1-Flash `IQ2_XXS`** | `EP4` (CUDA graph) | **40.0** (`34.9%`) | **99.4** | **244.5** |
-| **Ling-3.3-Flash `IQ1_M`** | Tiered `4×` | **17.6** | **24.4** | **61.8** |
-| **MiniMax-M3.1-Flash `IQ1_M`** | Tiered `4×` | **9.2** | **7.5** | **8.2** |
-| **DeepSeek-V4.1-Flash `IQ1_S`** | Tiered `4×` | **8.6** | **13.2** | **24.0** |
-| **GLM-5.3-Flash `Q2_K_S`** | Tiered `4×` | **7.9** | **20.4** | **43.0** |
+| **Ling-3.3-Flash `IQ1_M`** | Tiered `4×` *(warm / cold)* | **17.6** / 7.4 | **24.4** / 15.3 | **61.8** / 28.6 |
+| **MiniMax-M3.1-Flash `IQ1_M`** | Tiered `4×` (native PCIe) | **9.2** | **11.5** *(+53%)* | **19.4** *(2.37×)* |
+| **DeepSeek-V4.1-Flash `IQ1_S`** | Tiered `4×` (native PCIe) | **8.6** | **16.9** *(+28%)* | **38.8** *(+62%)* |
+| **GLM-5.3-Flash `Q2_K_S`** | Tiered `4×` | **7.9** | **20.4** | **39.5–43.0** |
+
+#### Apples-to-Apples vs `llama-bench` CUDA (Identical A5000 GPUs & GGUFs)
+
+| Model & Quant | GPUs | `llama-bench` CUDA | TueriLLM (`B=1`) | Speedup |
+|---|---|---:|---:|---:|
+| **Ripple-65B `Q4_K_M`** | `2× A5000` | `16.82 tok/s` | **26.6–27.0** *(90.6 on 4×+DF2)* | **1.61× faster** |
+| **Qwen4-35B `Q3_K`** | `1× A5000` | `89.34 tok/s` | **141.9** synth / **153.2–193.9** code | **1.59×–2.17× faster** |
+| **Cascade-3 `Q4_K_S`** | `2× A5000` | `187.81 tok/s` | **225.7** *(247.2 w/ DF2 `K=5`)* | **1.20×–1.32× faster** |
+| **Gemma 4 E4B `Q8_0`** | `1× A5000` | `100.95 tok/s` | **95.4** *(142.7 JSON ngram)* | `94.5%` / **1.41×** |
+| **Gemma 4 E4B `Q4_K_M`** | `1× A5000` | `135.97 tok/s` | **125.0** | `91.9%` |
 
 *†With lossless speculative decoding (`DFlash2` / `MTP`). `Gemma 4 E4B Q8_0` with `--speculative ngram` hits **142.7 tok/s** (`138.7%` BW) on repetitive JSON and **99.8 tok/s** on code. \*For `Gemma 4 E4B Q4_K_M`: `49.2%` against `3.024 GB` active bytes/tok (`253.9 tok/s` ceiling), `74.6%` against the full `4.57 GB` GPU weight ceiling (`167.5 tok/s`). `Muse Glimmer 1.5`, `NemoChonk 422B`, `Inkling2 Small`, and `Agnes-3.1-Pro` A5000 numbers pending free nodes.*
 

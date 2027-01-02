@@ -430,6 +430,7 @@ impl W4Weight {
     }
 }
 
+#[derive(Clone)]
 struct FamilyFns {
     m16: CudaFunction,
     m16_at: CudaFunction,
@@ -475,6 +476,7 @@ fn alloc_zeros_retrying(
 }
 
 /// Loaded `TLLM-W4` Marlin + repack kernel bundle for one CUDA context.
+#[derive(Clone)]
 pub struct W4MarlinKernels {
     fams: [FamilyFns; 7],
     iq2_g16: FamilyFns,
@@ -841,6 +843,116 @@ impl W4MarlinKernels {
         }
     }
 
+    /// Return `(kind, b0, b1, b2)` plane byte sizes for the `TLLM-INT8` representation of
+    /// `(ty, n_in, n_out)`. Single source of truth matching [`Self::repack_i8tc`] and
+    /// [`Self::repack_i8tc_into`].
+    pub fn i8tc_plane_bytes(ty: GgmlType, n_in: usize, n_out: usize) -> Result<(I8tcKind, usize, usize, usize)> {
+        if !Self::supports_i8tc(ty, n_in) {
+            bail!("tllm_i8tc repack: unsupported ({ty:?}, n_in={n_in})");
+        }
+        let n_pad = n_out.div_ceil(64) * 64;
+        let (kg, sb, nb) = (n_in / 32, n_in / 256, n_pad / 64);
+        let spec = match ty {
+            GgmlType::Q8_0 => (I8tcKind::Q8_0, kg * nb * 128 * 16, kg * nb * 8 * 16, 0),
+            GgmlType::Q4K => (I8tcKind::Q4K, kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+            GgmlType::IQ3S => (I8tcKind::Iq3S, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ3XXS => (I8tcKind::Iq3Xxs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ4XS => (I8tcKind::Iq4Xs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ2XXS => (I8tcKind::Iq2XxsQ4, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ2XS => (I8tcKind::Iq2Q4, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ2S => (I8tcKind::Iq2Q4, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::Q2K => (I8tcKind::Q2K, kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
+            GgmlType::Q3K => (I8tcKind::Q3K, kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16),
+            GgmlType::IQ1S => (I8tcKind::Iq1S, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::IQ1M => (I8tcKind::Iq1M, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16),
+            GgmlType::Q2_0 => (I8tcKind::Q2_0, kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
+            GgmlType::NVFP4 => (I8tcKind::Nvfp4, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+            GgmlType::Q5_0 => (I8tcKind::Q5_0, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, 0),
+            GgmlType::Q5_1 => (I8tcKind::Q5_1, kg * nb * (64 * 16 + 32 * 8), kg * nb * 16 * 16, 0),
+            GgmlType::Q1_0 => (I8tcKind::Q1_0, kg * nb * 32 * 8, (kg / 4) * nb * 8 * 16, 0),
+            GgmlType::Q5K => (I8tcKind::Q5K, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, sb * nb * 16 * 16),
+            GgmlType::Q6K => (I8tcKind::Q6K, kg * nb * (64 * 16 + 32 * 16), kg * nb * 8 * 16, sb * nb * 8 * 16),
+            GgmlType::Q4_0 => (I8tcKind::Q4_0, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+            GgmlType::IQ4NL => (I8tcKind::Iq4Nl, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
+            GgmlType::MXFP4 => (I8tcKind::Mxfp4, kg * nb * 64 * 16, kg * nb * 8 * 8, 0),
+            other => bail!("tllm_i8tc repack: unsupported {other:?}"),
+        };
+        Ok(spec)
+    }
+
+    fn i8tc_repack_fn(&self, src_ty: GgmlType) -> Result<&CudaFunction> {
+        let f = match src_ty {
+            GgmlType::Q8_0 => &self.i8_rep_q8,
+            GgmlType::Q4K => &self.i8_rep_q4k,
+            GgmlType::IQ3S => &self.i8_rep_iq3s,
+            GgmlType::IQ3XXS => &self.i8_rep_iq3xxs,
+            GgmlType::IQ4XS => &self.i8_rep_iq4xs,
+            GgmlType::IQ2XXS => &self.i8_rep_iq2xxs,
+            GgmlType::IQ2XS => &self.i8_rep_iq2xs,
+            GgmlType::IQ2S => &self.i8_rep_iq2s,
+            GgmlType::Q2K => &self.i8_rep_q2k,
+            GgmlType::Q3K => &self.i8_rep_q3k,
+            GgmlType::IQ1S => &self.i8_rep_iq1s,
+            GgmlType::IQ1M => &self.i8_rep_iq1m,
+            GgmlType::Q2_0 => &self.i8_rep_q2_0,
+            GgmlType::NVFP4 => &self.i8_rep_nvfp4,
+            GgmlType::Q5_0 => &self.i8_rep_q5_0,
+            GgmlType::Q5_1 => &self.i8_rep_q5_1,
+            GgmlType::Q1_0 => &self.i8_rep_q1_0,
+            GgmlType::Q5K => &self.i8_rep_q5k,
+            GgmlType::Q6K => &self.i8_rep_q6k,
+            GgmlType::Q4_0 => &self.i8_rep_q4_0,
+            GgmlType::IQ4NL => &self.i8_rep_iq4nl,
+            GgmlType::MXFP4 => &self.i8_rep_mxfp4,
+            other => bail!("tllm_i8tc repack: unsupported {other:?}"),
+        };
+        Ok(f)
+    }
+
+    /// Directly repack raw GGUF weight `[n_out, n_in]` into caller-supplied device plane pointers
+    /// (`dst_p0`, `dst_p1`, optional `dst_p2`) on stream `s` with zero allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_i8tc_into(
+        &self,
+        s: &Arc<CudaStream>,
+        src: &CudaSlice<u8>,
+        dst_p0: u64,
+        dst_p1: u64,
+        dst_p2: Option<u64>,
+        src_ty: GgmlType,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<I8tcKind> {
+        let (kind, b0, b1, b2) = Self::i8tc_plane_bytes(src_ty, n_in, n_out)?;
+        let raw_bytes = src_ty.bytes_for((n_in * n_out) as u64);
+        if src.len() < raw_bytes {
+            bail!("tllm_i8tc repack_into: src len {} < raw_bytes {raw_bytes}", src.len());
+        }
+        if (b0 > 0 && dst_p0 == 0) || (b1 > 0 && dst_p1 == 0) {
+            bail!("tllm_i8tc repack_into: {src_ty:?} requires non-null dst_p0/dst_p1");
+        }
+        let d2_val = dst_p2.unwrap_or(0);
+        if b2 > 0 && d2_val == 0 {
+            bail!("tllm_i8tc repack_into: {src_ty:?} requires non-null dst_p2");
+        }
+        let f = self.i8tc_repack_fn(src_ty)?;
+        let n_pad = n_out.div_ceil(64) * 64;
+        let (kg, nb) = (n_in / 32, n_pad / 64);
+        let total_g = (kg * nb) as u32;
+        let cfg =
+            LaunchConfig { grid_dim: (total_g.div_ceil(4).max(1), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let (k_i, nr_i, np_i) = (n_in as i32, n_out as i32, n_pad as i32);
+        let mut lb = s.launch_builder(f);
+        lb.arg(&dst_p0).arg(&dst_p1);
+        if b2 > 0 {
+            lb.arg(&d2_val);
+        }
+        lb.arg(src).arg(&k_i).arg(&nr_i).arg(&np_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(kind)
+    }
+
     /// Directly repack raw GGUF weight `[n_out, n_in]` into canonical `TLLM-INT8`.
     pub fn repack_i8tc(
         &self,
@@ -850,60 +962,10 @@ impl W4MarlinKernels {
         n_in: usize,
         n_out: usize,
     ) -> Result<I8tcWeight> {
-        if !Self::supports_i8tc(src_ty, n_in) {
-            bail!("tllm_i8tc repack: unsupported ({src_ty:?}, n_in={n_in})");
-        }
+        let (kind, b0, b1, b2) = Self::i8tc_plane_bytes(src_ty, n_in, n_out)?;
+        let f = self.i8tc_repack_fn(src_ty)?;
         let n_pad = n_out.div_ceil(64) * 64;
-        let (kg, sb, nb) = (n_in / 32, n_in / 256, n_pad / 64);
-        let (kind, f, b0, b1, b2) = match src_ty {
-            GgmlType::Q8_0 => (I8tcKind::Q8_0, &self.i8_rep_q8, kg * nb * 128 * 16, kg * nb * 8 * 16, 0),
-            GgmlType::Q4K => (I8tcKind::Q4K, &self.i8_rep_q4k, kg * nb * 64 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
-            GgmlType::IQ3S => (I8tcKind::Iq3S, &self.i8_rep_iq3s, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16),
-            GgmlType::IQ3XXS => {
-                (I8tcKind::Iq3Xxs, &self.i8_rep_iq3xxs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::IQ4XS => {
-                (I8tcKind::Iq4Xs, &self.i8_rep_iq4xs, kg * nb * 64 * 16, kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::IQ2XXS => (
-                I8tcKind::Iq2XxsQ4,
-                &self.i8_rep_iq2xxs,
-                kg * nb * (32 * 16 + 32 * 8),
-                kg * nb * 8 * 8,
-                sb * nb * 8 * 16,
-            ),
-            GgmlType::IQ2XS => {
-                (I8tcKind::Iq2Q4, &self.i8_rep_iq2xs, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::IQ2S => {
-                (I8tcKind::Iq2Q4, &self.i8_rep_iq2s, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::Q2K => (I8tcKind::Q2K, &self.i8_rep_q2k, kg * nb * 32 * 16, kg * nb * 8 * 16, sb * nb * 16 * 16),
-            GgmlType::Q3K => {
-                (I8tcKind::Q3K, &self.i8_rep_q3k, kg * nb * 32 * 16, kg * nb * 32 * 8, (kg + sb) * nb * 8 * 16)
-            }
-            GgmlType::IQ1S => {
-                (I8tcKind::Iq1S, &self.i8_rep_iq1s, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::IQ1M => {
-                (I8tcKind::Iq1M, &self.i8_rep_iq1m, kg * nb * (32 * 16 + 32 * 8), kg * nb * 8 * 8, sb * nb * 8 * 16)
-            }
-            GgmlType::Q2_0 => (I8tcKind::Q2_0, &self.i8_rep_q2_0, kg * nb * 32 * 16, (kg / 2) * nb * 8 * 16, 0),
-            GgmlType::NVFP4 => (I8tcKind::Nvfp4, &self.i8_rep_nvfp4, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
-            GgmlType::Q5_0 => (I8tcKind::Q5_0, &self.i8_rep_q5_0, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, 0),
-            GgmlType::Q5_1 => (I8tcKind::Q5_1, &self.i8_rep_q5_1, kg * nb * (64 * 16 + 32 * 8), kg * nb * 16 * 16, 0),
-            GgmlType::Q1_0 => (I8tcKind::Q1_0, &self.i8_rep_q1_0, kg * nb * 32 * 8, (kg / 4) * nb * 8 * 16, 0),
-            GgmlType::Q5K => {
-                (I8tcKind::Q5K, &self.i8_rep_q5k, kg * nb * (64 * 16 + 32 * 8), kg * nb * 8 * 16, sb * nb * 16 * 16)
-            }
-            GgmlType::Q6K => {
-                (I8tcKind::Q6K, &self.i8_rep_q6k, kg * nb * (64 * 16 + 32 * 16), kg * nb * 8 * 16, sb * nb * 8 * 16)
-            }
-            GgmlType::Q4_0 => (I8tcKind::Q4_0, &self.i8_rep_q4_0, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
-            GgmlType::IQ4NL => (I8tcKind::Iq4Nl, &self.i8_rep_iq4nl, kg * nb * 64 * 16, kg * nb * 8 * 16, 0),
-            GgmlType::MXFP4 => (I8tcKind::Mxfp4, &self.i8_rep_mxfp4, kg * nb * 64 * 16, kg * nb * 8 * 8, 0),
-            other => bail!("tllm_i8tc repack: unsupported {other:?}"),
-        };
+        let (kg, nb) = (n_in / 32, n_pad / 64);
         let mut p0 = alloc_zeros_retrying(s, b0, "tllm_i8tc", src_ty, n_in, n_out)?;
         let mut p1 = s.alloc_zeros::<u8>(b1)?;
         let mut p2 = (b2 > 0).then(|| s.alloc_zeros::<u8>(b2)).transpose()?;
@@ -1870,6 +1932,63 @@ impl Fp8Kernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i8tc_plane_bytes_matches_i8tc_bytes_and_native_ratios() {
+        let all_moe = [
+            (GgmlType::Q8_0, I8tcKind::Q8_0),
+            (GgmlType::Q4K, I8tcKind::Q4K),
+            (GgmlType::IQ3S, I8tcKind::Iq3S),
+            (GgmlType::IQ3XXS, I8tcKind::Iq3Xxs),
+            (GgmlType::IQ4XS, I8tcKind::Iq4Xs),
+            (GgmlType::IQ2XXS, I8tcKind::Iq2XxsQ4),
+            (GgmlType::IQ2XS, I8tcKind::Iq2Q4),
+            (GgmlType::IQ2S, I8tcKind::Iq2Q4),
+            (GgmlType::Q2K, I8tcKind::Q2K),
+            (GgmlType::Q3K, I8tcKind::Q3K),
+            (GgmlType::IQ1S, I8tcKind::Iq1S),
+            (GgmlType::IQ1M, I8tcKind::Iq1M),
+            (GgmlType::Q2_0, I8tcKind::Q2_0),
+            (GgmlType::NVFP4, I8tcKind::Nvfp4),
+            (GgmlType::Q5_0, I8tcKind::Q5_0),
+            (GgmlType::Q1_0, I8tcKind::Q1_0),
+            (GgmlType::Q5K, I8tcKind::Q5K),
+            (GgmlType::Q6K, I8tcKind::Q6K),
+            (GgmlType::Q4_0, I8tcKind::Q4_0),
+            (GgmlType::IQ4NL, I8tcKind::Iq4Nl),
+            (GgmlType::MXFP4, I8tcKind::Mxfp4),
+        ];
+        let (n_in, n_out) = (2048usize, 1024usize);
+        for (ty, expected_kind) in all_moe {
+            let (kind, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(ty, n_in, n_out).unwrap();
+            assert_eq!(kind, expected_kind, "kind mismatch for {ty:?}");
+            let total = b0 + b1 + b2;
+            assert_eq!(total, W4MarlinKernels::i8tc_bytes(ty, n_in, n_out), "byte sum mismatch for {ty:?}");
+            assert!(b0 > 0 && b1 > 0, "empty p0/p1 for {ty:?}");
+        }
+        // Non-multiple-of-64 n_out pads identically.
+        let (_, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(GgmlType::IQ1S, 256, 37).unwrap();
+        assert_eq!(b0 + b1 + b2, W4MarlinKernels::i8tc_bytes(GgmlType::IQ1S, 256, 37));
+
+        // Low-quant IQ1/IQ2 formats are strictly smaller native than repacked TLLM-INT8 (3.3125 bpw).
+        for (ty, expected_ratio) in [
+            (GgmlType::IQ1S, 2.120f64),   // 50 B / 256 elems = 1.5625 bpw
+            (GgmlType::IQ1M, 1.893f64),   // 56 B / 256 elems = 1.7500 bpw
+            (GgmlType::IQ2XXS, 1.606f64), // 66 B / 256 elems = 2.0625 bpw
+            (GgmlType::IQ2XS, 1.432f64),  // 74 B / 256 elems = 2.3125 bpw
+            (GgmlType::IQ2S, 1.293f64),   // 82 B / 256 elems = 2.5625 bpw
+        ] {
+            let (_, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(ty, n_in, n_out).unwrap();
+            let raw_bytes = ty.bytes_for((n_in * n_out) as u64);
+            let i8_bytes = b0 + b1 + b2;
+            assert!(raw_bytes < i8_bytes, "expected raw < i8tc for {ty:?}: {raw_bytes} vs {i8_bytes}");
+            let ratio = i8_bytes as f64 / raw_bytes as f64;
+            assert!(
+                (ratio - expected_ratio).abs() < 0.02,
+                "unexpected native->i8tc ratio for {ty:?}: {ratio:.3} vs {expected_ratio:.3}"
+            );
+        }
+    }
 
     #[test]
     fn i8sb_bytes_exceed_raw_superblocks() {

@@ -613,7 +613,7 @@ fn load_tiered_i8_matrix(
     g: &Gguf,
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
-    w4k: &W4MarlinKernels,
+    w4k: &Arc<W4MarlinKernels>,
     name: &str,
     lo: usize,
     hi: usize,
@@ -635,6 +635,38 @@ fn load_tiered_i8_matrix(
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
     let n_local = hi - lo;
+    if matches!(t.ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S) {
+        let (_kind, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
+        let i8_per = b0 + b1 + b2;
+        if per < i8_per {
+            let mut raw_host = PinnedPlane::zeros(n_local * per);
+            raw_host.slice_mut(0, n_local * per).copy_from_slice(&raw[lo * per..hi * per]);
+            let h2d = ctx.new_stream()?;
+            let mat = UnifiedI8Matrix::from_tiered_native_pinned_sharded(
+                s,
+                h2d,
+                Arc::clone(w4k),
+                t.ty,
+                n_in,
+                n_out,
+                n_exp,
+                lo,
+                hi,
+                n_slots,
+                raw_host,
+            )?;
+            tracing::debug!(
+                tensor = name,
+                ty = ?t.ty,
+                native_mib = format_args!("{:.1}", (n_local * per) as f64 / (1u64 << 20) as f64),
+                i8tc_mib = format_args!("{:.1}", (n_local * i8_per) as f64 / (1u64 << 20) as f64),
+                ratio = format_args!("{:.2}x", i8_per as f64 / per as f64),
+                "minimax-m3: native-bytes H2D + on-GPU repack enabled"
+            );
+            return Ok((mat, t.ty));
+        }
+    }
+
     let mut kind = I8tcKind::Q8_0;
     let mut b0 = 0usize;
     let mut b1 = 0usize;
@@ -911,20 +943,28 @@ fn order_active_eids_for_fetch(
     if active_eids.is_empty() {
         return Vec::new();
     }
+    const PREV_FLAG: usize = 1 << (usize::BITS - 1);
+    for &eid in prev_step_eids {
+        if let Some(slot) = token_counts.get_mut(eid) {
+            *slot |= PREV_FLAG;
+        }
+    }
     let mut unique = Vec::with_capacity(active_eids.len());
     for &eid in active_eids {
-        let Some(cnt) = token_counts.get_mut(eid) else {
+        let Some(entry) = token_counts.get_mut(eid) else {
             continue;
         };
-        if *cnt == 0 {
+        if (*entry & !PREV_FLAG) == 0 {
             unique.push(eid);
         }
-        *cnt += 1;
+        *entry += 1;
     }
     let mut ordered = Vec::with_capacity(unique.len());
     let mut cold_misses = Vec::with_capacity(unique.len());
     for &eid in &unique {
-        let token_count = token_counts[eid];
+        let entry = token_counts[eid];
+        let token_count = entry & !PREV_FLAG;
+        let promotes_permanent = (entry & PREV_FLAG) != 0;
         token_counts[eid] = 0;
         if is_resident(eid) {
             ordered.push(eid);
@@ -932,9 +972,14 @@ fn order_active_eids_for_fetch(
             cold_misses.push(MissFetchCandidate {
                 eid,
                 token_count,
-                promotes_permanent: prev_step_eids.contains(&eid),
+                promotes_permanent,
                 blob_bytes: expert_blob_bytes,
             });
+        }
+    }
+    for &eid in prev_step_eids {
+        if let Some(slot) = token_counts.get_mut(eid) {
+            *slot = 0;
         }
     }
     order_misses_for_fetch(&mut cold_misses);
@@ -1772,6 +1817,8 @@ impl MiniMaxM3Backend {
                     };
                 let t0_exp = std::time::Instant::now();
                 let mut tiered_logged = false;
+                let mut native_logged = false;
+                let w4k_arc = canon.as_ref().map(|c| Arc::new(c.k.clone()));
                 for il in 0..cfg_ref.n_layers {
                     if !cfg_ref.is_moe(il) {
                         continue;
@@ -1846,11 +1893,12 @@ impl MiniMaxM3Backend {
                                     "minimax-m3: using UnifiedMoeLayer::Tiered (sharded pinned host RAM + VRAM slots)"
                                 );
                             }
+                            let w4k_shared = w4k_arc.as_ref().context("missing W4MarlinKernels for tiered MoE")?;
                             let (u_gate, gate_ty) = load_tiered_i8_matrix(
                                 g_ref,
                                 s.context(),
                                 &s,
-                                &can.k,
+                                w4k_shared,
                                 &g_name,
                                 e_lo,
                                 e_hi,
@@ -1861,7 +1909,7 @@ impl MiniMaxM3Backend {
                                 g_ref,
                                 s.context(),
                                 &s,
-                                &can.k,
+                                w4k_shared,
                                 &u_name,
                                 e_lo,
                                 e_hi,
@@ -1872,19 +1920,33 @@ impl MiniMaxM3Backend {
                                 g_ref,
                                 s.context(),
                                 &s,
-                                &can.k,
+                                w4k_shared,
                                 &d_name,
                                 e_lo,
                                 e_hi,
                                 n_slots,
                                 tmp,
                             )?;
+                            let transfer_bytes = u_gate.host_transfer_bytes()
+                                + u_up.host_transfer_bytes()
+                                + u_down.host_transfer_bytes();
+                            if !native_logged && transfer_bytes < slot_bytes as usize {
+                                native_logged = true;
+                                tracing::info!(
+                                    rank = gi,
+                                    first_layer = il,
+                                    native_mib = format_args!("{:.2}", transfer_bytes as f64 / (1u64 << 20) as f64),
+                                    i8tc_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                    ratio = format_args!("{:.2}x", slot_bytes as f64 / transfer_bytes.max(1) as f64),
+                                    "minimax-m3: Wave 7F native-bytes PCIe H2D + on-GPU repack enabled"
+                                );
+                            }
                             let tracker = SlotTracker::new(cfg_ref.n_experts, n_slots, TieredSlotPolicy::default());
                             let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
                             n_tiered += 1;
                             MoeExperts::Tiered {
                                 layer: Box::new(RefCell::new(um)),
-                                expert_blob_bytes: slot_bytes as usize,
+                                expert_blob_bytes: transfer_bytes,
                                 gate_ty,
                                 up_ty,
                                 down_ty,
@@ -2972,7 +3034,7 @@ impl RankCtx<'_> {
                         has_cpu_fb: bool|
          -> Result<()> {
             let filter_gpu_pairs = !*first_wave || !plan.deferred_wave.is_empty() || has_cpu_fb;
-            let sync_after_wave = !*first_wave || !plan.deferred_wave.is_empty();
+            let sync_after_wave = !plan.deferred_wave.is_empty();
             *first_wave = false;
             let i8_tiles = sc.i8_tiles.as_mut().context("minimax-m3: missing i8_tiles scratch")?;
             let i8_up = sc.i8_up.as_mut().context("minimax-m3: missing i8_up scratch")?;

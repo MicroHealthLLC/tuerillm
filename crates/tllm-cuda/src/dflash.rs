@@ -653,10 +653,63 @@ enum DflashGraphSlot {
     Disabled,
 }
 
+struct DflashEvent(cu::CUevent);
+// SAFETY: `CUevent` handles are safe to move to the single thread driving `Dflash2Draft` and
+// destroy while the owning `CudaContext` is still alive.
+unsafe impl Send for DflashEvent {}
+
+impl DflashEvent {
+    fn new_disable_timing(ctx: &Arc<CudaContext>) -> Result<Self> {
+        ctx.bind_to_thread()?;
+        let mut ev: cu::CUevent = core::ptr::null_mut();
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for reusable DFlash graph sync event
+        let res = unsafe { cu::cuEventCreate(&mut ev, cu::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING as u32) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash: cuEventCreate(CU_EVENT_DISABLE_TIMING) failed: {res:?}");
+        }
+        Ok(Self(ev))
+    }
+
+    #[inline]
+    fn record(&self, stream: &CudaStream) -> Result<()> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for reusable DFlash graph sync event
+        let res = unsafe { cu::cuEventRecord(self.0, stream.cu_stream()) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash: cuEventRecord failed: {res:?}");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn wait_on(&self, stream: &CudaStream) -> Result<()> {
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for reusable DFlash graph sync event
+        let res = unsafe { cu::cuStreamWaitEvent(stream.cu_stream(), self.0, 0) };
+        if res != cu::CUresult::CUDA_SUCCESS {
+            bail!("dflash: cuStreamWaitEvent failed: {res:?}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DflashEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for reusable DFlash graph sync event
+            unsafe {
+                let _ = cu::cuEventDestroy_v2(self.0);
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
 struct Dflash2Graph {
     k: Kernels,
-    s: Arc<CudaStream>,
+    // Drop graphs and events before `s` (which keeps the owning `CudaContext` alive).
     graphs: std::collections::HashMap<(usize, u64), DflashGraphSlot>,
+    ev_in: DflashEvent,
+    ev_out: DflashEvent,
+    s: Arc<CudaStream>,
 }
 
 fn dflash_graph_enabled() -> bool {
@@ -1019,8 +1072,9 @@ impl Dflash2Draft {
     }
 
     /// Load a DFlash2 draft GGUF onto `stream` with explicit graph-capture opt-in.
-    /// Callers whose `ctx` uses `disable_event_tracking()` should pass `allow_graph = false`
-    /// so `Dflash2Draft` never creates a second stream or calls `stream.join(...)`.
+    /// Safe on contexts with `disable_event_tracking()` enabled: [`Dflash2Graph`] synchronizes
+    /// across streams with explicit reusable `CU_EVENT_DISABLE_TIMING` `CUevent`s instead of
+    /// `cudarc`'s `stream.join(...)`. Respects `TLLM_DFLASH_GRAPH=0`.
     pub fn load_with_opts(
         path: impl AsRef<std::path::Path>,
         ctx: &Arc<CudaContext>,
@@ -1127,7 +1181,9 @@ impl Dflash2Draft {
             let cs = ctx.new_stream()?;
             let mut ck = Kernels::load(ctx)?;
             ck.set_stream(cs.clone());
-            Some(Dflash2Graph { k: ck, s: cs, graphs: std::collections::HashMap::new() })
+            let ev_in = DflashEvent::new_disable_timing(ctx)?;
+            let ev_out = DflashEvent::new_disable_timing(ctx)?;
+            Some(Dflash2Graph { k: ck, graphs: std::collections::HashMap::new(), ev_in, ev_out, s: cs })
         } else {
             None
         };
@@ -2030,9 +2086,11 @@ impl Dflash2Draft {
             match slot {
                 Some(DflashGraphSlot::Captured(sg)) => {
                     let res = (|| -> Result<()> {
-                        cg.s.join(&s)?;
+                        cg.ev_in.record(&s)?;
+                        cg.ev_in.wait_on(&cg.s)?;
                         sg.0.launch()?;
-                        s.join(&cg.s)?;
+                        cg.ev_out.record(&cg.s)?;
+                        cg.ev_out.wait_on(&s)?;
                         Ok(())
                     })();
                     cg.graphs.insert(gkey, DflashGraphSlot::Captured(sg));
@@ -2044,33 +2102,41 @@ impl Dflash2Draft {
                 }
                 Some(DflashGraphSlot::Warmed) => {
                     steady = false;
-                    let join_res = cg.s.join(&s);
-                    if join_res.is_ok() {
-                        if cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).is_ok() {
-                            let r = run_forward(&cg.k, ws);
-                            let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
-                            match (r, g) {
-                                (Ok(()), Ok(Some(g))) => {
-                                    let launch_res = g.launch().and_then(|()| s.join(&cg.s));
-                                    cg.graphs.insert(gkey, DflashGraphSlot::Captured(SendDflashGraph(g)));
-                                    if let Err(e) = launch_res {
-                                        graph_err = Some(e.into());
-                                    } else {
-                                        ran_graph = true;
-                                    }
-                                }
-                                (r, g) => {
-                                    tracing::warn!(
-                                        blk,
-                                        forward = ?r.err(),
-                                        capture = ?g.err(),
-                                        "DFlash2 draft graph capture failed; bucket disabled"
-                                    );
-                                    cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                    let sync_in = cg.ev_in.record(&s).and_then(|()| cg.ev_in.wait_on(&cg.s));
+                    if let Err(e) = sync_in {
+                        tracing::warn!(
+                            blk,
+                            err = ?e,
+                            "DFlash2 draft graph ev_in sync failed; bucket disabled"
+                        );
+                        cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                    } else if cg.s.begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).is_ok() {
+                        let r = run_forward(&cg.k, ws);
+                        let g = cg.s.end_capture(cu::CUgraphInstantiate_flags(0));
+                        match (r, g) {
+                            (Ok(()), Ok(Some(g))) => {
+                                let launch_res = (|| -> Result<()> {
+                                    g.launch()?;
+                                    cg.ev_out.record(&cg.s)?;
+                                    cg.ev_out.wait_on(&s)?;
+                                    Ok(())
+                                })();
+                                cg.graphs.insert(gkey, DflashGraphSlot::Captured(SendDflashGraph(g)));
+                                if let Err(e) = launch_res {
+                                    graph_err = Some(e);
+                                } else {
+                                    ran_graph = true;
                                 }
                             }
-                        } else {
-                            cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                            (r, g) => {
+                                tracing::warn!(
+                                    blk,
+                                    forward = ?r.err(),
+                                    capture = ?g.err(),
+                                    "DFlash2 draft graph capture failed; bucket disabled"
+                                );
+                                cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
+                            }
                         }
                     } else {
                         cg.graphs.insert(gkey, DflashGraphSlot::Disabled);
