@@ -863,11 +863,13 @@ impl SpecK {
 /// Maximum TP ranks whose candidate lists [`Dflash2Draft`] can merge on device.
 pub const DEV_WALK_MAX_LISTS: usize = 8;
 
-/// Cached `k_write_ptrs`/`v_write_ptrs` identity so repeat drafts skip 10 `cuMemcpyHtoDAsync` uploads.
+/// Cached `k_write_ptrs`/`v_write_ptrs` (and, on the non-`dflash_attn` path, `kptrs`/`vptrs`)
+/// identity so repeat drafts skip redundant `cuMemcpyHtoDAsync` uploads.
 struct CachedKvPtrs {
     seq: tllm_core::kv::SeqId,
     blk: usize,
     ptrs: Vec<(u64, u64)>,
+    read_starts: Option<Vec<usize>>,
 }
 
 /// Persistent GPU scratch + pinned host arena for [`Dflash2Draft`], eliminating all ~29
@@ -1154,7 +1156,7 @@ impl Dflash2Draft {
         }
         let enc_output_norm = f32t("enc.output_norm.weight")?;
         let output_norm = f32t("output_norm.weight")?;
-        let sel_hidden = qw("selector_hidden.weight")?;
+        let mut sel_hidden = qw("selector_hidden.weight")?;
         let sel_prev = qw("selector_predecessor.weight")?;
         let sel_next = qw("selector_successor.weight")?;
         if sel_prev.n_in != sel_hidden.n_out || sel_next.n_in != sel_hidden.n_out {
@@ -1252,6 +1254,9 @@ impl Dflash2Draft {
                     if bw.ffn_conv_proj.repack_to_w4(w4k, &s)? {
                         n_rep += 1;
                     }
+                }
+                if sel_hidden.repack_to_w4(w4k, &s)? {
+                    n_rep += 1;
                 }
                 s.synchronize()?;
                 if n_rep > 0 {
@@ -1667,7 +1672,7 @@ impl Dflash2Draft {
                     ws.pinned.upload_async(&s, &kw[..blk], &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
                     ws.pinned.upload_async(&s, &vw[..blk], &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
                 }
-                ws.cached_kv_ptrs = Some(CachedKvPtrs { seq, blk, ptrs });
+                ws.cached_kv_ptrs = Some(CachedKvPtrs { seq, blk, ptrs, read_starts: None });
             }
         } else {
             let pos_h: Vec<u32> = starts
@@ -1680,20 +1685,46 @@ impl Dflash2Draft {
                 .collect();
             ws.pinned.upload_async(&s, &pos_h, &mut ws.pos.slice_mut(0..blk))?;
             let ctx = self.ctxs.get(&seq).expect("checked");
-            for il in 0..self.blocks.len() {
-                let base = |b: &CudaSlice<f32>| {
-                    let (p, _g) = b.device_ptr(&s);
-                    p
-                };
-                let (kp, vp) = (base(&ctx.k[il]), base(&ctx.v[il]));
-                let kv: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
-                let vv: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
-                let kw = vec![kp; blk];
-                let vw = vec![vp; blk];
-                ws.pinned.upload_async(&s, &kv, &mut ws.kptrs[il].slice_mut(0..blk))?;
-                ws.pinned.upload_async(&s, &vv, &mut ws.vptrs[il].slice_mut(0..blk))?;
-                ws.pinned.upload_async(&s, &kw, &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
-                ws.pinned.upload_async(&s, &vw, &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
+            let nb = self.blocks.len();
+            let mut write_same =
+                ws.cached_kv_ptrs.as_ref().is_some_and(|c| c.seq == seq && c.blk == blk && c.ptrs.len() == nb);
+            if write_same {
+                let cp = &ws.cached_kv_ptrs.as_ref().unwrap().ptrs;
+                for il in 0..nb {
+                    let (kp, _gk) = ctx.k[il].device_ptr(&s);
+                    let (vp, _gv) = ctx.v[il].device_ptr(&s);
+                    if cp[il] != (kp, vp) {
+                        write_same = false;
+                        break;
+                    }
+                }
+            }
+            let read_same = write_same
+                && ws.cached_kv_ptrs.as_ref().is_some_and(|c| c.read_starts.as_deref() == Some(starts.as_slice()));
+            if !write_same || !read_same {
+                let mut ptrs = if !write_same { Vec::with_capacity(nb) } else { Vec::new() };
+                for il in 0..nb {
+                    let (kp, _gk) = ctx.k[il].device_ptr(&s);
+                    let (vp, _gv) = ctx.v[il].device_ptr(&s);
+                    if !write_same {
+                        ptrs.push((kp, vp));
+                        let kw = vec![kp; blk];
+                        let vw = vec![vp; blk];
+                        ws.pinned.upload_async(&s, &kw, &mut ws.k_write_ptrs[il].slice_mut(0..blk))?;
+                        ws.pinned.upload_async(&s, &vw, &mut ws.v_write_ptrs[il].slice_mut(0..blk))?;
+                    }
+                    if !read_same {
+                        let kv: Vec<u64> = starts.iter().map(|&st| kp + (st * per * 4) as u64).collect();
+                        let vv: Vec<u64> = starts.iter().map(|&st| vp + (st * per * 4) as u64).collect();
+                        ws.pinned.upload_async(&s, &kv, &mut ws.kptrs[il].slice_mut(0..blk))?;
+                        ws.pinned.upload_async(&s, &vv, &mut ws.vptrs[il].slice_mut(0..blk))?;
+                    }
+                }
+                if !write_same {
+                    ws.cached_kv_ptrs = Some(CachedKvPtrs { seq, blk, ptrs, read_starts: Some(starts) });
+                } else if let Some(c) = ws.cached_kv_ptrs.as_mut() {
+                    c.read_starts = Some(starts);
+                }
             }
         }
 

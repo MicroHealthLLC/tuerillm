@@ -1043,11 +1043,15 @@ fn qkv_fused_decode(
 
 /// Paged decode attention: the Gemma FlashInfer-style kernel when loaded and the geometry fits
 /// (`TLLM_GEMMA_ATTN=0` disables), else the shared [`Kernels::paged_attn_decode`].
+/// Like `decode_attn`, but when `out_act` is `Some` and the fused split-KV `ActQ8` reduce
+/// kernel is active (`n_splits > 1`), writes 40-byte `ActQ8` blocks directly to `out_act` and
+/// returns `Ok(true)` (skipping `out` write/read and the separate quantize launch).
 #[allow(clippy::too_many_arguments)]
-fn paged_decode(
+fn paged_decode_maybe_act(
     k: &Kernels,
     gk: Option<&gk::GemmaK>,
     out: &mut CudaSlice<f32>,
+    out_act: Option<&mut CudaSlice<u8>>,
     q: &CudaSlice<f32>,
     k_pool: &CudaSlice<u8>,
     v_pool: &CudaSlice<u8>,
@@ -1063,10 +1067,11 @@ fn paged_decode(
     window: u32,
     softcap: f32,
     kv_dtype: u32,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(g) = gk.filter(|g| g.decode_attn_ok(n_q_heads, n_kv_heads, head_dim)) {
-        return g.decode_attn(
+        return g.decode_attn_maybe_act(
             out,
+            out_act,
             q,
             k_pool,
             v_pool,
@@ -1101,7 +1106,8 @@ fn paged_decode(
         window,
         softcap,
         kv_dtype,
-    )
+    )?;
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1223,7 +1229,9 @@ fn run_ple_layer_impl(
     h: usize,
     n_ple: usize,
     eps: f32,
+    x_pre_quant: bool,
     defer_add: bool,
+    skip_post_norm: bool,
 ) -> Result<()> {
     let hu = h as u32;
     let npu = n_ple as u32;
@@ -1231,12 +1239,16 @@ fn run_ple_layer_impl(
         if let (Some(ig_f), Some(pr_f)) = (&lw.ple_inp_gate_f32, &lw.ple_proj_f32) {
             k.ple_gate(pe, ig_f, x, ple_tok, hu, npu)?;
             k.gemv_f32(pe_proj, pr_f, pe, npu, hu)?;
-            k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+            if !defer_add {
+                k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+            }
             return Ok(());
         }
         if let Some(act) = x_act.as_deref_mut() {
             if lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
-                k.quantize_act_q8(act, x, (h / 32) as u32)?;
+                if !x_pre_quant {
+                    k.quantize_act_q8(act, x, (h / 32) as u32)?;
+                }
                 lw.ple_inp_gate.matmul(k, gk, pe, x, Some(act), 1)?;
             } else {
                 lw.ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
@@ -1244,25 +1256,37 @@ fn run_ple_layer_impl(
         } else {
             lw.ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
         }
-        k.gelu_tanh_inplace(pe, npu)?;
-        k.mul_assign(pe, ple_tok, npu)?;
         if let Some(act) = x_act {
             if lw.ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
-                k.quantize_act_q8(act, pe, (n_ple / 32) as u32)?;
+                if let Some(g) = gk.filter(|g| g.gelu_mul_quant_q8_ok()) {
+                    g.gelu_mul_quant_q8(act, pe, ple_tok, (n_ple / 32) as u32)?;
+                } else {
+                    k.gelu_tanh_inplace(pe, npu)?;
+                    k.mul_assign(pe, ple_tok, npu)?;
+                    k.quantize_act_q8(act, pe, (n_ple / 32) as u32)?;
+                }
                 lw.ple_proj.matmul(k, gk, pe_proj, pe, Some(act), 1)?;
             } else {
+                k.gelu_tanh_inplace(pe, npu)?;
+                k.mul_assign(pe, ple_tok, npu)?;
                 lw.ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
             }
         } else {
+            k.gelu_tanh_inplace(pe, npu)?;
+            k.mul_assign(pe, ple_tok, npu)?;
             lw.ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
         }
-        k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+        if !defer_add {
+            k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+        }
         return Ok(());
     }
     let t_n = m as usize;
     if let Some(act) = x_act.as_deref_mut() {
         if lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
-            k.quantize_act_q8(act, x, m * (hu / 32))?;
+            if !x_pre_quant {
+                k.quantize_act_q8(act, x, m * (hu / 32))?;
+            }
             lw.ple_inp_gate.matmul(k, gk, pe, x, Some(&*act), m)?;
         } else {
             lw.ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
@@ -1270,19 +1294,29 @@ fn run_ple_layer_impl(
     } else {
         lw.ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
     }
-    k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
-    k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
     if let Some(act) = x_act {
         if lw.ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
-            k.quantize_act_q8(act, pe, m * (npu / 32))?;
+            if let Some(g) = gk.filter(|g| g.gelu_mul_quant_q8_ok()) {
+                g.gelu_mul_quant_q8(act, pe, ple_tok, m * (npu / 32))?;
+            } else {
+                k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
+                k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
+                k.quantize_act_q8(act, pe, m * (npu / 32))?;
+            }
             lw.ple_proj.matmul(k, gk, pe_proj, pe, Some(&*act), m)?;
         } else {
+            k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
+            k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
             lw.ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
         }
     } else {
+        k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
+        k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
         lw.ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
     }
-    k.rms_norm_inplace(pe_proj, &lw.ple_post_norm, eps, m, hu)?;
+    if !skip_post_norm {
+        k.rms_norm_inplace(pe_proj, &lw.ple_post_norm, eps, m, hu)?;
+    }
     if !defer_add {
         k.add_assign(x, pe_proj, (t_n * h) as u32)?;
     }
@@ -1304,7 +1338,7 @@ fn run_ple_layer(
     n_ple: usize,
     eps: f32,
 ) -> Result<()> {
-    run_ple_layer_impl(k, gk, lw, x, ple_tok, pe, pe_proj, x_act, m, h, n_ple, eps, false)
+    run_ple_layer_impl(k, gk, lw, x, ple_tok, pe, pe_proj, x_act, m, h, n_ple, eps, false, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1326,19 +1360,67 @@ fn run_ple_layer_from_src(
     h: usize,
     n_ple: usize,
     eps: f32,
+    x_pre_quant: bool,
     defer_add: bool,
+    skip_post_norm: bool,
 ) -> Result<()> {
     let len = (m as usize) * n_ple;
     match ple_src {
         PleSource::Proj => with_device_subslice(s, ple_proj_full, il * n_ple, n_ple, |ple_tok| {
-            run_ple_layer_impl(k, gk, lw, x, ple_tok, pe, pe_proj, x_act, m, h, n_ple, eps, defer_add)
+            run_ple_layer_impl(
+                k,
+                gk,
+                lw,
+                x,
+                ple_tok,
+                pe,
+                pe_proj,
+                x_act,
+                m,
+                h,
+                n_ple,
+                eps,
+                x_pre_quant,
+                defer_add,
+                skip_post_norm,
+            )
         }),
         PleSource::Tok => with_device_subslice(s, ple_tok_full, il * len, len, |ple_tok| {
-            run_ple_layer_impl(k, gk, lw, x, ple_tok, pe, pe_proj, x_act, m, h, n_ple, eps, defer_add)
+            run_ple_layer_impl(
+                k,
+                gk,
+                lw,
+                x,
+                ple_tok,
+                pe,
+                pe_proj,
+                x_act,
+                m,
+                h,
+                n_ple,
+                eps,
+                x_pre_quant,
+                defer_add,
+                skip_post_norm,
+            )
         }),
-        PleSource::Layers => {
-            run_ple_layer_impl(k, gk, lw, x, &ple_layers[il], pe, pe_proj, x_act, m, h, n_ple, eps, defer_add)
-        }
+        PleSource::Layers => run_ple_layer_impl(
+            k,
+            gk,
+            lw,
+            x,
+            &ple_layers[il],
+            pe,
+            pe_proj,
+            x_act,
+            m,
+            h,
+            n_ple,
+            eps,
+            x_pre_quant,
+            defer_add,
+            skip_post_norm,
+        ),
     }
 }
 
@@ -3176,10 +3258,12 @@ impl GemmaBackend {
                     src_global
                 };
                 prof.mark(s, 1);
-                paged_decode(
+                let want_wo_act = lw.wo.uses_dp4a() && q_dim.is_multiple_of(32);
+                let wrote_act = paged_decode_maybe_act(
                     k,
                     gk.as_ref(),
                     &mut ws.attn,
+                    if want_wo_act { Some(&mut ws.x_act) } else { None },
                     &ws.q,
                     &kv_pool.k_pools[kv_il],
                     &kv_pool.v_pools[kv_il],
@@ -3198,32 +3282,50 @@ impl GemmaBackend {
                 )?;
                 prof.mark(s, 2);
 
-                if lw.wo.uses_dp4a() && q_dim.is_multiple_of(32) {
-                    k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                if want_wo_act {
+                    if !wrote_act {
+                        k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                    }
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
                 } else {
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, None, m)?;
                 }
                 let inter = c.intermediate[il];
                 let ffn_q8 = lw.ffn_uses_act_q8_m(m) && h.is_multiple_of(32);
-                if m == 1 {
-                    k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
-                    prof.mark(s, 3);
-                    if ffn_q8 {
+                let g_pan = gk.as_ref().filter(|g| g.post_add_norm_quant_q8_ok());
+                let g_paq = gk.as_ref().filter(|g| g.post_add_quant_q8_ok());
+                if ffn_q8 {
+                    if let Some(g) = g_pan {
+                        g.post_add_norm_quant_q8(
+                            &mut ws.x_act,
+                            None,
+                            &mut ws.x,
+                            &ws.o,
+                            &lw.post_attn_norm,
+                            &lw.ffn_norm,
+                            c.eps,
+                            m,
+                            hu,
+                        )?;
+                        prof.mark(s, 3);
+                    } else if m == 1 {
+                        k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
+                        prof.mark(s, 3);
                         k.rms_norm_quantize_q8(&mut ws.x_act, None, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
                     } else {
-                        k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
-                    }
-                } else {
-                    k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
-                    if ffn_q8 {
+                        k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
                         k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.o, &lw.ffn_norm, c.eps, m, hu)?;
                         prof.mark(s, 3);
-                    } else {
-                        k.add_assign(&mut ws.x, &ws.o, (b_run * h) as u32)?;
-                        prof.mark(s, 3);
-                        k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
                     }
+                } else if m == 1 {
+                    k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
+                    prof.mark(s, 3);
+                    k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
+                } else {
+                    k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
+                    k.add_assign(&mut ws.x, &ws.o, (b_run * h) as u32)?;
+                    prof.mark(s, 3);
+                    k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
                 }
                 lw.project_ffn_gate_up_and_down(
                     k,
@@ -3240,7 +3342,7 @@ impl GemmaBackend {
                     None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
-                let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) {
+                let next_norm_q8 = if unit_scale && h.is_multiple_of(32) && (m > 1 || g_pan.is_some()) {
                     if il + 1 < c.n_layers {
                         layers[il + 1]
                             .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
@@ -3251,39 +3353,30 @@ impl GemmaBackend {
                 } else {
                     None
                 };
-                if m == 1 {
-                    k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
-                    prof.mark(s, 4);
-                    if !*no_ple {
-                        run_ple_layer_from_src(
-                            s,
-                            k,
-                            gk.as_ref(),
-                            lw,
-                            il,
-                            ple_src,
-                            &ws.ple_proj_full,
-                            &ws.ple_tok_full,
-                            &ws.ple_layers,
-                            &mut ws.x,
-                            &mut ws.pe,
-                            &mut ws.pe_proj,
-                            Some(&mut ws.x_act),
-                            1,
-                            h,
-                            c.n_ple,
-                            c.eps,
-                            false,
-                        )?;
+                if !*no_ple {
+                    let ple_f32_m1 = m == 1 && lw.ple_inp_gate_f32.is_some() && lw.ple_proj_f32.is_some();
+                    let ple_in_q8 = !ple_f32_m1 && lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32);
+                    let x_pre_quant = if ple_in_q8 {
+                        if let Some(g) = g_paq {
+                            g.post_add_quant_q8(&mut ws.x_act, &mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !x_pre_quant {
+                        if m == 1 {
+                            k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
+                        } else {
+                            k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            k.add_assign(&mut ws.x, &ws.down, (b_run * h) as u32)?;
+                        }
                     }
-                    if !unit_scale {
-                        k.scale(&mut ws.x, lw.out_scale, hu)?;
-                    }
-                } else if !*no_ple {
-                    k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
-                    k.add_assign(&mut ws.x, &ws.down, (b_run * h) as u32)?;
                     prof.mark(s, 4);
                     let defer = next_norm_q8.is_some();
+                    let skip_post = defer && g_pan.is_some();
                     run_ple_layer_from_src(
                         s,
                         k,
@@ -3302,21 +3395,56 @@ impl GemmaBackend {
                         h,
                         c.n_ple,
                         c.eps,
+                        x_pre_quant,
                         defer,
+                        skip_post,
                     )?;
                     if let Some(nw) = next_norm_q8 {
-                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.pe_proj, nw, c.eps, m, hu)?;
+                        if let Some(g) = g_pan {
+                            g.post_add_norm_quant_q8(
+                                &mut ws.x_act,
+                                None,
+                                &mut ws.x,
+                                &ws.pe_proj,
+                                &lw.ple_post_norm,
+                                nw,
+                                c.eps,
+                                m,
+                                hu,
+                            )?;
+                        } else {
+                            k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.pe_proj, nw, c.eps, m, hu)?;
+                        }
                         fused_next_act = true;
                     } else if !unit_scale {
                         k.scale(&mut ws.x, lw.out_scale, (b_run * h) as u32)?;
                     }
                 } else {
-                    k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
                     if let Some(nw) = next_norm_q8 {
-                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.down, nw, c.eps, m, hu)?;
+                        if let Some(g) = g_pan {
+                            g.post_add_norm_quant_q8(
+                                &mut ws.x_act,
+                                None,
+                                &mut ws.x,
+                                &ws.down,
+                                &lw.post_ffw_norm,
+                                nw,
+                                c.eps,
+                                m,
+                                hu,
+                            )?;
+                        } else {
+                            k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.down, nw, c.eps, m, hu)?;
+                        }
                         fused_next_act = true;
                     } else {
-                        k.add_assign(&mut ws.x, &ws.down, (b_run * h) as u32)?;
+                        if m == 1 {
+                            k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
+                        } else {
+                            k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            k.add_assign(&mut ws.x, &ws.down, (b_run * h) as u32)?;
+                        }
                         if !unit_scale {
                             k.scale(&mut ws.x, lw.out_scale, (b_run * h) as u32)?;
                         }
@@ -3731,11 +3859,13 @@ impl GemmaBackend {
                 } else {
                     src_global
                 };
-                if m == 1 {
-                    paged_decode(
+                let want_wo_act = lw.wo.uses_dp4a() && q_dim.is_multiple_of(32);
+                let wrote_act = if m == 1 {
+                    paged_decode_maybe_act(
                         k,
                         gk.as_ref(),
                         &mut ws.attn,
+                        if want_wo_act { Some(&mut ws.x_act) } else { None },
                         &ws.q,
                         &kv_pool.k_pools[kv_il],
                         &kv_pool.v_pools[kv_il],
@@ -3751,7 +3881,7 @@ impl GemmaBackend {
                         window,
                         0.0,
                         kv_pool.dtype.code(),
-                    )?;
+                    )?
                 } else {
                     k.paged_attn_prefill(
                         &mut ws.attn,
@@ -3770,31 +3900,48 @@ impl GemmaBackend {
                         0.0,
                         kv_pool.dtype.code(),
                     )?;
-                }
+                    false
+                };
 
-                if lw.wo.uses_dp4a() && q_dim.is_multiple_of(32) {
-                    k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                if want_wo_act {
+                    if !wrote_act {
+                        k.quantize_act_q8(&mut ws.x_act, &ws.attn, m * (q_dim as u32 / 32))?;
+                    }
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, Some(&ws.x_act), m)?;
                 } else {
                     lw.wo.matmul(k, gk.as_ref(), &mut ws.o, &ws.attn, None, m)?;
                 }
                 let inter = c.intermediate[il];
                 let ffn_q8 = lw.ffn_uses_act_q8_m(m) && h.is_multiple_of(32);
-                if m == 1 {
-                    k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
-                    if ffn_q8 {
+                let g_pan = gk.as_ref().filter(|g| g.post_add_norm_quant_q8_ok());
+                let g_paq = gk.as_ref().filter(|g| g.post_add_quant_q8_ok());
+                if ffn_q8 {
+                    if let Some(g) = g_pan {
+                        g.post_add_norm_quant_q8(
+                            &mut ws.x_act,
+                            None,
+                            &mut ws.x,
+                            &ws.o,
+                            &lw.post_attn_norm,
+                            &lw.ffn_norm,
+                            c.eps,
+                            m,
+                            hu,
+                        )?;
+                    } else if m == 1 {
+                        k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
                         k.rms_norm_quantize_q8(&mut ws.x_act, None, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
                     } else {
-                        k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
+                        k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
+                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.o, &lw.ffn_norm, c.eps, m, hu)?;
                     }
+                } else if m == 1 {
+                    k.rms_norm_add(&mut ws.x, &ws.o, &lw.post_attn_norm, c.eps, hu)?;
+                    k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, 1, hu)?;
                 } else {
                     k.rms_norm_inplace(&mut ws.o, &lw.post_attn_norm, c.eps, m, hu)?;
-                    if ffn_q8 {
-                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.o, &lw.ffn_norm, c.eps, m, hu)?;
-                    } else {
-                        k.add_assign(&mut ws.x, &ws.o, (t_n * h) as u32)?;
-                        k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
-                    }
+                    k.add_assign(&mut ws.x, &ws.o, (t_n * h) as u32)?;
+                    k.rms_norm(&mut ws.normed, &ws.x, &lw.ffn_norm, c.eps, m, hu)?;
                 }
                 lw.project_ffn_gate_up_and_down(
                     k,
@@ -3811,42 +3958,37 @@ impl GemmaBackend {
                     None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
-                let next_norm_q8 = if m > 1 && unit_scale && h.is_multiple_of(32) && il + 1 < c.n_layers {
-                    layers[il + 1].qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m).then_some(&layers[il + 1].attn_norm)
-                } else {
-                    None
-                };
-                if m == 1 {
-                    k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
-                    if !*no_ple {
-                        run_ple_layer_from_src(
-                            s,
-                            k,
-                            gk.as_ref(),
-                            lw,
-                            il,
-                            ple_src,
-                            &ws.ple_proj_full,
-                            &ws.ple_tok_full,
-                            &ws.ple_layers,
-                            &mut ws.x,
-                            &mut ws.pe,
-                            &mut ws.pe_proj,
-                            Some(&mut ws.x_act),
-                            1,
-                            h,
-                            c.n_ple,
-                            c.eps,
-                            false,
-                        )?;
+                let next_norm_q8 =
+                    if unit_scale && h.is_multiple_of(32) && il + 1 < c.n_layers && (m > 1 || g_pan.is_some()) {
+                        layers[il + 1]
+                            .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
+                            .then_some(&layers[il + 1].attn_norm)
+                    } else {
+                        None
+                    };
+                if !*no_ple {
+                    let ple_f32_m1 = m == 1 && lw.ple_inp_gate_f32.is_some() && lw.ple_proj_f32.is_some();
+                    let ple_in_q8 = !ple_f32_m1 && lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32);
+                    let x_pre_quant = if ple_in_q8 {
+                        if let Some(g) = g_paq {
+                            g.post_add_quant_q8(&mut ws.x_act, &mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !x_pre_quant {
+                        if m == 1 {
+                            k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
+                        } else {
+                            k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                            k.add_assign(&mut ws.x, &ws.down, (t_n * h) as u32)?;
+                        }
                     }
-                    if !unit_scale {
-                        k.scale(&mut ws.x, lw.out_scale, hu)?;
-                    }
-                } else if !*no_ple {
-                    k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
-                    k.add_assign(&mut ws.x, &ws.down, (t_n * h) as u32)?;
                     let defer = next_norm_q8.is_some();
+                    let skip_post = defer && g_pan.is_some();
                     run_ple_layer_from_src(
                         s,
                         k,
@@ -3865,24 +4007,57 @@ impl GemmaBackend {
                         h,
                         c.n_ple,
                         c.eps,
+                        x_pre_quant,
                         defer,
+                        skip_post,
                     )?;
                     if let Some(nw) = next_norm_q8 {
-                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.pe_proj, nw, c.eps, m, hu)?;
+                        if let Some(g) = g_pan {
+                            g.post_add_norm_quant_q8(
+                                &mut ws.x_act,
+                                None,
+                                &mut ws.x,
+                                &ws.pe_proj,
+                                &lw.ple_post_norm,
+                                nw,
+                                c.eps,
+                                m,
+                                hu,
+                            )?;
+                        } else {
+                            k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.pe_proj, nw, c.eps, m, hu)?;
+                        }
                         fused_next_act = true;
                     } else if !unit_scale {
                         k.scale(&mut ws.x, lw.out_scale, (t_n * h) as u32)?;
                     }
-                } else {
-                    k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
-                    if let Some(nw) = next_norm_q8 {
-                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.down, nw, c.eps, m, hu)?;
-                        fused_next_act = true;
+                } else if let Some(nw) = next_norm_q8 {
+                    if let Some(g) = g_pan {
+                        g.post_add_norm_quant_q8(
+                            &mut ws.x_act,
+                            None,
+                            &mut ws.x,
+                            &ws.down,
+                            &lw.post_ffw_norm,
+                            nw,
+                            c.eps,
+                            m,
+                            hu,
+                        )?;
                     } else {
+                        k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
+                        k.rms_norm_add_quantize_q8(&mut ws.x_act, None, &mut ws.x, &ws.down, nw, c.eps, m, hu)?;
+                    }
+                    fused_next_act = true;
+                } else {
+                    if m == 1 {
+                        k.rms_norm_add(&mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, hu)?;
+                    } else {
+                        k.rms_norm_inplace(&mut ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
                         k.add_assign(&mut ws.x, &ws.down, (t_n * h) as u32)?;
-                        if !unit_scale {
-                            k.scale(&mut ws.x, lw.out_scale, (t_n * h) as u32)?;
-                        }
+                    }
+                    if !unit_scale {
+                        k.scale(&mut ws.x, lw.out_scale, (t_n * h) as u32)?;
                     }
                 }
             }
@@ -4583,7 +4758,9 @@ impl GemmaBackend {
                         h,
                         c.n_ple,
                         c.eps,
+                        false,
                         defer,
+                        false,
                     )?;
                     if let Some(nw) = next_norm_q8 {
                         k.rms_norm_add_quantize_q8(&mut pws.x_act, None, &mut pws.x, &pws.o, nw, c.eps, m, hu)?;
@@ -5750,6 +5927,12 @@ pub mod gk {
     const FA512_SMEM: u32 = 98_304;
     const FA512_NAMES: [&str; 2] = ["gemma_fa_prefill_hd512_f32", "gemma_fa_prefill_hd512_f16t"];
 
+    /// Wave 10B optional `ActQ8` (40 B block) fused kernels (`TLLM_G4_NO_FUSE=1` off).
+    const DEC_RED_Q8_NAME: &str = "gemma_k_decode_reduce_act_q8";
+    const PAN_Q8_NAME: &str = "gemma_post_add_norm_quant_q8";
+    const PAQ_Q8_NAME: &str = "gemma_post_add_quant_q8";
+    const GMQ_Q8_NAME: &str = "gemma_gelu_mul_quant_q8";
+
     /// Repacked `Q8_0` weight (`[n_out, n_in] i8` + `[n_in/64, n_out_al, 2] f16`).
     pub struct RepackedQ8 {
         pub qs: CudaSlice<u8>,
@@ -5841,6 +6024,11 @@ pub mod gk {
         repack: Option<RepackK>,
         /// Dedicated `head_dim = 512` global prefill attention (`TLLM_GEMMA_FA512=0` off).
         fa512: Option<Fa512K>,
+        /// Optional Wave 10B `ActQ8` fused kernels (`TLLM_G4_NO_FUSE=1` off, independent of `repack`).
+        decode_reduce_act_q8: Option<CudaFunction>,
+        post_add_norm_quant_q8: Option<CudaFunction>,
+        post_add_quant_q8: Option<CudaFunction>,
+        gelu_mul_quant_q8: Option<CudaFunction>,
         num_sms: u32,
         /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
@@ -5920,6 +6108,24 @@ pub mod gk {
                 && extract_entries(src, &FA512_NAMES).is_some();
             if has_fa512 {
                 names.extend(FA512_NAMES);
+            }
+            let no_g4_fuse = env_is("TLLM_G4_NO_FUSE", "1");
+            let has_dec_red_q8 =
+                has_attn && !generic_only && !no_g4_fuse && extract_entries(src, &[DEC_RED_Q8_NAME]).is_some();
+            if has_dec_red_q8 {
+                names.push(DEC_RED_Q8_NAME);
+            }
+            let has_pan_q8 = !generic_only && !no_g4_fuse && extract_entries(src, &[PAN_Q8_NAME]).is_some();
+            if has_pan_q8 {
+                names.push(PAN_Q8_NAME);
+            }
+            let has_paq_q8 = !generic_only && !no_g4_fuse && extract_entries(src, &[PAQ_Q8_NAME]).is_some();
+            if has_paq_q8 {
+                names.push(PAQ_Q8_NAME);
+            }
+            let has_gmq_q8 = !generic_only && !no_g4_fuse && extract_entries(src, &[GMQ_Q8_NAME]).is_some();
+            if has_gmq_q8 {
+                names.push(GMQ_Q8_NAME);
             }
             if names.is_empty() {
                 tracing::warn!("gemma_k kernels missing from the embedded PTX (or disabled); using shared kernels");
@@ -6041,12 +6247,20 @@ pub mod gk {
             } else {
                 None
             };
+            let decode_reduce_act_q8 = if has_dec_red_q8 { m.load_function(DEC_RED_Q8_NAME).ok() } else { None };
+            let post_add_norm_quant_q8 = if has_pan_q8 { m.load_function(PAN_Q8_NAME).ok() } else { None };
+            let post_add_quant_q8 = if has_paq_q8 { m.load_function(PAQ_Q8_NAME).ok() } else { None };
+            let gelu_mul_quant_q8 = if has_gmq_q8 { m.load_function(GMQ_Q8_NAME).ok() } else { None };
             Ok(Some(Self {
                 stream: stream.clone(),
                 qkv_post,
                 gated,
                 repack,
                 fa512,
+                decode_reduce_act_q8,
+                post_add_norm_quant_q8,
+                post_add_quant_q8,
+                gelu_mul_quant_q8,
                 decode_attn,
                 attn_d128,
                 partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
@@ -6354,6 +6568,98 @@ pub mod gk {
                 LaunchConfig { grid_dim: (total_blks.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut lb = self.stream.launch_builder(&rk.gelu_mul_quant_split);
             lb.arg(a_qs).arg(a_scales).arg(pe).arg(ple_tok).arg(&m).arg(&n_in).arg(&m_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        #[inline]
+        pub fn decode_reduce_act_q8_ok(&self) -> bool {
+            self.decode_reduce_act_q8.is_some()
+        }
+
+        #[inline]
+        pub fn post_add_norm_quant_q8_ok(&self) -> bool {
+            self.post_add_norm_quant_q8.is_some()
+        }
+
+        #[inline]
+        pub fn post_add_quant_q8_ok(&self) -> bool {
+            self.post_add_quant_q8.is_some()
+        }
+
+        #[inline]
+        pub fn gelu_mul_quant_q8_ok(&self) -> bool {
+            self.gelu_mul_quant_q8.is_some()
+        }
+
+        /// Fused `post_norm(o_in)` + `x_io += o_in` + optional `out_norm = next_norm(x_io)` + 40-byte `ActQ8`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn post_add_norm_quant_q8(
+            &self,
+            out_act: &mut CudaSlice<u8>,
+            out_norm: Option<&mut CudaSlice<f32>>,
+            x_io: &mut CudaSlice<f32>,
+            o_in: &CudaSlice<f32>,
+            post_w: &CudaSlice<f32>,
+            next_w: &CudaSlice<f32>,
+            eps: f32,
+            m: u32,
+            n_in: u32,
+        ) -> Result<()> {
+            let fun = self.post_add_norm_quant_q8.as_ref().context("gemma_post_add_norm_quant_q8 not loaded")?;
+            let null_ptr: u64 = 0;
+            let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(out_act);
+            if let Some(no) = out_norm {
+                lb.arg(no);
+            } else {
+                lb.arg(&null_ptr);
+            }
+            lb.arg(x_io).arg(o_in).arg(post_w).arg(next_w).arg(&eps).arg(&m).arg(&n_in);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        /// Fused `post_norm(o_in)` + `x_io += o_in` + 40-byte `ActQ8` of updated `x_io`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn post_add_quant_q8(
+            &self,
+            out_act: &mut CudaSlice<u8>,
+            x_io: &mut CudaSlice<f32>,
+            o_in: &CudaSlice<f32>,
+            post_w: &CudaSlice<f32>,
+            eps: f32,
+            m: u32,
+            n_in: u32,
+        ) -> Result<()> {
+            let fun = self.post_add_quant_q8.as_ref().context("gemma_post_add_quant_q8 not loaded")?;
+            let cfg = LaunchConfig { grid_dim: (m, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(out_act).arg(x_io).arg(o_in).arg(post_w).arg(&eps).arg(&m).arg(&n_in);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        /// Fused `gelu_tanh(pe) * ple_tok` -> 40-byte `ActQ8` blocks (`block=256`, 8 warps/CTA).
+        pub fn gelu_mul_quant_q8(
+            &self,
+            out_act: &mut CudaSlice<u8>,
+            pe: &CudaSlice<f32>,
+            ple_tok: &CudaSlice<f32>,
+            n_blocks: u32,
+        ) -> Result<()> {
+            if n_blocks == 0 {
+                return Ok(());
+            }
+            let fun = self.gelu_mul_quant_q8.as_ref().context("gemma_gelu_mul_quant_q8 not loaded")?;
+            let cfg =
+                LaunchConfig { grid_dim: (n_blocks.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(out_act).arg(pe).arg(ple_tok).arg(&n_blocks);
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
@@ -6759,11 +7065,57 @@ pub mod gk {
             softcap: f32,
             kv_dtype: u32,
         ) -> Result<()> {
+            self.decode_attn_maybe_act(
+                out,
+                None,
+                q,
+                k_pool,
+                v_pool,
+                block_tables,
+                seq_lens,
+                batch,
+                max_blocks_per_seq,
+                block_size,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                window,
+                softcap,
+                kv_dtype,
+            )?;
+            Ok(())
+        }
+
+        /// Like [`Self::decode_attn`], but when `out_act` is `Some`, `n_splits > 1`, and
+        /// `gemma_k_decode_reduce_act_q8` is loaded, reduces directly into 40-byte `ActQ8` blocks
+        /// and returns `Ok(true)` (skipping `out` write/read).
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_attn_maybe_act(
+            &self,
+            out: &mut CudaSlice<f32>,
+            out_act: Option<&mut CudaSlice<u8>>,
+            q: &CudaSlice<f32>,
+            k_pool: &CudaSlice<u8>,
+            v_pool: &CudaSlice<u8>,
+            block_tables: &CudaSlice<u32>,
+            seq_lens: &CudaSlice<u32>,
+            batch: u32,
+            max_blocks_per_seq: u32,
+            block_size: u32,
+            n_q_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            scale: f32,
+            window: u32,
+            softcap: f32,
+            kv_dtype: u32,
+        ) -> Result<bool> {
             let Some((attn_fs, attn_red)) = &self.decode_attn else {
                 anyhow::bail!("gemma_k decode attention not loaded");
             };
             if batch == 0 {
-                return Ok(());
+                return Ok(false);
             }
             let n_splits = self.decode_splits(
                 batch,
@@ -6806,12 +7158,21 @@ pub mod gk {
             if n_splits > 1 {
                 let total_q = batch * n_q_heads;
                 let cfg = LaunchConfig { grid_dim: (total_q, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                if let (Some(act), Some(red_q8)) =
+                    (out_act.filter(|_| head_dim.is_multiple_of(32)), self.decode_reduce_act_q8.as_ref())
+                {
+                    let mut lb = self.stream.launch_builder(red_q8);
+                    lb.arg(act).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(true);
+                }
                 let mut lb = self.stream.launch_builder(attn_red);
                 lb.arg(out).arg(&self.partials).arg(&total_q).arg(&n_splits).arg(&head_dim);
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
                 unsafe { lb.launch(cfg) }?;
             }
-            Ok(())
+            Ok(false)
         }
     }
 }

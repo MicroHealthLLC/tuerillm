@@ -38,7 +38,10 @@ use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, load_opt_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::{TpEventBarrier, TpGroup};
 use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
-use crate::w4_marlin::{CanonicalLinear, I8MoeKernels, I8tcKind, W4MarlinKernels};
+use crate::w4_marlin::{
+    is_native_iq2xxs_moe, native_iq2xxs_enabled, CanonicalLinear, I8MoeKernels, I8tcKind, Iq2XxsNativeKernels,
+    W4MarlinKernels,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -1941,7 +1944,14 @@ enum MoeExperts {
     },
 }
 
-fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str, lo: usize, hi: usize) -> Result<Experts> {
+fn load_experts(
+    g: &Gguf,
+    s: &Arc<CudaStream>,
+    name: &str,
+    lo: usize,
+    hi: usize,
+    foreign_zero: bool,
+) -> Result<Experts> {
     let t = g.tensor(name)?;
     ensure!(t.dims.len() == 3, "{name}: expected a 3-D expert tensor, got {:?}", t.dims);
     let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
@@ -1951,8 +1961,9 @@ fn load_experts(g: &Gguf, s: &Arc<CudaStream>, name: &str, lo: usize, hi: usize)
     ensure!(lo < hi && hi <= n_exp, "{name}: bad expert range {lo}..{hi} of {n_exp}");
     let dev = upload_padded(s, &raw[lo * per..hi * per])?;
     let base = dev.device_ptr(s).0;
+    let foreign_ptr = if foreign_zero { 0u64 } else { base };
     let table: Vec<u64> =
-        (0..n_exp).map(|e| if (lo..hi).contains(&e) { base + ((e - lo) * per) as u64 } else { base }).collect();
+        (0..n_exp).map(|e| if (lo..hi).contains(&e) { base + ((e - lo) * per) as u64 } else { foreign_ptr }).collect();
     Ok(Experts { dev, ptrs: s.clone_htod(&table)?, ty: t.ty })
 }
 
@@ -2215,6 +2226,7 @@ struct DevW {
     lk: Hy4Kernels,
     canon: Option<CanonicalLinear>,
     i8moe: Option<I8MoeKernels>,
+    iq2xxs: Option<Iq2XxsNativeKernels>,
     token_embd: QuantWeight,
     lm: Option<QuantWeight>,
     output_norm: CudaSlice<f32>,
@@ -2341,6 +2353,8 @@ pub struct Hy4Backend {
     /// Declared before `tp` so graph handles are destroyed before the CUDA contexts/streams.
     decode_graphs: Option<Vec<SendGraph>>,
     graph_broken: bool,
+    /// Last `eng_valid[0]` value uploaded into `sc.eng_valid_dev` across all ranks for `M = 1` decode.
+    last_eng_valid_m1: Option<u32>,
     tp: TpGroup,
     devs: Vec<DevW>,
     scs: Vec<Scratch>,
@@ -2557,6 +2571,29 @@ impl Hy4Backend {
             let i8moe = if has_moe && W4MarlinKernels::i8tc_enabled() && cfg.n_experts <= 512 {
                 I8MoeKernels::load(s.context()).unwrap_or_else(|e| {
                     tracing::warn!("hy_v4_flash: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                    None
+                })
+            } else {
+                None
+            };
+            let has_iq2_exps = has_moe
+                && (0..cfg.n_layers).any(|il| {
+                    if cfg.is_dense[il] {
+                        return false;
+                    }
+                    let p = format!("blk.{il}");
+                    let (Ok(gt), Ok(ut), Ok(dt)) = (
+                        g.tensor(&format!("{p}.ffn_gate_exps.weight")),
+                        g.tensor(&format!("{p}.ffn_up_exps.weight")),
+                        g.tensor(&format!("{p}.ffn_down_exps.weight")),
+                    ) else {
+                        return false;
+                    };
+                    is_native_iq2xxs_moe(gt.ty, ut.ty, dt.ty, gt.dims[0] as usize, dt.dims[0] as usize, cfg.n_experts)
+                });
+            let iq2xxs = if has_iq2_exps && i8moe.is_some() && native_iq2xxs_enabled() {
+                Iq2XxsNativeKernels::load(s.context()).unwrap_or_else(|e| {
+                    tracing::warn!("hy_v4_flash: Iq2XxsNativeKernels PTX failed to load ({e}); using Iq2XxsQ4");
                     None
                 })
             } else {
@@ -3208,8 +3245,9 @@ impl Hy4Backend {
                 }
             }
 
-            // ---- routed experts: UnifiedMoeLayer::Resident (single copy) when they fit, else Tiered ----
+            // ---- routed experts: native IQ2_XXS (66 B/256) or UnifiedMoeLayer::Resident, else Tiered ----
             let mut n_res_unified = 0usize;
+            let mut n_res_native_iq2 = 0usize;
             let mut n_tiered = 0usize;
             let mut n_res_raw = 0usize;
             if has_moe {
@@ -3261,6 +3299,7 @@ impl Hy4Backend {
                 let mut peak_per_raw = 0usize;
                 let mut layer_i8_need = vec![0u64; cfg.n_layers];
                 let mut layer_i8_slot_bytes = vec![0u64; cfg.n_layers];
+                let mut layer_native_iq2_need = vec![0u64; cfg.n_layers];
                 for il in 0..cfg.n_layers {
                     if cfg.is_dense[il] {
                         continue;
@@ -3298,6 +3337,19 @@ impl Hy4Backend {
                         .max(g_t.ty.bytes_for((exp_in * n_ff) as u64))
                         .max(u_t.ty.bytes_for((exp_in * n_ff) as u64))
                         .max(d_t.ty.bytes_for((n_ff * exp_out) as u64));
+                    if iq2xxs.is_some()
+                        && i8moe.is_some()
+                        && is_native_iq2xxs_moe(g_t.ty, u_t.ty, d_t.ty, exp_in, n_ff, cfg.n_experts)
+                    {
+                        let bg = expert_slice_bytes(&g, &format!("{p}.ffn_gate_exps.weight"), e_lo, e_hi)?;
+                        let bu = expert_slice_bytes(&g, &format!("{p}.ffn_up_exps.weight"), e_lo, e_hi)?;
+                        let bd = expert_slice_bytes(&g, &format!("{p}.ffn_down_exps.weight"), e_lo, e_hi)?;
+                        layer_native_iq2_need[il] =
+                            (bg + bu
+                                + bd
+                                + 3 * cfg.n_experts * std::mem::size_of::<u64>()
+                                + 3 * crate::quant::WEIGHT_PAD_BYTES) as u64;
+                    }
                     let can_i8 = canon.is_some()
                         && i8moe.is_some()
                         && cfg.n_experts <= 512
@@ -3315,14 +3367,18 @@ impl Hy4Backend {
                             as u64;
                     }
                 }
-                let total_i8_need: u64 = layer_i8_need.iter().sum();
+                let total_eff_need: u64 = (0..cfg.n_layers)
+                    .map(|il| if layer_native_iq2_need[il] > 0 { layer_native_iq2_need[il] } else { layer_i8_need[il] })
+                    .sum();
+                let fits_all = total_eff_need <= budget;
+                let need_any_repack =
+                    (0..cfg.n_layers).any(|il| layer_i8_need[il] > 0 && (layer_native_iq2_need[il] == 0 || !fits_all));
                 let min_tiered_slots = cfg.n_used.clamp(1, n_local) as u64;
-                let mut repack_tmp =
-                    if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
-                        Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
-                    } else {
-                        None
-                    };
+                let mut repack_tmp = if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && need_any_repack {
+                    Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
+                } else {
+                    None
+                };
                 let t0_exp = std::time::Instant::now();
                 let mut tiered_logged = false;
                 for il in 0..cfg.n_layers {
@@ -3333,15 +3389,28 @@ impl Hy4Backend {
                     let g_name = format!("{p}.ffn_gate_exps.weight");
                     let u_name = format!("{p}.ffn_up_exps.weight");
                     let d_name = format!("{p}.ffn_down_exps.weight");
+                    let need_iq2 = layer_native_iq2_need[il];
                     let need_i8 = layer_i8_need[il];
-                    let experts = if need_i8 > 0 {
+                    let rem_min_tiered = if !fits_all {
+                        layer_i8_slot_bytes[il + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+                    } else {
+                        0
+                    };
+                    let experts = if need_iq2 > 0
+                        && need_iq2 <= budget
+                        && budget.saturating_sub(need_iq2) >= rem_min_tiered
+                    {
+                        budget -= need_iq2;
+                        n_res_raw += 1;
+                        n_res_native_iq2 += 1;
+                        MoeExperts::ResidentRaw {
+                            gate: load_experts(&g, &s, &g_name, e_lo, e_hi, true)?,
+                            up: load_experts(&g, &s, &u_name, e_lo, e_hi, true)?,
+                            down: load_experts(&g, &s, &d_name, e_lo, e_hi, true)?,
+                        }
+                    } else if need_i8 > 0 {
                         let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
                         let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
-                        let rem_min_tiered = if total_i8_need > budget {
-                            layer_i8_slot_bytes[il + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
-                        } else {
-                            0
-                        };
                         if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
                             budget -= need_i8;
                             let u_gate = load_resident_i8_matrix(&g, &s, &can.k, &g_name, e_lo, e_hi, tmp)?;
@@ -3422,9 +3491,9 @@ impl Hy4Backend {
                         budget = budget.saturating_sub(need_raw);
                         n_res_raw += 1;
                         MoeExperts::ResidentRaw {
-                            gate: load_experts(&g, &s, &g_name, e_lo, e_hi)?,
-                            up: load_experts(&g, &s, &u_name, e_lo, e_hi)?,
-                            down: load_experts(&g, &s, &d_name, e_lo, e_hi)?,
+                            gate: load_experts(&g, &s, &g_name, e_lo, e_hi, false)?,
+                            up: load_experts(&g, &s, &u_name, e_lo, e_hi, false)?,
+                            down: load_experts(&g, &s, &d_name, e_lo, e_hi, false)?,
                         }
                     };
                     if let FfnDev::Moe(mf) = &mut layers[il].ffn {
@@ -3432,20 +3501,21 @@ impl Hy4Backend {
                     }
                 }
                 drop(repack_tmp);
-                if n_res_unified > 0 || n_tiered > 0 {
+                if n_res_unified > 0 || n_tiered > 0 || n_res_native_iq2 > 0 {
                     tracing::info!(
                         rank = gi,
                         resident_unified = n_res_unified,
+                        resident_native_iq2 = n_res_native_iq2,
                         tiered = n_tiered,
-                        raw_fallback = n_res_raw,
+                        raw_fallback = n_res_raw.saturating_sub(n_res_native_iq2),
                         ms = format_args!("{:.1}", t0_exp.elapsed().as_secs_f64() * 1e3),
-                        "hy_v4_flash: UnifiedMoeLayer expert setup complete"
+                        "hy_v4_flash: MoE expert setup complete"
                     );
                 }
             }
 
             Ok((
-                DevW { s, lk, canon, i8moe, token_embd, lm, output_norm, hc_head, layers, engram, e_lo, e_hi },
+                DevW { s, lk, canon, i8moe, iq2xxs, token_embd, lm, output_norm, hc_head, layers, engram, e_lo, e_hi },
                 n_res_unified,
                 n_tiered,
                 n_res_raw,
@@ -3534,6 +3604,7 @@ impl Hy4Backend {
                 has_mla,
                 has_mla_gate,
                 mla_tstride,
+                d.iq2xxs.is_some() && d.i8moe.is_some(),
             )?);
             ar_ffn.push(alloc_f(s, max_rows * n)?);
             ar_emb.push(alloc_f(s, max_rows * cfg.engram.as_ref().map_or(1, |e| e.n_cols() * e.head_dim))?);
@@ -3567,6 +3638,7 @@ impl Hy4Backend {
             cfg,
             decode_graphs: None,
             graph_broken: false,
+            last_eng_valid_m1: None,
             tp,
             devs,
             scs,
@@ -3599,6 +3671,7 @@ impl Hy4Backend {
         has_mla: bool,
         has_mla_gate: bool,
         mla_tstride: usize,
+        native_iq2xxs_ok: bool,
     ) -> Result<Scratch> {
         let n = c.hidden;
         let hc = c.hc;
@@ -3617,7 +3690,14 @@ impl Hy4Backend {
         let u = |elems: usize| alloc_u(s, elems);
         let max_tiles = r * tk / 64 + c.n_experts.max(1) + 1;
         let has_i8_moe = layers.iter().any(|l| {
-            matches!(&l.ffn, FfnDev::Moe(m) if matches!(m.experts, MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }))
+            matches!(&l.ffn, FfnDev::Moe(m) if match &m.experts {
+                MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. } => true,
+                MoeExperts::ResidentRaw { gate, up, down } => {
+                    native_iq2xxs_ok
+                        && is_native_iq2xxs_moe(gate.ty, up.ty, down.ty, m.exp_in, m.n_ff, c.n_experts)
+                }
+                MoeExperts::Pending => false,
+            })
         });
         let i8_tiles = if has_i8_moe { Some(u((c.n_experts.max(1) + (r * tk).div_ceil(16) + 1) * 4)?) } else { None };
         let i8_up = if has_i8_moe { Some(f(r * tk * max_n_ff)?) } else { None };
@@ -4740,6 +4820,7 @@ impl Ctx<'_> {
                 .all(|t| matches!(t, GgmlType::IQ2XXS | GgmlType::IQ3XXS | GgmlType::IQ2S | GgmlType::IQ3S))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_unified_resident_moe(
         &self,
         sc: &mut Scratch,
@@ -4750,6 +4831,7 @@ impl Ctx<'_> {
         limit: f32,
         use_latent: bool,
         has_routed_up: bool,
+        world: usize,
     ) -> Result<()> {
         let c = self.c;
         let i8m = self.d.i8moe.as_ref().context("resident unified MoE requires I8MoeKernels")?;
@@ -4768,7 +4850,7 @@ impl Ctx<'_> {
         } else {
             i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
         };
-        gate.launch(
+        gate.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -4783,8 +4865,9 @@ impl Ctx<'_> {
             max_tiles,
             false,
             false,
+            world,
         )?;
-        um.up.launch(
+        um.up.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -4799,12 +4882,13 @@ impl Ctx<'_> {
             max_tiles,
             false,
             false,
+            world,
         )?;
         self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * m.n_ff, limit)?;
         self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * m.n_ff / 32) as u32)?;
         let moe_dst = if has_routed_up { &mut sc.moe_out } else { out };
         self.s().memset_zeros(&mut moe_dst.slice_mut(0..rows * m.exp_out))?;
-        um.down.launch(
+        um.down.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -4819,6 +4903,7 @@ impl Ctx<'_> {
             max_tiles,
             true,
             true,
+            world,
         )?;
         Ok(())
     }
@@ -5168,87 +5253,236 @@ impl Ctx<'_> {
         match &m.experts {
             MoeExperts::Pending => bail!("hy_v4_flash: MoE layer experts not initialized"),
             MoeExperts::ResidentUnified(um) => {
-                self.run_unified_resident_moe(sc, m, um, out, rows, limit, use_latent, has_routed_up)?;
+                self.run_unified_resident_moe(sc, m, um, out, rows, limit, use_latent, has_routed_up, world)?;
             }
             MoeExperts::Tiered { layer: unified, .. } => {
                 self.run_unified_tiered_moe(sc, m, unified, out, rows, limit, use_latent, has_routed_up)?;
             }
             MoeExperts::ResidentRaw { gate, up, down } => {
                 let moe_dst = if has_routed_up { &mut sc.moe_out } else { &mut *out };
-                let grouped = self.d.lk.moe_gemm.as_ref().filter(|_| {
-                    rows >= GROUPED_MIN_ROWS
-                        && m.exp_in.is_multiple_of(64)
-                        && m.n_ff.is_multiple_of(64)
-                        && m.exp_out.is_multiple_of(64)
-                });
                 let x_src = if use_latent { &sc.moe_in } else { &sc.curn };
-                if let Some(gemm) = grouped {
-                    let npairs = (rows * c.n_used) as u32;
-                    let max_tiles = npairs / 64 + ne + 1;
-                    {
-                        let mut lb = self.s().launch_builder(&self.d.lk.moe_sched);
-                        lb.arg(&mut sc.order).arg(&mut sc.tiles).arg(&mut sc.ntiles).arg(&sc.ids).arg(&npairs).arg(&ne);
-                        // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
-                        unsafe { lb.launch(cfg1((1, 1), 512)) }?;
+                if let Some((iq2, i8m)) = self
+                    .d
+                    .iq2xxs
+                    .as_ref()
+                    .zip(self.d.i8moe.as_ref())
+                    .filter(|_| is_native_iq2xxs_moe(gate.ty, up.ty, down.ty, m.exp_in, m.n_ff, c.n_experts))
+                {
+                    let i8_tiles = sc.i8_tiles.as_mut().context("native IQ2_XXS MoE missing i8_tiles scratch")?;
+                    let i8_up = sc.i8_up.as_mut().context("native IQ2_XXS MoE missing i8_up scratch")?;
+                    let n_pairs = rows * c.n_used;
+                    if use_latent {
+                        self.k.quantize_act_q8(&mut sc.a_moe_in, &sc.moe_in, (rows * m.exp_in / 32) as u32)?;
+                    } else {
+                        self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * m.exp_in / 32) as u32)?;
                     }
-                    {
-                        let (tyg, tyu, mode) = (gate.ty as u32, up.ty as u32, 0u32);
-                        let mut lb = self.s().launch_builder(gemm);
-                        lb.arg(&mut sc.mid).arg(x_src).arg(&sc.order).arg(&sc.tiles).arg(&sc.ntiles).arg(&gate.ptrs);
-                        lb.arg(&up.ptrs).arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&limit);
-                        // SAFETY: tile table built above; `mid` holds `npairs * n_ff`.
-                        unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
+                    let a_in = if use_latent { &sc.a_moe_in } else { &sc.a_xn };
+                    if rows == 1 {
+                        iq2.launch_iq2xxs_m1_with_world(
+                            self.s(),
+                            &mut sc.mid,
+                            a_in,
+                            &sc.ids,
+                            &gate.ptrs,
+                            None,
+                            m.exp_in,
+                            m.n_ff,
+                            c.n_used,
+                            false,
+                            false,
+                            world,
+                        )?;
+                        iq2.launch_iq2xxs_m1_with_world(
+                            self.s(),
+                            i8_up,
+                            a_in,
+                            &sc.ids,
+                            &up.ptrs,
+                            None,
+                            m.exp_in,
+                            m.n_ff,
+                            c.n_used,
+                            false,
+                            false,
+                            world,
+                        )?;
+                    } else {
+                        let max_tiles = i8m.sort_pairs(
+                            self.s(),
+                            &mut sc.order,
+                            i8_tiles,
+                            &mut sc.ntiles,
+                            &sc.ids,
+                            c.n_experts,
+                            n_pairs,
+                        )?;
+                        iq2.launch_iq2xxs_grp(
+                            self.s(),
+                            &mut sc.mid,
+                            a_in,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            &gate.ptrs,
+                            None,
+                            m.exp_in,
+                            m.n_ff,
+                            c.n_used,
+                            max_tiles,
+                            false,
+                            false,
+                        )?;
+                        iq2.launch_iq2xxs_grp(
+                            self.s(),
+                            i8_up,
+                            a_in,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            &up.ptrs,
+                            None,
+                            m.exp_in,
+                            m.n_ff,
+                            c.n_used,
+                            max_tiles,
+                            false,
+                            false,
+                        )?;
                     }
-                    {
-                        let (ty, mode, lim) = (down.ty as u32, 1u32, 0.0f32);
-                        let mut lb = self.s().launch_builder(gemm);
+                    self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * m.n_ff, limit)?;
+                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * m.n_ff / 32) as u32)?;
+                    self.s().memset_zeros(&mut moe_dst.slice_mut(0..rows * m.exp_out))?;
+                    if rows == 1 {
+                        iq2.launch_iq2xxs_m1_with_world(
+                            self.s(),
+                            moe_dst,
+                            &sc.a_mid,
+                            &sc.ids,
+                            &down.ptrs,
+                            Some(&sc.wts),
+                            m.n_ff,
+                            m.exp_out,
+                            c.n_used,
+                            true,
+                            true,
+                            world,
+                        )?;
+                    } else {
+                        let max_tiles = c.n_experts.min(n_pairs) + n_pairs / 16;
+                        iq2.launch_iq2xxs_grp(
+                            self.s(),
+                            moe_dst,
+                            &sc.a_mid,
+                            i8_tiles,
+                            &sc.ntiles,
+                            &sc.order,
+                            &down.ptrs,
+                            Some(&sc.wts),
+                            m.n_ff,
+                            m.exp_out,
+                            c.n_used,
+                            max_tiles,
+                            true,
+                            true,
+                        )?;
+                    }
+                } else {
+                    let grouped = self.d.lk.moe_gemm.as_ref().filter(|_| {
+                        rows >= GROUPED_MIN_ROWS
+                            && m.exp_in.is_multiple_of(64)
+                            && m.n_ff.is_multiple_of(64)
+                            && m.exp_out.is_multiple_of(64)
+                    });
+                    if let Some(gemm) = grouped {
+                        let npairs = (rows * c.n_used) as u32;
+                        let max_tiles = npairs / 64 + ne + 1;
+                        {
+                            let mut lb = self.s().launch_builder(&self.d.lk.moe_sched);
+                            lb.arg(&mut sc.order)
+                                .arg(&mut sc.tiles)
+                                .arg(&mut sc.ntiles)
+                                .arg(&sc.ids)
+                                .arg(&npairs)
+                                .arg(&ne);
+                            // SAFETY: one block; `order` holds `npairs`, `tiles` `3 * max_tiles` words.
+                            unsafe { lb.launch(cfg1((1, 1), 512)) }?;
+                        }
+                        {
+                            let (tyg, tyu, mode) = (gate.ty as u32, up.ty as u32, 0u32);
+                            let mut lb = self.s().launch_builder(gemm);
+                            lb.arg(&mut sc.mid)
+                                .arg(x_src)
+                                .arg(&sc.order)
+                                .arg(&sc.tiles)
+                                .arg(&sc.ntiles)
+                                .arg(&gate.ptrs);
+                            lb.arg(&up.ptrs).arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&mode).arg(&limit);
+                            // SAFETY: tile table built above; `mid` holds `npairs * n_ff`.
+                            unsafe { lb.launch(cfg1((nff.div_ceil(64), max_tiles), 128)) }?;
+                        }
+                        {
+                            let (ty, mode, lim) = (down.ty as u32, 1u32, 0.0f32);
+                            let mut lb = self.s().launch_builder(gemm);
+                            lb.arg(&mut sc.pair_out)
+                                .arg(&sc.mid)
+                                .arg(&sc.order)
+                                .arg(&sc.tiles)
+                                .arg(&sc.ntiles)
+                                .arg(&down.ptrs);
+                            lb.arg(&down.ptrs).arg(&nff).arg(&eout).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
+                            // SAFETY: as above; `pair_out` holds `npairs * exp_out`.
+                            unsafe { lb.launch(cfg1((eout.div_ceil(64), max_tiles), 128)) }?;
+                        }
+                    } else if self.q8_experts(m, gate, up, down) {
+                        let a_in = if use_latent { &mut sc.a_moe_in } else { &mut sc.a_xn };
+                        self.k.quantize_act_q8(a_in, x_src, (rows * m.exp_in / 32) as u32)?;
+                        {
+                            let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                            let mut lb = self.s().launch_builder(&self.d.lk.moe_up_q8);
+                            lb.arg(&mut sc.mid).arg(&*a_in).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                            lb.arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                            // SAFETY: `a_in` holds quantized rows; expert tables hold `n_experts` device pointers.
+                            unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                        }
+                        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (rows * c.n_used * m.n_ff / 32) as u32)?;
+                        let ty = down.ty as u32;
+                        let mut lb = self.s().launch_builder(&self.d.lk.moe_down_q8);
+                        lb.arg(&mut sc.pair_out)
+                            .arg(&sc.a_mid)
+                            .arg(&sc.ids)
+                            .arg(&down.ptrs)
+                            .arg(&nff)
+                            .arg(&eout)
+                            .arg(&ty);
+                        // SAFETY: as above; `pair_out` holds `rows * top_k * exp_out`.
+                        unsafe { lb.launch(cfg1((eout.div_ceil(8), rows as u32 * tk), 256)) }?;
+                    } else {
+                        {
+                            let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
+                            let mut lb = self.s().launch_builder(&self.d.lk.moe_up);
+                            lb.arg(&mut sc.mid).arg(x_src).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
+                            lb.arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
+                            // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
+                            unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                        }
+                        let ty = down.ty as u32;
+                        let mut lb = self.s().launch_builder(&self.d.lk.moe_down);
                         lb.arg(&mut sc.pair_out)
                             .arg(&sc.mid)
-                            .arg(&sc.order)
-                            .arg(&sc.tiles)
-                            .arg(&sc.ntiles)
-                            .arg(&down.ptrs);
-                        lb.arg(&down.ptrs).arg(&nff).arg(&eout).arg(&tk).arg(&ty).arg(&ty).arg(&mode).arg(&lim);
-                        // SAFETY: as above; `pair_out` holds `npairs * exp_out`.
-                        unsafe { lb.launch(cfg1((eout.div_ceil(64), max_tiles), 128)) }?;
+                            .arg(&sc.ids)
+                            .arg(&down.ptrs)
+                            .arg(&nff)
+                            .arg(&eout)
+                            .arg(&ty);
+                        // SAFETY: as above; `pair_out` holds `rows * top_k * exp_out`.
+                        unsafe { lb.launch(cfg1((eout.div_ceil(8), rows as u32 * tk), 256)) }?;
                     }
-                } else if self.q8_experts(m, gate, up, down) {
-                    let a_in = if use_latent { &mut sc.a_moe_in } else { &mut sc.a_xn };
-                    self.k.quantize_act_q8(a_in, x_src, (rows * m.exp_in / 32) as u32)?;
                     {
-                        let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
-                        let mut lb = self.s().launch_builder(&self.d.lk.moe_up_q8);
-                        lb.arg(&mut sc.mid).arg(&*a_in).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
-                        lb.arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
-                        // SAFETY: `a_in` holds quantized rows; expert tables hold `n_experts` device pointers.
-                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
+                        let mut lb = self.s().launch_builder(&self.d.lk.moe_combine);
+                        lb.arg(&mut *moe_dst).arg(&sc.pair_out).arg(&sc.wts).arg(&eout).arg(&tk);
+                        // SAFETY: one thread per (row, channel).
+                        unsafe { lb.launch(cfg1((eout.div_ceil(256), rows as u32), 256)) }?;
                     }
-                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (rows * c.n_used * m.n_ff / 32) as u32)?;
-                    let ty = down.ty as u32;
-                    let mut lb = self.s().launch_builder(&self.d.lk.moe_down_q8);
-                    lb.arg(&mut sc.pair_out).arg(&sc.a_mid).arg(&sc.ids).arg(&down.ptrs).arg(&nff).arg(&eout).arg(&ty);
-                    // SAFETY: as above; `pair_out` holds `rows * top_k * exp_out`.
-                    unsafe { lb.launch(cfg1((eout.div_ceil(8), rows as u32 * tk), 256)) }?;
-                } else {
-                    {
-                        let (tyg, tyu) = (gate.ty as u32, up.ty as u32);
-                        let mut lb = self.s().launch_builder(&self.d.lk.moe_up);
-                        lb.arg(&mut sc.mid).arg(x_src).arg(&sc.ids).arg(&gate.ptrs).arg(&up.ptrs);
-                        lb.arg(&ein).arg(&nff).arg(&tk).arg(&tyg).arg(&tyu).arg(&limit);
-                        // SAFETY: expert pointer tables hold `n_experts` valid device pointers.
-                        unsafe { lb.launch(cfg1((nff.div_ceil(8), rows as u32 * tk), 256)) }?;
-                    }
-                    let ty = down.ty as u32;
-                    let mut lb = self.s().launch_builder(&self.d.lk.moe_down);
-                    lb.arg(&mut sc.pair_out).arg(&sc.mid).arg(&sc.ids).arg(&down.ptrs).arg(&nff).arg(&eout).arg(&ty);
-                    // SAFETY: as above; `pair_out` holds `rows * top_k * exp_out`.
-                    unsafe { lb.launch(cfg1((eout.div_ceil(8), rows as u32 * tk), 256)) }?;
-                }
-                {
-                    let mut lb = self.s().launch_builder(&self.d.lk.moe_combine);
-                    lb.arg(&mut *moe_dst).arg(&sc.pair_out).arg(&sc.wts).arg(&eout).arg(&tk);
-                    // SAFETY: one thread per (row, channel).
-                    unsafe { lb.launch(cfg1((eout.div_ceil(256), rows as u32), 256)) }?;
                 }
             }
         }
@@ -5458,6 +5692,27 @@ impl Hy4Backend {
         let nc = ec.n_cols();
         let hd = ec.head_dim;
         let stride = nc * hd;
+        let valid = h.eng_valid.first().copied().unwrap_or(0);
+        let upload_valid = self.last_eng_valid_m1 != Some(valid);
+        let all_hy4 = ec.layers.iter().all(|&il| {
+            self.devs[0]
+                .layers
+                .get(il)
+                .and_then(|lw| lw.engram.as_ref())
+                .is_some_and(|ew| ew.is_hy4_layout(self.cfg.hc, self.cfg.hidden, nc, hd))
+        });
+        // For Hy4.1 Engram layout, `valid == 0` zeroes `emb` inside `engram_norm_rows` and exits
+        // `hy4_engram_apply_f32` immediately without touching `res`, so host gather + `eng_bufs` H2D
+        // can be skipped entirely on pad/invalid tokens.
+        if valid == 0 && all_hy4 {
+            if upload_valid {
+                for gi in 0..self.devs.len() {
+                    self.devs[gi].s.memcpy_htod(&h.eng_valid, &mut self.scs[gi].eng_valid_dev.slice_mut(0..1))?;
+                }
+                self.last_eng_valid_m1 = Some(valid);
+            }
+            return Ok(());
+        }
         let EngramShard::Host { gguf, tensor_name, ty, cols, row_bytes, .. } =
             self.devs[0].engram.as_ref().context("missing host Engram shard")?
         else {
@@ -5476,10 +5731,15 @@ impl Hy4Backend {
         for gi in 0..self.devs.len() {
             let s = &self.devs[gi].s;
             let sc = &mut self.scs[gi];
-            s.memcpy_htod(&h.eng_valid, &mut sc.eng_valid_dev.slice_mut(0..1))?;
+            if upload_valid {
+                s.memcpy_htod(&h.eng_valid, &mut sc.eng_valid_dev.slice_mut(0..1))?;
+            }
             for e in 0..ne {
                 s.memcpy_htod(&host_all[e * stride..(e + 1) * stride], &mut sc.eng_bufs[e].slice_mut(0..stride))?;
             }
+        }
+        if upload_valid {
+            self.last_eng_valid_m1 = Some(valid);
         }
         Ok(())
     }

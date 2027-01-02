@@ -101,6 +101,53 @@ unsafe fn shfl_xor(v: f32, lane_mask: u32) -> f32 {
 }
 
 #[inline(always)]
+unsafe fn shfl_xor_i32(v: i32, lane_mask: u32) -> i32 {
+    let o: u32;
+    core::arch::asm!(
+        "shfl.sync.bfly.b32 {o}, {a}, {d}, 0x1f, 0xffffffff;",
+        o = out(reg32) o,
+        a = in(reg32) v as u32,
+        d = in(reg32) lane_mask,
+    );
+    o as i32
+}
+
+#[inline(always)]
+unsafe fn warp_max_f32(mut v: f32) -> f32 {
+    let o16 = shfl_xor(v, 16);
+    if o16 > v {
+        v = o16;
+    }
+    let o8 = shfl_xor(v, 8);
+    if o8 > v {
+        v = o8;
+    }
+    let o4 = shfl_xor(v, 4);
+    if o4 > v {
+        v = o4;
+    }
+    let o2 = shfl_xor(v, 2);
+    if o2 > v {
+        v = o2;
+    }
+    let o1 = shfl_xor(v, 1);
+    if o1 > v {
+        v = o1;
+    }
+    v
+}
+
+#[inline(always)]
+unsafe fn warp_sum_i32(mut v: i32) -> i32 {
+    v = v.wrapping_add(shfl_xor_i32(v, 16));
+    v = v.wrapping_add(shfl_xor_i32(v, 8));
+    v = v.wrapping_add(shfl_xor_i32(v, 4));
+    v = v.wrapping_add(shfl_xor_i32(v, 2));
+    v = v.wrapping_add(shfl_xor_i32(v, 1));
+    v
+}
+
+#[inline(always)]
 unsafe fn shfl_idx_u32(v: u32, src: u32) -> u32 {
     let o: u32;
     core::arch::asm!(
@@ -968,6 +1015,99 @@ pub unsafe extern "ptx-kernel" fn gemma_k_decode_reduce(
         }
         *out.add(bh * hd + d) = o * inv;
         d += 128;
+    }
+}
+
+/// Log-sum-exp merge of `n_splits` partial states (log2-domain `m`) per `(b, q_head)`,
+/// writing 40-byte `ActQ8` blocks directly (skipping the f32 `attn` write/read + quantize launch).
+/// Launch `grid = (batch * n_q_heads, 1, 1)`, `block = (128, 1, 1)`; `n_splits <= 256`,
+/// `head_dim` a multiple of 32 (256 or 512).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_k_decode_reduce_act_q8(
+    out_act: *mut u8,
+    partials: *const f32,
+    n_total_heads: u32,
+    n_splits: u32,
+    head_dim: u32,
+) {
+    let bh = _block_idx_x() as usize;
+    if bh >= n_total_heads as usize {
+        return;
+    }
+    let sm_ptr: u64;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gk_red_q8_smem[1024];",
+        "cvta.shared.u64 {0}, gk_red_q8_smem;",
+        out(reg64) sm_ptr,
+    );
+    let sw = sm_ptr as *mut f32; // per-split weight exp2(m_s - M) (n_splits <= 256)
+    let t = _thread_idx_x() as usize;
+    let wid = t >> 5;
+    let lane = t & 31;
+    let hd = head_dim as usize;
+    let n_blk = hd >> 5;
+    let ns = if n_splits > 256 { 256 } else { n_splits as usize };
+    let stride = 2 + hd;
+    let base = partials.add(bh * n_splits as usize * stride);
+    let mut mm = f32::NEG_INFINITY;
+    let mut s = 0usize;
+    while s < ns {
+        let l = *base.add(s * stride + 1);
+        let m = *base.add(s * stride);
+        if l > 0.0 && m > mm {
+            mm = m;
+        }
+        s += 1;
+    }
+    let mut s = t;
+    while s < ns {
+        let l = *base.add(s * stride + 1);
+        let m = *base.add(s * stride);
+        *sw.add(s) = if l > 0.0 && mm != f32::NEG_INFINITY { exp2_approx(m - mm) } else { 0.0 };
+        s += 128;
+    }
+    _syncthreads();
+    let mut lt = 0.0f32;
+    let mut s = 0usize;
+    while s < ns {
+        lt += *base.add(s * stride + 1) * *sw.add(s);
+        s += 1;
+    }
+    let inv = if lt > 0.0 { 1.0 / lt } else { 0.0 };
+
+    // 4 warps = 128 threads; each warp reduces and quantizes 1 32-element block per iteration.
+    let mut b32 = wid;
+    while b32 < n_blk {
+        let d = b32 * 32 + lane;
+        let mut o = 0.0f32;
+        let mut s = 0usize;
+        while s < ns {
+            let w = *sw.add(s);
+            if w != 0.0 {
+                o += *base.add(s * stride + 2 + d) * w;
+            }
+            s += 1;
+        }
+        let v = o * inv;
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_max_f32(av);
+        let dq = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let sc = v * id;
+        let mut qi = if sc >= 0.0 { (sc + 0.5) as i32 } else { (sc - 0.5) as i32 };
+        if qi > 127 {
+            qi = 127;
+        } else if qi < -127 {
+            qi = -127;
+        }
+        let sum_q = warp_sum_i32(qi);
+        let dst = out_act.add((bh * n_blk + b32) * 40);
+        if lane == 0 {
+            *(dst as *mut f32) = dq;
+            *(dst.add(4) as *mut i32) = sum_q;
+        }
+        *dst.add(8 + lane) = (qi as i8) as u8;
+        b32 += 4;
     }
 }
 

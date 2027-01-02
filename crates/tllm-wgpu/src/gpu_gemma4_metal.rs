@@ -10,7 +10,9 @@
 //!   kernel keeping each weight block loaded once across up to 8 activation rows, eliminating the
 //!   `GEMM_MIN_ROWS = 8` cliff for speculative verify (`m = 5`) and small prefill chunks.
 //! * `inference/seismic/native-library/metal/packets.h:127-147` — exact `byte_floats`
-//!   (`| 0x64006400u`) unpacking compiled with `compile_safe_msl_library` (`MTLMathMode::Safe`).
+//!   (`| 0x64006400u`) unpacking; pure linear GEMV/MMA kernels compile with
+//!   `compile_fast_msl_library` (`MTLMathMode::Fast`) while nonlinear kernels compile with
+//!   `compile_safe_msl_library` (`MTLMathMode::Safe`).
 //!
 //! Decodes directly from raw GGUF AoS blocks (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`),
 //! passes kernel params inline via `setBytes` (no `PARAM_SLOTS` ring), and reads logits / greedy
@@ -36,8 +38,8 @@ use crate::gpu_gemma4::BatchOut;
 use crate::gpu_gemma4_shaders::G4_MAX_HD;
 use crate::gpu_sample::{SampleReq, SAMPLE_CHUNK, SAMPLE_MAX_PARTS};
 use crate::metal_concurrent::{
-    compile_safe_msl_library, contents_f32, contents_f32_mut, create_compute_pipeline, new_command_queue, pooled,
-    raw_device, ConcurrentEncoder, METAL_BYTE_FLOATS_MSL,
+    compile_fast_msl_library, compile_safe_msl_library, contents_f32, contents_f32_mut, create_compute_pipeline,
+    new_command_queue, pooled, raw_device, ConcurrentEncoder, METAL_BYTE_FLOATS_MSL,
 };
 use crate::metal_mem::{alloc_shared, raw_buffer};
 
@@ -314,7 +316,12 @@ struct MtlPipes {
     q5k_l8_r2: usize,
     #[allow(dead_code)]
     q8_0_l16_r2: usize,
+    q8_0_l8_r2_s4: usize,
+    q8_0_v4_r2_s2: usize,
+    #[allow(dead_code)]
+    q4k_llama_r2: usize,
     q6k_llama_r2: usize,
+    #[allow(dead_code)]
     q8_0_llama_r2: usize,
     f32_sg1: usize,
     q4k_x: QuantExtraPipes,
@@ -373,73 +380,80 @@ impl MtlPipes {
     }
 
     fn compile(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
-        let src = build_msl_source();
-        let lib = compile_safe_msl_library(device, &src)?;
-        let mut all = Vec::with_capacity(144);
-        let lanes =
-            |all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>, prefix: &str| -> Result<LanePipes> {
-                Ok(LanePipes {
-                    l8: Self::add_pipe(device, &lib, all, &format!("{prefix}_l8"))?,
-                    l16: Self::add_pipe(device, &lib, all, &format!("{prefix}_l16"))?,
-                    l32: Self::add_pipe(device, &lib, all, &format!("{prefix}_l32"))?,
-                    batch: Self::add_pipe(device, &lib, all, &format!("{prefix}_batch"))?,
-                })
-            };
+        // Pure linear multiply-add kernels (no tanh/rsqrt/exp/softcap/gelu) compile with fast math;
+        // all nonlinear and fused-norm/gelu kernels stay in the safe-math library.
+        let fast_lib = compile_fast_msl_library(device, &build_fast_msl_source())?;
+        let safe_lib = compile_safe_msl_library(device, &build_safe_msl_source())?;
+        let mut all = Vec::with_capacity(147);
+        let lanes = |lib: &ProtocolObject<dyn MTLLibrary>,
+                     all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+                     prefix: &str|
+         -> Result<LanePipes> {
+            Ok(LanePipes {
+                l8: Self::add_pipe(device, lib, all, &format!("{prefix}_l8"))?,
+                l16: Self::add_pipe(device, lib, all, &format!("{prefix}_l16"))?,
+                l32: Self::add_pipe(device, lib, all, &format!("{prefix}_l32"))?,
+                batch: Self::add_pipe(device, lib, all, &format!("{prefix}_batch"))?,
+            })
+        };
         let mma_batch = |all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
                          prefix: &str|
          -> Result<MmaBatchPipes> {
             Ok(MmaBatchPipes {
-                m8: Self::add_pipe(device, &lib, all, &format!("{prefix}_m8"))?,
-                m16: Self::add_pipe(device, &lib, all, &format!("{prefix}_m16"))?,
-                m32: Self::add_pipe(device, &lib, all, &format!("{prefix}_m32"))?,
-                m8_k2: Self::add_pipe(device, &lib, all, &format!("{prefix}_m8_k2"))?,
-                m16_k2: Self::add_pipe(device, &lib, all, &format!("{prefix}_m16_k2"))?,
-                m32_k2: Self::add_pipe(device, &lib, all, &format!("{prefix}_m32_k2"))?,
+                m8: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m8"))?,
+                m16: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m16"))?,
+                m32: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m32"))?,
+                m8_k2: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m8_k2"))?,
+                m16_k2: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m16_k2"))?,
+                m32_k2: Self::add_pipe(device, &fast_lib, all, &format!("{prefix}_m32_k2"))?,
             })
         };
         let mma_gu = |all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
                       prefix: &str|
          -> Result<MmaGuPipes> {
             Ok(MmaGuPipes {
-                m8: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_m8"))?,
-                m16: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_m16"))?,
-                m32: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_m32"))?,
+                m8: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_m8"))?,
+                m16: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_m16"))?,
+                m32: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_m32"))?,
             })
         };
         let qextra = |all: &mut Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
                       prefix: &str|
          -> Result<QuantExtraPipes> {
             Ok(QuantExtraPipes {
-                gu_l8: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_l8"))?,
-                gu_l16: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_l16"))?,
-                gu_l32: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_l32"))?,
-                gu_batch: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_batch"))?,
-                addrms: Self::add_pipe(device, &lib, all, &format!("{prefix}_addrms"))?,
-                gu_addrms: Self::add_pipe(device, &lib, all, &format!("{prefix}_gu_addrms"))?,
+                gu_l8: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_l8"))?,
+                gu_l16: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_l16"))?,
+                gu_l32: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_l32"))?,
+                gu_batch: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_batch"))?,
+                addrms: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_addrms"))?,
+                gu_addrms: Self::add_pipe(device, &safe_lib, all, &format!("{prefix}_gu_addrms"))?,
             })
         };
-        let q4k = lanes(&mut all, "g4_mv_q4k")?;
-        let q5k = lanes(&mut all, "g4_mv_q5k")?;
-        let q6k = lanes(&mut all, "g4_mv_q6k")?;
-        let q8_0 = lanes(&mut all, "g4_mv_q8_0")?;
-        let bf16 = lanes(&mut all, "g4_mv_bf16")?;
-        let f16 = lanes(&mut all, "g4_mv_f16")?;
-        let f32_v4 = lanes(&mut all, "g4_mv_f32")?;
-        let q4k_l8_r2 = Self::add_pipe(device, &lib, &mut all, "g4_mv_q4k_l8_r2")?;
-        let q5k_l8_r2 = Self::add_pipe(device, &lib, &mut all, "g4_mv_q5k_l8_r2")?;
-        let q8_0_l16_r2 = Self::add_pipe(device, &lib, &mut all, "g4_mv_q8_0_l16_r2")?;
-        let q6k_llama_r2 = Self::add_pipe(device, &lib, &mut all, "g4_mv_q6k_llama_r2")?;
-        let q8_0_llama_r2 = Self::add_pipe(device, &lib, &mut all, "g4_mv_q8_0_llama_r2")?;
-        let f32_sg1 = Self::add_pipe(device, &lib, &mut all, "g4_mv_f32_sg1")?;
+        let q4k = lanes(&fast_lib, &mut all, "g4_mv_q4k")?;
+        let q5k = lanes(&fast_lib, &mut all, "g4_mv_q5k")?;
+        let q6k = lanes(&fast_lib, &mut all, "g4_mv_q6k")?;
+        let q8_0 = lanes(&fast_lib, &mut all, "g4_mv_q8_0")?;
+        let bf16 = lanes(&fast_lib, &mut all, "g4_mv_bf16")?;
+        let f16 = lanes(&fast_lib, &mut all, "g4_mv_f16")?;
+        let f32_v4 = lanes(&fast_lib, &mut all, "g4_mv_f32")?;
+        let q4k_l8_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q4k_l8_r2")?;
+        let q5k_l8_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q5k_l8_r2")?;
+        let q8_0_l16_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q8_0_l16_r2")?;
+        let q8_0_l8_r2_s4 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q8_0_l8_r2_s4")?;
+        let q8_0_v4_r2_s2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q8_0_v4_r2_s2")?;
+        let q4k_llama_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q4k_llama_r2")?;
+        let q6k_llama_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q6k_llama_r2")?;
+        let q8_0_llama_r2 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_q8_0_llama_r2")?;
+        let f32_sg1 = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_f32_sg1")?;
         let q4k_x = qextra(&mut all, "g4_mv_q4k")?;
         let q5k_x = qextra(&mut all, "g4_mv_q5k")?;
         let q6k_x = qextra(&mut all, "g4_mv_q6k")?;
         let q8_0_x = qextra(&mut all, "g4_mv_q8_0")?;
-        let bf16_gu = lanes(&mut all, "g4_mv_bf16_gu")?;
-        let f16_gu = lanes(&mut all, "g4_mv_f16_gu")?;
-        let f32_gu = lanes(&mut all, "g4_mv_f32_gu")?;
-        let f32_sc = Self::add_pipe(device, &lib, &mut all, "g4_mv_f32_scalar")?;
-        let f32_sc_batch = Self::add_pipe(device, &lib, &mut all, "g4_mv_f32_scalar_batch")?;
+        let bf16_gu = lanes(&safe_lib, &mut all, "g4_mv_bf16_gu")?;
+        let f16_gu = lanes(&safe_lib, &mut all, "g4_mv_f16_gu")?;
+        let f32_gu = lanes(&safe_lib, &mut all, "g4_mv_f32_gu")?;
+        let f32_sc = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_f32_scalar")?;
+        let f32_sc_batch = Self::add_pipe(device, &fast_lib, &mut all, "g4_mv_f32_scalar_batch")?;
         let q4k_mma = mma_batch(&mut all, "g4_mma_q4k")?;
         let q5k_mma = mma_batch(&mut all, "g4_mma_q5k")?;
         let q6k_mma = mma_batch(&mut all, "g4_mma_q6k")?;
@@ -450,22 +464,22 @@ impl MtlPipes {
         let q5k_gu_mma = mma_gu(&mut all, "g4_mma_q5k")?;
         let q6k_gu_mma = mma_gu(&mut all, "g4_mma_q6k")?;
         let q8_0_gu_mma = mma_gu(&mut all, "g4_mma_q8_0")?;
-        let copy = Self::add_pipe(device, &lib, &mut all, "g4_copy")?;
-        let rms_norm = Self::add_pipe(device, &lib, &mut all, "g4_rms_norm")?;
-        let rms_add = Self::add_pipe(device, &lib, &mut all, "g4_rms_add")?;
-        let gelu_mul = Self::add_pipe(device, &lib, &mut all, "g4_gelu_mul")?;
-        let qkv = Self::add_pipe(device, &lib, &mut all, "g4_qkv")?;
-        let attn_split = Self::add_pipe(device, &lib, &mut all, "g4_attn_split")?;
-        let attn_combine = Self::add_pipe(device, &lib, &mut all, "g4_attn_combine")?;
-        let attn_prefill = Self::add_pipe(device, &lib, &mut all, "g4_attn_prefill")?;
-        let ple_gate = Self::add_pipe(device, &lib, &mut all, "g4_ple_gate")?;
-        let ple_in = Self::add_pipe(device, &lib, &mut all, "g4_ple_in")?;
-        let add_rms = Self::add_pipe(device, &lib, &mut all, "g4_add_rms")?;
-        let add_rms4 = Self::add_pipe(device, &lib, &mut all, "g4_add_rms4")?;
-        let add_rms2 = Self::add_pipe(device, &lib, &mut all, "g4_add_rms2")?;
-        let scale_softcap = Self::add_pipe(device, &lib, &mut all, "g4_scale_softcap")?;
-        let argmax_part = Self::add_pipe(device, &lib, &mut all, "g4_argmax_part")?;
-        let argmax_final = Self::add_pipe(device, &lib, &mut all, "g4_argmax_final")?;
+        let copy = Self::add_pipe(device, &safe_lib, &mut all, "g4_copy")?;
+        let rms_norm = Self::add_pipe(device, &safe_lib, &mut all, "g4_rms_norm")?;
+        let rms_add = Self::add_pipe(device, &safe_lib, &mut all, "g4_rms_add")?;
+        let gelu_mul = Self::add_pipe(device, &safe_lib, &mut all, "g4_gelu_mul")?;
+        let qkv = Self::add_pipe(device, &safe_lib, &mut all, "g4_qkv")?;
+        let attn_split = Self::add_pipe(device, &safe_lib, &mut all, "g4_attn_split")?;
+        let attn_combine = Self::add_pipe(device, &safe_lib, &mut all, "g4_attn_combine")?;
+        let attn_prefill = Self::add_pipe(device, &safe_lib, &mut all, "g4_attn_prefill")?;
+        let ple_gate = Self::add_pipe(device, &safe_lib, &mut all, "g4_ple_gate")?;
+        let ple_in = Self::add_pipe(device, &safe_lib, &mut all, "g4_ple_in")?;
+        let add_rms = Self::add_pipe(device, &safe_lib, &mut all, "g4_add_rms")?;
+        let add_rms4 = Self::add_pipe(device, &safe_lib, &mut all, "g4_add_rms4")?;
+        let add_rms2 = Self::add_pipe(device, &safe_lib, &mut all, "g4_add_rms2")?;
+        let scale_softcap = Self::add_pipe(device, &safe_lib, &mut all, "g4_scale_softcap")?;
+        let argmax_part = Self::add_pipe(device, &safe_lib, &mut all, "g4_argmax_part")?;
+        let argmax_final = Self::add_pipe(device, &safe_lib, &mut all, "g4_argmax_final")?;
         Ok(Self {
             all,
             q4k,
@@ -478,6 +492,9 @@ impl MtlPipes {
             q4k_l8_r2,
             q5k_l8_r2,
             q8_0_l16_r2,
+            q8_0_l8_r2_s4,
+            q8_0_v4_r2_s2,
+            q4k_llama_r2,
             q6k_llama_r2,
             q8_0_llama_r2,
             f32_sg1,
@@ -597,12 +614,20 @@ impl MtlPipes {
             GgmlType::F32 => n_in / 4,
             _ => 1,
         };
-        // Wave 4B-Metal: llama.cpp NSG=2 (64 thr, NR0=2) Q6_K/Q8_0 kernels and 1-row/sg F32.
-        if ty == GgmlType::Q6K && n_in >= 512 && n_out >= 256 {
-            return (self.q6k_llama_r2, 4, 1, 64);
+        // Wave 4B/9C-Metal: proven M2 Ultra routing.
+        // - Q8_0: char4 coalesced R=2 kernels (`l8_r2_s4`: 728.9 GB/s @ nr=262144, 674.4 GB/s @
+        //   nr=10240; `v4_r2_s2`: 357.5 GB/s @ nr=2560, +52% vs l8_r2_s4).
+        // - Q6K: `q6k_llama_r2` only for large outputs (`>= 16384`, 558 GB/s); interior projections
+        //   fall through to `l8` (16 rows/TG, 128 thr).
+        // - Q4K: avoid scalar `q4k_llama_r2`; route `>= 16384` to `q4k_l8_r2` and `>= 1024` to `l8`.
+        if ty == GgmlType::Q8_0 && n_out >= 8192 && n_out.is_multiple_of(2) {
+            return (self.q8_0_l8_r2_s4, 32, 1, 128);
         }
-        if ty == GgmlType::Q8_0 && n_in >= 512 && n_out >= 1024 && n_blocks >= 16 {
-            return (self.q8_0_llama_r2, 4, 1, 64);
+        if ty == GgmlType::Q8_0 && n_out >= 256 && n_out.is_multiple_of(2) && n_in >= 512 {
+            return (self.q8_0_v4_r2_s2, 4, 1, 64);
+        }
+        if ty == GgmlType::Q6K && n_in >= 512 && n_out >= 16384 && n_out.is_multiple_of(2) {
+            return (self.q6k_llama_r2, 4, 1, 64);
         }
         if ty == GgmlType::F32
             && n_in <= 1024
@@ -2491,11 +2516,29 @@ impl MetalGemma4 {
             let (cos, sin) = if l.swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
             let kc = gs.k[l.kv_src].as_ref().context("missing K cache")?;
             let vc = gs.v[l.kv_src].as_ref().context("missing V cache")?;
-            // Shared-KV layers own no K/V writeback, so fuse Q RMSNorm + RoPE directly into attention!
-            let fuse_qnorm = !l.has_kv && l.n_rot.is_multiple_of(8) && l.hd.is_multiple_of(4);
-            if !fuse_qnorm {
+            // Shared-KV layers own no K/V writeback, so fuse Q RMSNorm + RoPE directly into attention
+            // and skip `g4_qkv` + its barrier. On owned-KV layers with `n_splits == 1`, fuse Q norm +
+            // RoPE into attention as well (`g4_qkv` still runs K/V writeback + barrier with `n_qh = 0`).
+            let can_fuse_qnorm = l.n_rot.is_multiple_of(8) && l.hd.is_multiple_of(4);
+            let n_splits_m1 = if m == 1 {
+                let len = pos0 + 1;
+                let window = if l.swa { desc.window } else { 0 };
+                let k_start = if window > 0 { len.saturating_sub(window) } else { 0 };
+                let span = len - k_start;
+                if span <= SPLIT_MIN_LEN {
+                    1
+                } else {
+                    let chunk = span.div_ceil(MAX_SPLITS).max(128).next_multiple_of(128);
+                    span.div_ceil(chunk)
+                }
+            } else {
+                1
+            };
+            let fuse_qnorm = can_fuse_qnorm && (!l.has_kv || n_splits_m1 == 1);
+            if l.has_kv || !fuse_qnorm {
+                let qkv_nq = if fuse_qnorm { 0 } else { l.n_head };
                 let qkv_prm = QkvMslParams {
-                    n_qh: l.n_head as u32,
+                    n_qh: qkv_nq as u32,
                     n_kvh: if l.has_kv { l.n_kv as u32 } else { 0 },
                     hd: l.hd as u32,
                     n_rot: l.n_rot as u32,
@@ -2504,7 +2547,7 @@ impl MetalGemma4 {
                     row_off: 0,
                     _p: 0,
                 };
-                let slots = if l.has_kv { l.n_head + 2 * l.n_kv } else { l.n_head };
+                let slots = qkv_nq + if l.has_kv { 2 * l.n_kv } else { 0 };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
                 unsafe {
                     ce.dispatch_threadgroups(
@@ -2844,13 +2887,15 @@ fn hash2(mut a: u32, mut b: u32) -> u32 {
     h
 }
 
-/// Generate the complete safe-math MSL source for all Gemma 4 kernels.
-fn build_msl_source() -> String {
-    let mut s = String::with_capacity(192 * 1024);
+/// Generate the fast-math MSL source for pure linear GEMV/MMA kernels only.
+///
+/// Contains NO nonlinear functions (`tanh`, `rsqrt`, `exp`, `gelu_tanh_f32`, or `softcap`).
+fn build_fast_msl_source() -> String {
+    let mut s = String::with_capacity(96 * 1024);
     s.push_str("#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n\n");
     s.push_str(METAL_BYTE_FLOATS_MSL);
-    s.push_str(MSL_COMMON);
-    // Simdgroup GEMV (`m == 1`, LANES ∈ {8, 16, 32}) + fused gate/up+gelu + batched matvec (`m >= 2`).
+    s.push_str(MSL_COMMON_LINEAR);
+    // Simdgroup GEMV (`m == 1`, LANES ∈ {8, 16, 32}) + batched linear matvec (`m >= 2`).
     for lanes in [8usize, 16, 32] {
         push_q4k_gemv(&mut s, lanes);
         push_q5k_gemv(&mut s, lanes);
@@ -2862,6 +2907,20 @@ fn build_msl_source() -> String {
     }
     push_r2_lm_head_gemvs(&mut s);
     push_wave4b_gemvs(&mut s);
+    s.push_str(MSL_BATCH_MATVECS);
+    s.push_str(MSL_SG_MMA_DEFS);
+    s.push_str(MSL_SG_MMA_MV_KERNELS);
+    s.push_str(MSL_SG_MMA_UNDEFS);
+    s
+}
+
+/// Generate the safe-math MSL source for nonlinear, fused-norm/gelu, attention, and argmax kernels.
+fn build_safe_msl_source() -> String {
+    let mut s = String::with_capacity(128 * 1024);
+    s.push_str("#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n\n");
+    s.push_str(METAL_BYTE_FLOATS_MSL);
+    s.push_str(MSL_COMMON_LINEAR);
+    s.push_str(MSL_COMMON_NONLINEAR);
     for lanes in [8usize, 16, 32] {
         push_q4k_gu(&mut s, lanes);
         push_q5k_gu(&mut s, lanes);
@@ -2875,14 +2934,15 @@ fn build_msl_source() -> String {
         push_addrms_kernel(&mut s, ty, false);
         push_addrms_kernel(&mut s, ty, true);
     }
-    s.push_str(MSL_BATCH_MATVECS);
     s.push_str(MSL_BATCH_GATE_UP);
-    s.push_str(MSL_SG_MMA_BATCH);
+    s.push_str(MSL_SG_MMA_DEFS);
+    s.push_str(MSL_SG_MMA_GU_KERNELS);
+    s.push_str(MSL_SG_MMA_UNDEFS);
     s.push_str(MSL_GEMMA4_OPS);
     s
 }
 
-const MSL_COMMON: &str = r#"
+const MSL_COMMON_LINEAR: &str = r#"
 struct MatvecParams {
     uint n_in;
     uint n_out;
@@ -3035,11 +3095,6 @@ struct ArgmaxParams {
 inline float4 signed_bytes(uint word) { return byte_floats(word ^ 0x80808080u, 1152.0h); }
 inline float4 q6_bytes(uint word) { return byte_floats(word, 1056.0h); }
 
-inline float gelu_tanh_f32(float g) {
-    float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
-    return 0.5f * g * (1.0f + tanh(inner));
-}
-
 inline uint sc_byte(uint k, uint s0, uint s1, uint s2) {
     uint w = (k < 4u) ? s0 : ((k < 8u) ? s1 : s2);
     return (w >> ((k & 3u) * 8u)) & 0xffu;
@@ -3074,6 +3129,13 @@ inline float reduce_lanes(float v) {
     v += simd_shuffle_xor(v, ushort(2));
     v += simd_shuffle_xor(v, ushort(1));
     return v;
+}
+"#;
+
+const MSL_COMMON_NONLINEAR: &str = r#"
+inline float gelu_tanh_f32(float g) {
+    float inner = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+    return 0.5f * g * (1.0f + tanh(inner));
 }
 
 inline float tg_sum_256(float v, uint lane, uint sg, threadgroup float* smem) {
@@ -3908,19 +3970,242 @@ kernel void g4_mv_q8_0_l16_r2(
     if (valid0 && lane == 0u) out[p.out_off + row0] = acc0;
     if (valid1 && lane == 0u) out[p.out_off + row1] = acc1;
 }
+
+kernel void g4_mv_q8_0_l8_r2_s4(
+    const device uchar* w [[buffer(0)]],
+    const device float4* x4 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint sub = tid >> 3u;
+    const uint lane = tid & 7u;
+    const uint row0 = wg.x * 32u + sub * 2u;
+    const uint row1 = row0 + 1u;
+    const bool valid0 = (row0 < p.n_out);
+    const bool valid1 = (row1 < p.n_out);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (valid0) {
+        const uint n_blocks = p.n_in >> 5u;
+        const ulong rb = ulong(p.row_bytes);
+        const device uchar* r0 = w + ulong(p.byte_off) + ulong(row0) * rb;
+        const device uchar* r1 = r0 + rb;
+        const ulong qoff = 2ul + ulong(lane) * 4ul;
+        for (uint b = 0u; b < n_blocks; ++b, r0 += 34ul, r1 += 34ul) {
+            const float d0 = load_f16_2b(r0, 0ul);
+            const char4 q0 = *reinterpret_cast<const device char4*>(r0 + qoff);
+            float d1 = 0.0f;
+            char4 q1 = char4(0);
+            if (valid1) {
+                d1 = load_f16_2b(r1, 0ul);
+                q1 = *reinterpret_cast<const device char4*>(r1 + qoff);
+            }
+            const float4 xv = x4[b * 8u + lane];
+            acc0 += d0 * dot(float4(q0), xv);
+            if (valid1) {
+                acc1 += d1 * dot(float4(q1), xv);
+            }
+        }
+    }
+    acc0 = reduce_lanes<8u>(acc0);
+    acc1 = reduce_lanes<8u>(acc1);
+    if (valid0 && lane == 0u) out[p.out_off + row0] = acc0;
+    if (valid1 && lane == 0u) out[p.out_off + row1] = acc1;
+}
+
+kernel void g4_mv_q8_0_v4_r2_s2(
+    const device uchar* w [[buffer(0)]],
+    const device float4* x4 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint sgitg = tid >> 5u;
+    const uint tiisg = tid & 31u;
+    const uint row0 = (wg.x * 2u + sgitg) * 2u;
+    const uint row1 = row0 + 1u;
+    const bool valid0 = (row0 < p.n_out);
+    const bool valid1 = (row1 < p.n_out);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (valid0) {
+        const uint n_blocks = p.n_in >> 5u;
+        const uint ib0 = tiisg >> 3u;
+        const uint il = tiisg & 7u;
+        const ulong rb = ulong(p.row_bytes);
+        const device uchar* r0 = w + ulong(p.byte_off) + ulong(row0) * rb + ulong(ib0) * 34ul;
+        const device uchar* r1 = r0 + rb;
+        const ulong qoff = 2ul + ulong(il) * 4ul;
+        for (uint b = ib0; b < n_blocks; b += 4u, r0 += 136ul, r1 += 136ul) {
+            const float d0 = load_f16_2b(r0, 0ul);
+            const char4 q0 = *reinterpret_cast<const device char4*>(r0 + qoff);
+            float d1 = 0.0f;
+            char4 q1 = char4(0);
+            if (valid1) {
+                d1 = load_f16_2b(r1, 0ul);
+                q1 = *reinterpret_cast<const device char4*>(r1 + qoff);
+            }
+            const float4 xv = x4[b * 8u + il];
+            acc0 += d0 * dot(float4(q0), xv);
+            if (valid1) {
+                acc1 += d1 * dot(float4(q1), xv);
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (tiisg == 0u) {
+        if (valid0) out[p.out_off + row0] = acc0;
+        if (valid1) out[p.out_off + row1] = acc1;
+    }
+}
 "#,
     );
 }
 
-/// Wave 4B-Metal GEMV kernels:
-/// - `g4_mv_q6k_llama_r2`: NSG=2 (64 threads/TG), NR0=2 rows/sg (4 rows/TG), byte-wise loads
-///   with `half` scale adopted from `llama.cpp`'s `kernel_mul_mv_q6_K_f32_impl`.
+/// Wave 4B/9C-Metal GEMV kernels:
+/// - `g4_mv_q4k_llama_r2`: NSG=2 (64 threads/TG), NR0=2 rows/sg (4 rows/TG), verbatim from
+///   `llama.cpp`'s `kernel_mul_mv_q4_K_f32_impl`: nibbles kept in-place, `1/256` & `1/16` factored
+///   outside the inner loop, branchless `ushort sc16[4]` scale unpack once per block.
+/// - `g4_mv_q6k_llama_r2`: NSG=2 (64 threads/TG), NR0=2 rows/sg (4 rows/TG), `uint` 2-byte aligned
+///   loads + dual-row issue + `i+2` software prefetch adopted from `llama.cpp`.
 /// - `g4_mv_q8_0_llama_r2`: NSG=2 (64 threads/TG), NR0=2 rows/sg (4 rows/TG), coalesced 8-byte
-///   `qs` reads (2-byte aligned `ushort` loads + `signed_bytes`), `half` scale, `simd_sum`.
+///   `qs` reads (`load_u32_2b` + `signed_bytes`), `half` scale, dual-row issue + `ib+8` prefetch.
 /// - `g4_mv_f32_sg1`: NSG=4 (128 threads/TG), 1 row/sg (4 rows/TG), `float4` dot.
 fn push_wave4b_gemvs(s: &mut String) {
     s.push_str(
         r#"
+kernel void g4_mv_q4k_llama_r2(
+    const device uchar* w [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant MatvecParams& p [[buffer(3)]],
+    uint3 wg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint sgitg = tid >> 5u;
+    const uint tiisg = tid & 31u;
+
+    constexpr ushort kmask1 = 0x3f3f;
+    constexpr ushort kmask2 = 0x0f0f;
+    constexpr ushort kmask3 = 0xc0c0;
+
+    const uint ix = tiisg >> 3u;  // 0...3
+    const uint it = tiisg & 7u;   // 0...7
+    const uint iq = it >> 2u;     // 0 or 1
+    const uint ir = it & 3u;      // 0...3
+
+    const uint nb = p.n_in >> 8u;
+    const uint first_row = (wg.x * 2u + sgitg) * 2u;
+    const bool valid0 = (first_row < p.n_out);
+    const bool valid1 = (first_row + 1u < p.n_out);
+
+    float sumf0 = 0.0f;
+    float sumf1 = 0.0f;
+
+    if (valid0) {
+        const ulong rb = ulong(p.row_bytes);
+        const device uchar* row0 = w + ulong(p.byte_off) + ulong(first_row) * rb;
+        const device uchar* row1 = row0 + rb;
+        const device float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
+
+        float yl[16];
+        float yh[16];
+        ushort sc16[4];
+        thread const uchar* sc8 = reinterpret_cast<thread const uchar*>(sc16);
+
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            float4 sumy = float4(0.0f);
+
+            for (short i = 0; i < 8; ++i) {
+                yl[i + 0] = y4[i +   0]; sumy[0] += yl[i + 0];
+                yl[i + 8] = y4[i +  32]; sumy[1] += yl[i + 8];
+                yh[i + 0] = y4[i + 128]; sumy[2] += yh[i + 0];
+                yh[i + 8] = y4[i + 160]; sumy[3] += yh[i + 8];
+            }
+
+            const ulong boff = ulong(ib) * 144ul;
+
+            {
+                const device half*   dh = reinterpret_cast<const device half*>(row0 + boff);
+                const device ushort* sc = reinterpret_cast<const device ushort*>(row0 + boff + 4ul) + iq;
+                const device ushort* q1 = reinterpret_cast<const device ushort*>(row0 + boff + 16ul) + 16u * iq + 4u * ir;
+                const device ushort* q2 = q1 + 32u;
+
+                sc16[0] = ushort(sc[0] & kmask1);
+                sc16[1] = ushort(sc[2] & kmask1);
+                sc16[2] = ushort(((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2));
+                sc16[3] = ushort(((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2));
+
+                float4 acc1 = float4(0.0f);
+                float4 acc2 = float4(0.0f);
+
+                #pragma unroll
+                for (short i = 0; i < 4; ++i) {
+                    acc1[0] += yl[2 * i + 0] * (q1[i] & 0x000F);
+                    acc1[1] += yl[2 * i + 1] * (q1[i] & 0x0F00);
+                    acc1[2] += yl[2 * i + 8] * (q1[i] & 0x00F0);
+                    acc1[3] += yl[2 * i + 9] * (q1[i] & 0xF000);
+                    acc2[0] += yh[2 * i + 0] * (q2[i] & 0x000F);
+                    acc2[1] += yh[2 * i + 1] * (q2[i] & 0x0F00);
+                    acc2[2] += yh[2 * i + 8] * (q2[i] & 0x00F0);
+                    acc2[3] += yh[2 * i + 9] * (q2[i] & 0xF000);
+                }
+
+                sumf0 += float(dh[0]) * ((acc1[0] + (1.0f / 256.0f) * acc1[1]) * float(sc8[0]) +
+                                         (acc1[2] + (1.0f / 256.0f) * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f) +
+                                         (acc2[0] + (1.0f / 256.0f) * acc2[1]) * float(sc8[4]) +
+                                         (acc2[2] + (1.0f / 256.0f) * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f)) -
+                         float(dh[1]) * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                                         sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+            }
+            if (valid1) {
+                const device half*   dh = reinterpret_cast<const device half*>(row1 + boff);
+                const device ushort* sc = reinterpret_cast<const device ushort*>(row1 + boff + 4ul) + iq;
+                const device ushort* q1 = reinterpret_cast<const device ushort*>(row1 + boff + 16ul) + 16u * iq + 4u * ir;
+                const device ushort* q2 = q1 + 32u;
+
+                sc16[0] = ushort(sc[0] & kmask1);
+                sc16[1] = ushort(sc[2] & kmask1);
+                sc16[2] = ushort(((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2));
+                sc16[3] = ushort(((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2));
+
+                float4 acc1 = float4(0.0f);
+                float4 acc2 = float4(0.0f);
+
+                #pragma unroll
+                for (short i = 0; i < 4; ++i) {
+                    acc1[0] += yl[2 * i + 0] * (q1[i] & 0x000F);
+                    acc1[1] += yl[2 * i + 1] * (q1[i] & 0x0F00);
+                    acc1[2] += yl[2 * i + 8] * (q1[i] & 0x00F0);
+                    acc1[3] += yl[2 * i + 9] * (q1[i] & 0xF000);
+                    acc2[0] += yh[2 * i + 0] * (q2[i] & 0x000F);
+                    acc2[1] += yh[2 * i + 1] * (q2[i] & 0x0F00);
+                    acc2[2] += yh[2 * i + 8] * (q2[i] & 0x00F0);
+                    acc2[3] += yh[2 * i + 9] * (q2[i] & 0xF000);
+                }
+
+                sumf1 += float(dh[0]) * ((acc1[0] + (1.0f / 256.0f) * acc1[1]) * float(sc8[0]) +
+                                         (acc1[2] + (1.0f / 256.0f) * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f) +
+                                         (acc2[0] + (1.0f / 256.0f) * acc2[1]) * float(sc8[4]) +
+                                         (acc2[2] + (1.0f / 256.0f) * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f)) -
+                         float(dh[1]) * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                                         sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+            }
+
+            y4 += 4u * 256u;
+        }
+    }
+
+    float res0 = simd_sum(sumf0);
+    float res1 = simd_sum(sumf1);
+    if (tiisg == 0u) {
+        if (valid0) out[p.out_off + first_row] = res0;
+        if (valid1) out[p.out_off + first_row + 1u] = res1;
+    }
+}
+
 kernel void g4_mv_q6k_llama_r2(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -3961,58 +4246,94 @@ kernel void g4_mv_q6k_llama_r2(
         const uint q_offset_l =  64u * ip + l0;
         const uint q_offset_h =  32u * ip + l0;
 
-        float yl[16];
-        for (uint i = ix; i < nb; i += 2u) {
-            const ulong boff = ulong(i) * 210ul;
-            const device float* y = x + i * 256u + y_offset;
+        if (ix < nb) {
+            const ulong boff0 = ulong(ix) * 210ul;
+            uint q1w0 = load_u32_2b(row0, boff0 + q_offset_l);
+            uint q2w0 = load_u32_2b(row0, boff0 + q_offset_l + 32ul);
+            uint qhw0 = load_u32_2b(row0, boff0 + 128ul + q_offset_h);
+            const device char* s0p = reinterpret_cast<const device char*>(row0 + boff0 + 192ul + is);
+            char4 sc0 = char4(s0p[0], s0p[2], s0p[4], s0p[6]);
+            float d0 = load_f16_2b(row0, boff0 + 208ul);
 
-            #pragma unroll
-            for (uint l = 0u; l < 4u; ++l) {
-                yl[4u * l + 0u] = y[l +  0u];
-                yl[4u * l + 1u] = y[l + 32u];
-                yl[4u * l + 2u] = y[l + 64u];
-                yl[4u * l + 3u] = y[l + 96u];
-            }
-
-            {
-                const device uchar* q1 = row0 + boff + q_offset_l;
-                const device uchar* q2 = q1 + 32u;
-                const device uchar* qh = row0 + boff + 128ul + q_offset_h;
-                const device char*  sc = reinterpret_cast<const device char*>(row0 + boff + 192ul + is);
-                float d = load_f16_2b(row0, boff + 208ul);
-
-                float4 sums = float4(0.0f);
-                #pragma unroll
-                for (uint l = 0u; l < 4u; ++l) {
-                    uchar v1 = q1[l];
-                    uchar v2 = q2[l];
-                    uchar vh = qh[l];
-                    sums.x += yl[4u * l + 0u] * float(int((v1 & 0x0Fu) | ((vh & kmask1) << 4u)) - 32);
-                    sums.y += yl[4u * l + 1u] * float(int((v2 & 0x0Fu) | ((vh & kmask2) << 2u)) - 32);
-                    sums.z += yl[4u * l + 2u] * float(int((v1 >> 4u)   | ((vh & kmask3) << 0u)) - 32);
-                    sums.w += yl[4u * l + 3u] * float(int((v2 >> 4u)   | ((vh & kmask4) >> 2u)) - 32);
-                }
-                sumf0 += d * (sums.x * float(sc[0]) + sums.y * float(sc[2]) + sums.z * float(sc[4]) + sums.w * float(sc[6]));
-            }
+            uint q1w1 = 0u, q2w1 = 0u, qhw1 = 0u;
+            char4 sc1 = char4(0);
+            float d1 = 0.0f;
             if (valid1) {
-                const device uchar* q1 = row1 + boff + q_offset_l;
-                const device uchar* q2 = q1 + 32u;
-                const device uchar* qh = row1 + boff + 128ul + q_offset_h;
-                const device char*  sc = reinterpret_cast<const device char*>(row1 + boff + 192ul + is);
-                float d = load_f16_2b(row1, boff + 208ul);
+                q1w1 = load_u32_2b(row1, boff0 + q_offset_l);
+                q2w1 = load_u32_2b(row1, boff0 + q_offset_l + 32ul);
+                qhw1 = load_u32_2b(row1, boff0 + 128ul + q_offset_h);
+                const device char* s1p = reinterpret_cast<const device char*>(row1 + boff0 + 192ul + is);
+                sc1 = char4(s1p[0], s1p[2], s1p[4], s1p[6]);
+                d1 = load_f16_2b(row1, boff0 + 208ul);
+            }
 
-                float4 sums = float4(0.0f);
+            float yl[16];
+            for (uint i = ix; i < nb; i += 2u) {
+                const uint ni = i + 2u;
+                uint nq1w0 = 0u, nq2w0 = 0u, nqhw0 = 0u;
+                char4 nsc0 = char4(0);
+                float nd0 = 0.0f;
+                uint nq1w1 = 0u, nq2w1 = 0u, nqhw1 = 0u;
+                char4 nsc1 = char4(0);
+                float nd1 = 0.0f;
+                if (ni < nb) {
+                    const ulong nboff = ulong(ni) * 210ul;
+                    nq1w0 = load_u32_2b(row0, nboff + q_offset_l);
+                    nq2w0 = load_u32_2b(row0, nboff + q_offset_l + 32ul);
+                    nqhw0 = load_u32_2b(row0, nboff + 128ul + q_offset_h);
+                    const device char* ns0p = reinterpret_cast<const device char*>(row0 + nboff + 192ul + is);
+                    nsc0 = char4(ns0p[0], ns0p[2], ns0p[4], ns0p[6]);
+                    nd0 = load_f16_2b(row0, nboff + 208ul);
+                    if (valid1) {
+                        nq1w1 = load_u32_2b(row1, nboff + q_offset_l);
+                        nq2w1 = load_u32_2b(row1, nboff + q_offset_l + 32ul);
+                        nqhw1 = load_u32_2b(row1, nboff + 128ul + q_offset_h);
+                        const device char* ns1p = reinterpret_cast<const device char*>(row1 + nboff + 192ul + is);
+                        nsc1 = char4(ns1p[0], ns1p[2], ns1p[4], ns1p[6]);
+                        nd1 = load_f16_2b(row1, nboff + 208ul);
+                    }
+                }
+
+                const device float* y = x + i * 256u + y_offset;
                 #pragma unroll
                 for (uint l = 0u; l < 4u; ++l) {
-                    uchar v1 = q1[l];
-                    uchar v2 = q2[l];
-                    uchar vh = qh[l];
-                    sums.x += yl[4u * l + 0u] * float(int((v1 & 0x0Fu) | ((vh & kmask1) << 4u)) - 32);
-                    sums.y += yl[4u * l + 1u] * float(int((v2 & 0x0Fu) | ((vh & kmask2) << 2u)) - 32);
-                    sums.z += yl[4u * l + 2u] * float(int((v1 >> 4u)   | ((vh & kmask3) << 0u)) - 32);
-                    sums.w += yl[4u * l + 3u] * float(int((v2 >> 4u)   | ((vh & kmask4) >> 2u)) - 32);
+                    yl[4u * l + 0u] = y[l +  0u];
+                    yl[4u * l + 1u] = y[l + 32u];
+                    yl[4u * l + 2u] = y[l + 64u];
+                    yl[4u * l + 3u] = y[l + 96u];
                 }
-                sumf1 += d * (sums.x * float(sc[0]) + sums.y * float(sc[2]) + sums.z * float(sc[4]) + sums.w * float(sc[6]));
+
+                {
+                    float4 sums = float4(0.0f);
+                    #pragma unroll
+                    for (uint l = 0u; l < 4u; ++l) {
+                        uchar v1 = uchar(q1w0 >> (l * 8u));
+                        uchar v2 = uchar(q2w0 >> (l * 8u));
+                        uchar vh = uchar(qhw0 >> (l * 8u));
+                        sums.x += yl[4u * l + 0u] * float(int((v1 & 0x0Fu) | ((vh & kmask1) << 4u)) - 32);
+                        sums.y += yl[4u * l + 1u] * float(int((v2 & 0x0Fu) | ((vh & kmask2) << 2u)) - 32);
+                        sums.z += yl[4u * l + 2u] * float(int((v1 >> 4u)   | ((vh & kmask3) << 0u)) - 32);
+                        sums.w += yl[4u * l + 3u] * float(int((v2 >> 4u)   | ((vh & kmask4) >> 2u)) - 32);
+                    }
+                    sumf0 += d0 * (sums.x * float(sc0.x) + sums.y * float(sc0.y) + sums.z * float(sc0.z) + sums.w * float(sc0.w));
+                }
+                if (valid1) {
+                    float4 sums = float4(0.0f);
+                    #pragma unroll
+                    for (uint l = 0u; l < 4u; ++l) {
+                        uchar v1 = uchar(q1w1 >> (l * 8u));
+                        uchar v2 = uchar(q2w1 >> (l * 8u));
+                        uchar vh = uchar(qhw1 >> (l * 8u));
+                        sums.x += yl[4u * l + 0u] * float(int((v1 & 0x0Fu) | ((vh & kmask1) << 4u)) - 32);
+                        sums.y += yl[4u * l + 1u] * float(int((v2 & 0x0Fu) | ((vh & kmask2) << 2u)) - 32);
+                        sums.z += yl[4u * l + 2u] * float(int((v1 >> 4u)   | ((vh & kmask3) << 0u)) - 32);
+                        sums.w += yl[4u * l + 3u] * float(int((v2 >> 4u)   | ((vh & kmask4) >> 2u)) - 32);
+                    }
+                    sumf1 += d1 * (sums.x * float(sc1.x) + sums.y * float(sc1.y) + sums.z * float(sc1.z) + sums.w * float(sc1.w));
+                }
+
+                q1w0 = nq1w0; q2w0 = nq2w0; qhw0 = nqhw0; sc0 = nsc0; d0 = nd0;
+                q1w1 = nq1w1; q2w1 = nq2w1; qhw1 = nqhw1; sc1 = nsc1; d1 = nd1;
             }
         }
     }
@@ -4052,25 +4373,46 @@ kernel void g4_mv_q8_0_llama_r2(
         const uint il  = tiisg & 3u;
         const uint ib0 = tiisg >> 2u;
 
-        for (uint ib = ib0; ib < nb; ib += 8u) {
-            const uint xb = ib * 8u + il * 2u;
-            const float4 yl0 = x4[xb];
-            const float4 yl1 = x4[xb + 1u];
-            const ulong boff = ulong(ib) * 34ul;
-
-            {
-                const device ushort* qsu = reinterpret_cast<const device ushort*>(row0 + boff + 2ul + ulong(il) * 8ul);
-                uint w0 = uint(qsu[0]) | (uint(qsu[1]) << 16u);
-                uint w1 = uint(qsu[2]) | (uint(qsu[3]) << 16u);
-                float d = load_f16_2b(row0, boff);
-                sumf0 += d * (dot(signed_bytes(w0), yl0) + dot(signed_bytes(w1), yl1));
-            }
+        if (ib0 < nb) {
+            const ulong boff0 = ulong(ib0) * 34ul;
+            uint w0_0 = load_u32_2b(row0, boff0 + 2ul + ulong(il) * 8ul);
+            uint w1_0 = load_u32_2b(row0, boff0 + 6ul + ulong(il) * 8ul);
+            float d0 = load_f16_2b(row0, boff0);
+            uint w0_1 = 0u, w1_1 = 0u;
+            float d1 = 0.0f;
             if (valid1) {
-                const device ushort* qsu = reinterpret_cast<const device ushort*>(row1 + boff + 2ul + ulong(il) * 8ul);
-                uint w0 = uint(qsu[0]) | (uint(qsu[1]) << 16u);
-                uint w1 = uint(qsu[2]) | (uint(qsu[3]) << 16u);
-                float d = load_f16_2b(row1, boff);
-                sumf1 += d * (dot(signed_bytes(w0), yl0) + dot(signed_bytes(w1), yl1));
+                w0_1 = load_u32_2b(row1, boff0 + 2ul + ulong(il) * 8ul);
+                w1_1 = load_u32_2b(row1, boff0 + 6ul + ulong(il) * 8ul);
+                d1 = load_f16_2b(row1, boff0);
+            }
+
+            for (uint ib = ib0; ib < nb; ib += 8u) {
+                const uint nib = ib + 8u;
+                uint nw0_0 = 0u, nw1_0 = 0u, nw0_1 = 0u, nw1_1 = 0u;
+                float nd0 = 0.0f, nd1 = 0.0f;
+                if (nib < nb) {
+                    const ulong nboff = ulong(nib) * 34ul;
+                    nw0_0 = load_u32_2b(row0, nboff + 2ul + ulong(il) * 8ul);
+                    nw1_0 = load_u32_2b(row0, nboff + 6ul + ulong(il) * 8ul);
+                    nd0 = load_f16_2b(row0, nboff);
+                    if (valid1) {
+                        nw0_1 = load_u32_2b(row1, nboff + 2ul + ulong(il) * 8ul);
+                        nw1_1 = load_u32_2b(row1, nboff + 6ul + ulong(il) * 8ul);
+                        nd1 = load_f16_2b(row1, nboff);
+                    }
+                }
+
+                const uint xb = ib * 8u + il * 2u;
+                const float4 yl0 = x4[xb];
+                const float4 yl1 = x4[xb + 1u];
+
+                sumf0 += d0 * (dot(signed_bytes(w0_0), yl0) + dot(signed_bytes(w1_0), yl1));
+                if (valid1) {
+                    sumf1 += d1 * (dot(signed_bytes(w0_1), yl0) + dot(signed_bytes(w1_1), yl1));
+                }
+
+                w0_0 = nw0_0; w1_0 = nw1_0; d0 = nd0;
+                w0_1 = nw0_1; w1_1 = nw1_1; d1 = nd1;
             }
         }
     }
@@ -4256,35 +4598,39 @@ fn q4k_gu_loop(lanes: usize, x_var: &str) -> String {
         uint v0 = 0u;
         uint xo = xo_lane;
         for (uint b = 0u; b < n_blocks; ++b, v0 += 9u, xo += 64u) {{
-            float4 xl0 = float4({x_var}[xo]), xl1 = float4({x_var}[xo + 1u]), xl2 = float4({x_var}[xo + 2u]), xl3 = float4({x_var}[xo + 3u]);
-            float4 xh0 = float4({x_var}[xo + 8u]), xh1 = float4({x_var}[xo + 9u]), xh2 = float4({x_var}[xo + 10u]), xh3 = float4({x_var}[xo + 11u]);
-            float sxl = dot(xl0 + xl1 + xl2 + xl3, one);
-            float sxh = dot(xh0 + xh1 + xh2 + xh3, one);
+            // Dual-issue gate and up DRAM loads before computing either accumulator (2x MLP);
+            // split xl/xh scopes to halve live activation registers and preserve occupancy.
+            uint4 hdr_g = row_g4[v0];
+            uint4 qv_g = row_g4[v0 + 1u + lane];
+            uint4 hdr_u = row_u4[v0];
+            uint4 qv_u = row_u4[v0 + 1u + lane];
+            half2 dd_g = as_type<half2>(hdr_g.x);
+            half2 dd_u = as_type<half2>(hdr_u.x);
+            float dg = float(dd_g.x), dmg = float(dd_g.y);
+            float du = float(dd_u.x), dmu = float(dd_u.y);
             {{
-                uint4 hdr = row_g4[v0];
-                uint4 qv = row_g4[v0 + 1u + lane];
-                half2 dd = as_type<half2>(hdr.x);
-                float d = float(dd.x), dm = float(dd.y);
-                uint2 a = q4k_sc_mn(sh0, hdr.y, hdr.z, hdr.w);
-                uint2 bb = q4k_sc_mn(sh1, hdr.y, hdr.z, hdr.w);
-                float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
-                          + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
-                float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
-                          + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
-                acc_g += (d * float(a.x)) * dql - (dm * float(a.y)) * sxl + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * sxh;
+                float4 xl0 = float4({x_var}[xo]), xl1 = float4({x_var}[xo + 1u]), xl2 = float4({x_var}[xo + 2u]), xl3 = float4({x_var}[xo + 3u]);
+                float sxl = dot(xl0 + xl1 + xl2 + xl3, one);
+                uint2 ag = q4k_sc_mn(sh0, hdr_g.y, hdr_g.z, hdr_g.w);
+                uint2 au = q4k_sc_mn(sh0, hdr_u.y, hdr_u.z, hdr_u.w);
+                float dql_g = dot(unsigned_bytes(qv_g.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv_g.y & 0x0f0f0f0fu), xl1)
+                            + dot(unsigned_bytes(qv_g.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv_g.w & 0x0f0f0f0fu), xl3);
+                float dql_u = dot(unsigned_bytes(qv_u.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv_u.y & 0x0f0f0f0fu), xl1)
+                            + dot(unsigned_bytes(qv_u.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv_u.w & 0x0f0f0f0fu), xl3);
+                acc_g += (dg * float(ag.x)) * dql_g - (dmg * float(ag.y)) * sxl;
+                acc_u += (du * float(au.x)) * dql_u - (dmu * float(au.y)) * sxl;
             }}
             {{
-                uint4 hdr = row_u4[v0];
-                uint4 qv = row_u4[v0 + 1u + lane];
-                half2 dd = as_type<half2>(hdr.x);
-                float d = float(dd.x), dm = float(dd.y);
-                uint2 a = q4k_sc_mn(sh0, hdr.y, hdr.z, hdr.w);
-                uint2 bb = q4k_sc_mn(sh1, hdr.y, hdr.z, hdr.w);
-                float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
-                          + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
-                float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
-                          + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
-                acc_u += (d * float(a.x)) * dql - (dm * float(a.y)) * sxl + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * sxh;
+                float4 xh0 = float4({x_var}[xo + 8u]), xh1 = float4({x_var}[xo + 9u]), xh2 = float4({x_var}[xo + 10u]), xh3 = float4({x_var}[xo + 11u]);
+                float sxh = dot(xh0 + xh1 + xh2 + xh3, one);
+                uint2 bg = q4k_sc_mn(sh1, hdr_g.y, hdr_g.z, hdr_g.w);
+                uint2 bu = q4k_sc_mn(sh1, hdr_u.y, hdr_u.z, hdr_u.w);
+                float dqh_g = dot(unsigned_bytes((qv_g.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv_g.y >> 4u) & 0x0f0f0f0fu), xh1)
+                            + dot(unsigned_bytes((qv_g.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv_g.w >> 4u) & 0x0f0f0f0fu), xh3);
+                float dqh_u = dot(unsigned_bytes((qv_u.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv_u.y >> 4u) & 0x0f0f0f0fu), xh1)
+                            + dot(unsigned_bytes((qv_u.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv_u.w >> 4u) & 0x0f0f0f0fu), xh3);
+                acc_g += (dg * float(bg.x)) * dqh_g - (dmg * float(bg.y)) * sxh;
+                acc_u += (du * float(bu.x)) * dqh_u - (dmu * float(bu.y)) * sxh;
             }}
         }}"#
         )
@@ -4297,35 +4643,39 @@ fn q4k_gu_loop(lanes: usize, x_var: &str) -> String {
             uint v0 = b * 9u;
             uint c = j >> 1u;
             uint xo = b * 64u + c * 16u + (j & 1u) * 4u;
-            float4 xl0 = float4({x_var}[xo]), xl1 = float4({x_var}[xo + 1u]), xl2 = float4({x_var}[xo + 2u]), xl3 = float4({x_var}[xo + 3u]);
-            float4 xh0 = float4({x_var}[xo + 8u]), xh1 = float4({x_var}[xo + 9u]), xh2 = float4({x_var}[xo + 10u]), xh3 = float4({x_var}[xo + 11u]);
-            float sxl = dot(xl0 + xl1 + xl2 + xl3, one);
-            float sxh = dot(xh0 + xh1 + xh2 + xh3, one);
+            // Dual-issue gate and up DRAM loads before computing either accumulator (2x MLP);
+            // split xl/xh scopes to halve live activation registers and preserve occupancy.
+            uint4 hdr_g = row_g4[v0];
+            uint4 qv_g = row_g4[v0 + 1u + j];
+            uint4 hdr_u = row_u4[v0];
+            uint4 qv_u = row_u4[v0 + 1u + j];
+            half2 dd_g = as_type<half2>(hdr_g.x);
+            half2 dd_u = as_type<half2>(hdr_u.x);
+            float dg = float(dd_g.x), dmg = float(dd_g.y);
+            float du = float(dd_u.x), dmu = float(dd_u.y);
             {{
-                uint4 hdr = row_g4[v0];
-                uint4 qv = row_g4[v0 + 1u + j];
-                half2 dd = as_type<half2>(hdr.x);
-                float d = float(dd.x), dm = float(dd.y);
-                uint2 a = q4k_sc_mn(2u * c, hdr.y, hdr.z, hdr.w);
-                uint2 bb = q4k_sc_mn(2u * c + 1u, hdr.y, hdr.z, hdr.w);
-                float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
-                          + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
-                float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
-                          + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
-                acc_g += (d * float(a.x)) * dql - (dm * float(a.y)) * sxl + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * sxh;
+                float4 xl0 = float4({x_var}[xo]), xl1 = float4({x_var}[xo + 1u]), xl2 = float4({x_var}[xo + 2u]), xl3 = float4({x_var}[xo + 3u]);
+                float sxl = dot(xl0 + xl1 + xl2 + xl3, one);
+                uint2 ag = q4k_sc_mn(2u * c, hdr_g.y, hdr_g.z, hdr_g.w);
+                uint2 au = q4k_sc_mn(2u * c, hdr_u.y, hdr_u.z, hdr_u.w);
+                float dql_g = dot(unsigned_bytes(qv_g.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv_g.y & 0x0f0f0f0fu), xl1)
+                            + dot(unsigned_bytes(qv_g.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv_g.w & 0x0f0f0f0fu), xl3);
+                float dql_u = dot(unsigned_bytes(qv_u.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv_u.y & 0x0f0f0f0fu), xl1)
+                            + dot(unsigned_bytes(qv_u.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv_u.w & 0x0f0f0f0fu), xl3);
+                acc_g += (dg * float(ag.x)) * dql_g - (dmg * float(ag.y)) * sxl;
+                acc_u += (du * float(au.x)) * dql_u - (dmu * float(au.y)) * sxl;
             }}
             {{
-                uint4 hdr = row_u4[v0];
-                uint4 qv = row_u4[v0 + 1u + j];
-                half2 dd = as_type<half2>(hdr.x);
-                float d = float(dd.x), dm = float(dd.y);
-                uint2 a = q4k_sc_mn(2u * c, hdr.y, hdr.z, hdr.w);
-                uint2 bb = q4k_sc_mn(2u * c + 1u, hdr.y, hdr.z, hdr.w);
-                float dql = dot(unsigned_bytes(qv.x & 0x0f0f0f0fu), xl0) + dot(unsigned_bytes(qv.y & 0x0f0f0f0fu), xl1)
-                          + dot(unsigned_bytes(qv.z & 0x0f0f0f0fu), xl2) + dot(unsigned_bytes(qv.w & 0x0f0f0f0fu), xl3);
-                float dqh = dot(unsigned_bytes((qv.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv.y >> 4u) & 0x0f0f0f0fu), xh1)
-                          + dot(unsigned_bytes((qv.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv.w >> 4u) & 0x0f0f0f0fu), xh3);
-                acc_u += (d * float(a.x)) * dql - (dm * float(a.y)) * sxl + (d * float(bb.x)) * dqh - (dm * float(bb.y)) * sxh;
+                float4 xh0 = float4({x_var}[xo + 8u]), xh1 = float4({x_var}[xo + 9u]), xh2 = float4({x_var}[xo + 10u]), xh3 = float4({x_var}[xo + 11u]);
+                float sxh = dot(xh0 + xh1 + xh2 + xh3, one);
+                uint2 bg = q4k_sc_mn(2u * c + 1u, hdr_g.y, hdr_g.z, hdr_g.w);
+                uint2 bu = q4k_sc_mn(2u * c + 1u, hdr_u.y, hdr_u.z, hdr_u.w);
+                float dqh_g = dot(unsigned_bytes((qv_g.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv_g.y >> 4u) & 0x0f0f0f0fu), xh1)
+                            + dot(unsigned_bytes((qv_g.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv_g.w >> 4u) & 0x0f0f0f0fu), xh3);
+                float dqh_u = dot(unsigned_bytes((qv_u.x >> 4u) & 0x0f0f0f0fu), xh0) + dot(unsigned_bytes((qv_u.y >> 4u) & 0x0f0f0f0fu), xh1)
+                            + dot(unsigned_bytes((qv_u.z >> 4u) & 0x0f0f0f0fu), xh2) + dot(unsigned_bytes((qv_u.w >> 4u) & 0x0f0f0f0fu), xh3);
+                acc_g += (dg * float(bg.x)) * dqh_g - (dmg * float(bg.y)) * sxh;
+                acc_u += (du * float(bu.x)) * dqh_u - (dmu * float(bu.y)) * sxh;
             }}
         }}"#
         )
@@ -4575,37 +4925,45 @@ kernel void g4_mv_q8_0_gu_l{lanes}(
 }
 
 fn q8_0_gu_loop(lanes: usize, x_var: &str) -> String {
-    let inner = |arr: &str, acc: &str| {
-        format!(
-            r#"            {{
-                uint w0 = {arr}[wb], w1 = {arr}[wb + 1ul], w2 = {arr}[wb + 2ul], w3 = {arr}[wb + 3ul];
-                uint w4 = {arr}[wb + 4ul], w5 = {arr}[wb + 5ul], w6 = {arr}[wb + 6ul], w7 = {arr}[wb + 7ul];
-                uint w8 = {arr}[wb + 8ul];
-                float d = float(as_type<half>(ushort(odd ? (w0 >> 16u) : (w0 & 0xffffu))));
-                float s0 = dot(signed_bytes(odd ? w1 : ((w0 >> 16u) | (w1 << 16u))), xv0)
-                         + dot(signed_bytes(odd ? w2 : ((w1 >> 16u) | (w2 << 16u))), xv1)
-                         + dot(signed_bytes(odd ? w3 : ((w2 >> 16u) | (w3 << 16u))), xv2)
-                         + dot(signed_bytes(odd ? w4 : ((w3 >> 16u) | (w4 << 16u))), xv3)
-                         + dot(signed_bytes(odd ? w5 : ((w4 >> 16u) | (w5 << 16u))), xv4)
-                         + dot(signed_bytes(odd ? w6 : ((w5 >> 16u) | (w6 << 16u))), xv5)
-                         + dot(signed_bytes(odd ? w7 : ((w6 >> 16u) | (w7 << 16u))), xv6)
-                         + dot(signed_bytes(odd ? w8 : ((w7 >> 16u) | (w8 << 16u))), xv7);
-                {acc} += d * s0;
-            }}"#
-        )
-    };
-    let g = inner("g_u32", "acc_g");
-    let u = inner("u_u32", "acc_u");
     format!(
         r#"        for (uint b_idx = lane; b_idx < n_blocks; b_idx += {lanes}u) {{
             ulong b = row_off + ulong(b_idx) * 34ul;
             ulong wb = b >> 2ul;
             bool odd = (b & 2ul) != 0ul;
             uint xb = b_idx * 8u;
-            float4 xv0 = float4({x_var}[xb]), xv1 = float4({x_var}[xb + 1u]), xv2 = float4({x_var}[xb + 2u]), xv3 = float4({x_var}[xb + 3u]);
-            float4 xv4 = float4({x_var}[xb + 4u]), xv5 = float4({x_var}[xb + 5u]), xv6 = float4({x_var}[xb + 6u]), xv7 = float4({x_var}[xb + 7u]);
-{g}
-{u}
+            // Dual-issue gate and up loads per half (g0..g4/u0..u4 then g5..g8/u5..u8)
+            // so 2x MLP is preserved while keeping peak register pressure low.
+            uint g0 = g_u32[wb], g1 = g_u32[wb + 1ul], g2 = g_u32[wb + 2ul], g3 = g_u32[wb + 3ul], g4 = g_u32[wb + 4ul];
+            uint u0 = u_u32[wb], u1 = u_u32[wb + 1ul], u2 = u_u32[wb + 2ul], u3 = u_u32[wb + 3ul], u4 = u_u32[wb + 4ul];
+            float dg = float(as_type<half>(ushort(odd ? (g0 >> 16u) : (g0 & 0xffffu))));
+            float du = float(as_type<half>(ushort(odd ? (u0 >> 16u) : (u0 & 0xffffu))));
+            float sum_g = 0.0f, sum_u = 0.0f;
+            {{
+                float4 xv0 = float4({x_var}[xb]), xv1 = float4({x_var}[xb + 1u]), xv2 = float4({x_var}[xb + 2u]), xv3 = float4({x_var}[xb + 3u]);
+                sum_g += dot(signed_bytes(odd ? g1 : ((g0 >> 16u) | (g1 << 16u))), xv0)
+                       + dot(signed_bytes(odd ? g2 : ((g1 >> 16u) | (g2 << 16u))), xv1)
+                       + dot(signed_bytes(odd ? g3 : ((g2 >> 16u) | (g3 << 16u))), xv2)
+                       + dot(signed_bytes(odd ? g4 : ((g3 >> 16u) | (g4 << 16u))), xv3);
+                sum_u += dot(signed_bytes(odd ? u1 : ((u0 >> 16u) | (u1 << 16u))), xv0)
+                       + dot(signed_bytes(odd ? u2 : ((u1 >> 16u) | (u2 << 16u))), xv1)
+                       + dot(signed_bytes(odd ? u3 : ((u2 >> 16u) | (u3 << 16u))), xv2)
+                       + dot(signed_bytes(odd ? u4 : ((u3 >> 16u) | (u4 << 16u))), xv3);
+            }}
+            {{
+                uint g5 = g_u32[wb + 5ul], g6 = g_u32[wb + 6ul], g7 = g_u32[wb + 7ul], g8 = g_u32[wb + 8ul];
+                uint u5 = u_u32[wb + 5ul], u6 = u_u32[wb + 6ul], u7 = u_u32[wb + 7ul], u8 = u_u32[wb + 8ul];
+                float4 xv4 = float4({x_var}[xb + 4u]), xv5 = float4({x_var}[xb + 5u]), xv6 = float4({x_var}[xb + 6u]), xv7 = float4({x_var}[xb + 7u]);
+                sum_g += dot(signed_bytes(odd ? g5 : ((g4 >> 16u) | (g5 << 16u))), xv4)
+                       + dot(signed_bytes(odd ? g6 : ((g5 >> 16u) | (g6 << 16u))), xv5)
+                       + dot(signed_bytes(odd ? g7 : ((g6 >> 16u) | (g7 << 16u))), xv6)
+                       + dot(signed_bytes(odd ? g8 : ((g7 >> 16u) | (g8 << 16u))), xv7);
+                sum_u += dot(signed_bytes(odd ? u5 : ((u4 >> 16u) | (u5 << 16u))), xv4)
+                       + dot(signed_bytes(odd ? u6 : ((u5 >> 16u) | (u6 << 16u))), xv5)
+                       + dot(signed_bytes(odd ? u7 : ((u6 >> 16u) | (u7 << 16u))), xv6)
+                       + dot(signed_bytes(odd ? u8 : ((u7 >> 16u) | (u8 << 16u))), xv7);
+            }}
+            acc_g += dg * sum_g;
+            acc_u += du * sum_u;
         }}"#
     )
 }
@@ -5665,7 +6023,7 @@ kernel void g4_mv_f32_gu_batch(
 /// guard outliers). `simdgroup_float8x8` accumulators stay purely in registers across the entire
 /// K-loop with zero `simdgroup_store` or `simdgroup_barrier` inside the MV K-loop, and results are
 /// written out once after the loop (direct device `simdgroup_store` on full tiles).
-const MSL_SG_MMA_BATCH: &str = r#"
+const MSL_SG_MMA_DEFS: &str = r#"
 // Unpack 8 bytes (w0, w1) into exact integer halfs offset by `offset`, apply `fma(dl, val, neg_ml)`
 // in FP32, and store 8 `half`s to 16-byte-aligned `dst`.
 // offset: 1024.0h -> [0,255], 1056.0h -> [-32,31], 1152.0h -> [-128,127].
@@ -6385,15 +6743,15 @@ kernel void NAME( \
     G4_MMA_STORE_MV(MT, SK, out, p.out_off, p.n_out, p.n_rows, r0, nr, n0_tg, sg, lane, cs_base, mc); \
 }
 
+"#;
+
+const MSL_SG_MMA_MV_KERNELS: &str = r#"
 G4_MMA_K64_MV(g4_mma_q4k_m8,     mma_load_q4k_chunk, 1u, false,  512, 320)
 G4_MMA_K64_MV(g4_mma_q4k_m16,    mma_load_q4k_chunk, 2u, false, 1024, 384)
 G4_MMA_K64_MV(g4_mma_q4k_m32,    mma_load_q4k_chunk, 4u, false, 2048, 512)
 G4_MMA_K64_MV(g4_mma_q4k_m8_k2,  mma_load_q4k_chunk, 1u, true,  1024, 384)
 G4_MMA_K64_MV(g4_mma_q4k_m16_k2, mma_load_q4k_chunk, 2u, true,  2048, 512)
 G4_MMA_K64_MV(g4_mma_q4k_m32_k2, mma_load_q4k_chunk, 4u, true,  4096, 768)
-G4_MMA_K64_GU(g4_mma_q4k_gu_m8,  mma_load_q4k_chunk, 1u,         512, 320)
-G4_MMA_K64_GU(g4_mma_q4k_gu_m16, mma_load_q4k_chunk, 2u,        1024, 384)
-G4_MMA_K64_GU(g4_mma_q4k_gu_m32, mma_load_q4k_chunk, 4u,        2048, 512)
 
 G4_MMA_K64_MV(g4_mma_q5k_m8,     mma_load_q5k_chunk, 1u, false,  512, 320)
 G4_MMA_K64_MV(g4_mma_q5k_m16,    mma_load_q5k_chunk, 2u, false, 1024, 384)
@@ -6401,9 +6759,6 @@ G4_MMA_K64_MV(g4_mma_q5k_m32,    mma_load_q5k_chunk, 4u, false, 2048, 512)
 G4_MMA_K64_MV(g4_mma_q5k_m8_k2,  mma_load_q5k_chunk, 1u, true,  1024, 384)
 G4_MMA_K64_MV(g4_mma_q5k_m16_k2, mma_load_q5k_chunk, 2u, true,  2048, 512)
 G4_MMA_K64_MV(g4_mma_q5k_m32_k2, mma_load_q5k_chunk, 4u, true,  4096, 768)
-G4_MMA_K64_GU(g4_mma_q5k_gu_m8,  mma_load_q5k_chunk, 1u,         512, 320)
-G4_MMA_K64_GU(g4_mma_q5k_gu_m16, mma_load_q5k_chunk, 2u,        1024, 384)
-G4_MMA_K64_GU(g4_mma_q5k_gu_m32, mma_load_q5k_chunk, 4u,        2048, 512)
 
 G4_MMA_Q6K_MV(g4_mma_q6k_m8,     1u, false,  256, 160)
 G4_MMA_Q6K_MV(g4_mma_q6k_m16,    2u, false,  512, 192)
@@ -6411,9 +6766,6 @@ G4_MMA_Q6K_MV(g4_mma_q6k_m32,    4u, false, 1024, 256)
 G4_MMA_Q6K_MV(g4_mma_q6k_m8_k2,  1u, true,   512, 192)
 G4_MMA_Q6K_MV(g4_mma_q6k_m16_k2, 2u, true,  1024, 256)
 G4_MMA_Q6K_MV(g4_mma_q6k_m32_k2, 4u, true,  2048, 384)
-G4_MMA_Q6K_GU(g4_mma_q6k_gu_m8,  1u,         256, 160)
-G4_MMA_Q6K_GU(g4_mma_q6k_gu_m16, 2u,         512, 192)
-G4_MMA_Q6K_GU(g4_mma_q6k_gu_m32, 4u,        1024, 256)
 
 G4_MMA_Q8_0_MV(g4_mma_q8_0_m8,     1u, false,  256, 160)
 G4_MMA_Q8_0_MV(g4_mma_q8_0_m16,    2u, false,  512, 192)
@@ -6421,9 +6773,6 @@ G4_MMA_Q8_0_MV(g4_mma_q8_0_m32,    4u, false, 1024, 256)
 G4_MMA_Q8_0_MV(g4_mma_q8_0_m8_k2,  1u, true,   512, 192)
 G4_MMA_Q8_0_MV(g4_mma_q8_0_m16_k2, 2u, true,  1024, 256)
 G4_MMA_Q8_0_MV(g4_mma_q8_0_m32_k2, 4u, true,  2048, 384)
-G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m8,  1u,         256, 160)
-G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m16, 2u,         512, 192)
-G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m32, 4u,        1024, 256)
 
 G4_MMA_K32_F_MV(g4_mma_bf16_m8,     mma_load_bf16_chunk, 1u, false,  256, 160)
 G4_MMA_K32_F_MV(g4_mma_bf16_m16,    mma_load_bf16_chunk, 2u, false,  512, 192)
@@ -6438,7 +6787,27 @@ G4_MMA_K32_F_MV(g4_mma_f16_m32,    mma_load_f16_chunk, 4u, false, 1024, 256)
 G4_MMA_K32_F_MV(g4_mma_f16_m8_k2,  mma_load_f16_chunk, 1u, true,   512, 192)
 G4_MMA_K32_F_MV(g4_mma_f16_m16_k2, mma_load_f16_chunk, 2u, true,  1024, 256)
 G4_MMA_K32_F_MV(g4_mma_f16_m32_k2, mma_load_f16_chunk, 4u, true,  2048, 384)
+"#;
 
+const MSL_SG_MMA_GU_KERNELS: &str = r#"
+G4_MMA_K64_GU(g4_mma_q4k_gu_m8,  mma_load_q4k_chunk, 1u,         512, 320)
+G4_MMA_K64_GU(g4_mma_q4k_gu_m16, mma_load_q4k_chunk, 2u,        1024, 384)
+G4_MMA_K64_GU(g4_mma_q4k_gu_m32, mma_load_q4k_chunk, 4u,        2048, 512)
+
+G4_MMA_K64_GU(g4_mma_q5k_gu_m8,  mma_load_q5k_chunk, 1u,         512, 320)
+G4_MMA_K64_GU(g4_mma_q5k_gu_m16, mma_load_q5k_chunk, 2u,        1024, 384)
+G4_MMA_K64_GU(g4_mma_q5k_gu_m32, mma_load_q5k_chunk, 4u,        2048, 512)
+
+G4_MMA_Q6K_GU(g4_mma_q6k_gu_m8,  1u,         256, 160)
+G4_MMA_Q6K_GU(g4_mma_q6k_gu_m16, 2u,         512, 192)
+G4_MMA_Q6K_GU(g4_mma_q6k_gu_m32, 4u,        1024, 256)
+
+G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m8,  1u,         256, 160)
+G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m16, 2u,         512, 192)
+G4_MMA_Q8_0_GU(g4_mma_q8_0_gu_m32, 4u,        1024, 256)
+"#;
+
+const MSL_SG_MMA_UNDEFS: &str = r#"
 #undef G4_MMA_ACCUM_TILE
 #undef G4_MMA_STORE_MV
 #undef G4_MMA_STORE_GU

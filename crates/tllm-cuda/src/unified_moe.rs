@@ -5183,12 +5183,38 @@ impl UnifiedI8Matrix {
         x_per_pair: bool,
         accum_out: bool,
     ) -> Result<()> {
+        self.launch_with_world(
+            k, s, m, out, act_q8, eids, tiles, tmeta, perm, weights, top_k, max_tiles, x_per_pair, accum_out, 1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_with_world(
+        &self,
+        k: &I8MoeKernels,
+        s: &Arc<CudaStream>,
+        m: usize,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        tiles: &CudaSlice<u32>,
+        tmeta: &CudaSlice<u32>,
+        perm: &CudaSlice<u32>,
+        weights: Option<&CudaSlice<f32>>,
+        top_k: usize,
+        max_tiles: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+        world: usize,
+    ) -> Result<()> {
         let (kind, n_in, n_out, p0, p1, p2) = match self {
             Self::Resident(r) => (r.kind, r.n_in, r.n_out, &r.p0_ptrs, &r.p1_ptrs, r.p2_ptrs.as_ref()),
             Self::Tiered(t) => (t.kind, t.n_in, t.n_out, &t.p0_ptrs, &t.p1_ptrs, t.p2_ptrs.as_ref()),
         };
         if m == 1 {
-            k.launch_m1(s, kind, out, act_q8, eids, p0, p1, p2, weights, n_in, n_out, top_k, x_per_pair, accum_out)
+            k.launch_m1_with_world(
+                s, kind, out, act_q8, eids, p0, p1, p2, weights, n_in, n_out, top_k, x_per_pair, accum_out, world,
+            )
         } else {
             k.launch_grouped(
                 s, kind, out, act_q8, tiles, tmeta, perm, p0, p1, p2, weights, n_in, n_out, top_k, max_tiles,

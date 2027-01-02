@@ -20,6 +20,7 @@ pub const W8_PTX: &str = include_str!("../ptx/tllm_w8.sm_86.ptx");
 pub const CQ4K_PTX: &str = include_str!("../ptx/tllm_compact_q4k.sm_86.ptx");
 pub const I8TC_PTX: &str = include_str!("../ptx/tllm_int8_marlin.sm_86.ptx");
 pub const I8MOE_PTX: &str = include_str!("../ptx/tllm_int8_moe.sm_86.ptx");
+pub const IQ2XXS_MOE_PTX: &str = include_str!("../ptx/tllm_iq2xxs_moe.sm_86.ptx");
 pub const FP8_SM86_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_86.ptx");
 pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 
@@ -261,7 +262,8 @@ impl I8MoeKernels {
 
     /// Split-CTA `m1x2` dispatch mode from `TLLM_I8_MOE_M1X2`:
     /// - `0`: disabled (always use 64-col, 4-warp `m1`)
-    /// - `1` (default): enabled when `n_out % 64 == 0 && (n_out / 64) * top_k < 256`
+    /// - `1` (default): enabled when `n_out % 64 == 0 && (n_out / 64) * active_k < 256`
+    ///   where `active_k = top_k.div_ceil(world.max(1))`
     /// - `2` (`all`): enabled for all `n_out % 64 == 0`
     fn m1x2_mode() -> u8 {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -274,9 +276,7 @@ impl I8MoeKernels {
 
     /// Launch zero-sort, zero-atomic `M=1` `dp4a` MoE decode directly on `ActQ8` activations.
     /// Skips `tllm_i8_moe_sort` and `memset_zeros` for non-accumulating (`gate`/`up`) projections.
-    /// Automatically dispatches small grids (`(n_out / 64) * top_k < 256`, `n_out % 64 == 0`) to
-    /// split-CTA `m1x2` (32 cols/CTA, 8 warps/CTA) for 4x more active warps/SM (`TLLM_I8_MOE_M1X2=0`
-    /// disables; `TLLM_I8_MOE_M1X2=all` overrides the CTA cap).
+    /// Delegates to [`Self::launch_m1_with_world`] with `world = 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_m1(
         &self,
@@ -295,12 +295,42 @@ impl I8MoeKernels {
         x_per_pair: bool,
         accum_out: bool,
     ) -> Result<()> {
+        self.launch_m1_with_world(
+            s, kind, out, act_q8, eids, p0_ptrs, p1_ptrs, p2_ptrs, weights, k, n_out, top_k, x_per_pair, accum_out, 1,
+        )
+    }
+
+    /// Launch zero-sort, zero-atomic `M=1` `dp4a` MoE decode directly on `ActQ8` activations,
+    /// using EP-aware active expert count (`top_k.div_ceil(world.max(1))`) for the `m1x2`
+    /// split-CTA threshold (`(n_out / 64) * active_k < 256`, `n_out % 64 == 0`).
+    /// `TLLM_I8_MOE_M1X2=0` disables; `TLLM_I8_MOE_M1X2=all` overrides the CTA cap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_m1_with_world(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        weights: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+        world: usize,
+    ) -> Result<()> {
         let idx = kind as usize;
         if idx >= self.m1.len() {
             bail!("tllm_int8_moe_m1: unsupported kind {kind:?}");
         }
         let mode = Self::m1x2_mode();
-        let use_m1x2 = mode != 0 && n_out > 0 && n_out.is_multiple_of(64) && (mode == 2 || (n_out / 64) * top_k < 256);
+        let active_k = top_k.div_ceil(world.max(1));
+        let use_m1x2 =
+            mode != 0 && n_out > 0 && n_out.is_multiple_of(64) && (mode == 2 || (n_out / 64) * active_k < 256);
         let (f, cfg) = if use_m1x2 {
             let f = if accum_out { &self.m1x2_acc[idx] } else { &self.m1x2[idx] };
             let cfg = LaunchConfig {
@@ -333,6 +363,164 @@ impl I8MoeKernels {
             lb.arg(&null_ptr);
         }
         lb.arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+}
+
+/// Enable native `66 B / 256` `IQ2_XXS` MoE kernels (`TLLM_NATIVE_IQ2XXS=1` opts in).
+/// Defaults OFF until Wave 11 kernel tuning beats unified `TLLM-INT8` in live A/B
+/// (Wave 10C A/B on `4× A5000`: `Ling-3.2-air` PP4 was `87.4/200.0/485.1` native vs
+/// `89.0/224.1/545.2` unified; `Hy4.1-Flash` EP4 was `38.0/92.4/193.7` vs `38.1/88.9/195.2`).
+pub fn native_iq2xxs_enabled() -> bool {
+    std::env::var("TLLM_NATIVE_IQ2XXS").is_ok_and(|v| v == "1")
+}
+
+/// True when an MoE layer's `(gate, up, down)` expert tensors qualify for native `66 B / 256`
+/// `IQ2_XXS` execution (reuses `tllm_i8_moe_sort`, so `n_experts <= 512`).
+pub fn is_native_iq2xxs_moe(g: GgmlType, u: GgmlType, d: GgmlType, k_gu: usize, k_d: usize, n_experts: usize) -> bool {
+    n_experts <= 512
+        && g == GgmlType::IQ2XXS
+        && u == GgmlType::IQ2XXS
+        && d == GgmlType::IQ2XXS
+        && k_gu > 0
+        && k_d > 0
+        && k_gu.is_multiple_of(256)
+        && k_d.is_multiple_of(256)
+}
+
+/// Loaded native `66 B / 256` `IQ2_XXS` MoE kernel suite (`m1`, `m1x2`, `grp`, plus `_acc`).
+/// Reads raw GGUF `IQ2_XXS` expert blobs directly in VRAM (1.606× less DRAM traffic & 37.7% less VRAM).
+pub struct Iq2XxsNativeKernels {
+    m1: CudaFunction,
+    m1_acc: CudaFunction,
+    m1x2: CudaFunction,
+    m1x2_acc: CudaFunction,
+    grp: CudaFunction,
+    grp_acc: CudaFunction,
+}
+
+impl Iq2XxsNativeKernels {
+    /// Returns `Ok(None)` on pre-Ampere GPUs (`cc < 8.0`).
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
+        let (major, _) = ctx.compute_capability().unwrap_or((0, 0));
+        if major < 8 {
+            return Ok(None);
+        }
+        let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(IQ2XXS_MOE_PTX)).context("load tllm_iq2xxs_moe PTX")?;
+        Ok(Some(Self {
+            m1: m.load_function("tllm_iq2xxs_moe_m1")?,
+            m1_acc: m.load_function("tllm_iq2xxs_moe_m1_acc")?,
+            m1x2: m.load_function("tllm_iq2xxs_moe_m1x2")?,
+            m1x2_acc: m.load_function("tllm_iq2xxs_moe_m1x2_acc")?,
+            grp: m.load_function("tllm_iq2xxs_moe_grp")?,
+            grp_acc: m.load_function("tllm_iq2xxs_moe_grp_acc")?,
+        }))
+    }
+
+    /// Launch zero-sort native `IQ2_XXS` `M=1` `dp4a` MoE kernel directly on `ActQ8` activations.
+    /// Uses EP-aware active expert count (`top_k.div_ceil(world.max(1))`) to pick `m1x2`
+    /// (`16 cols/CTA, 128 threads`) vs `m1` (`32 cols/CTA, 256 threads`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_iq2xxs_m1_with_world(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        ptrs: &CudaSlice<u64>,
+        weights: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+        world: usize,
+    ) -> Result<()> {
+        if n_out == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(256) {
+            bail!("tllm_iq2xxs_moe_m1: k={k} must be a multiple of 256");
+        }
+        let mode = I8MoeKernels::m1x2_mode();
+        let active_k = top_k.div_ceil(world.max(1));
+        let use_m1x2 = mode != 0 && (mode == 2 || n_out.div_ceil(32) * active_k < 256);
+        let (f, cfg) = if use_m1x2 {
+            let f = if accum_out { &self.m1x2_acc } else { &self.m1x2 };
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(16) as u32, top_k as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 2048,
+            };
+            (f, cfg)
+        } else {
+            let f = if accum_out { &self.m1_acc } else { &self.m1 };
+            let cfg = LaunchConfig {
+                grid_dim: (n_out.div_ceil(32) as u32, top_k as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 2048,
+            };
+            (f, cfg)
+        };
+        let (k_i, n_i, xpp_i) = (k as i32, n_out as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        lb.arg(out).arg(act_q8).arg(eids).arg(ptrs);
+        if let Some(w) = weights {
+            lb.arg(w);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch grouped `BM=16, BN=64` native `IQ2_XXS` Tensor-Core MoE kernel directly on `ActQ8`.
+    /// Reuses `tllm_i8_moe_sort` (`tiles`, `tmeta`, `perm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_iq2xxs_grp(
+        &self,
+        s: &Arc<CudaStream>,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        tiles: &CudaSlice<u32>,
+        tmeta: &CudaSlice<u32>,
+        perm: &CudaSlice<u32>,
+        ptrs: &CudaSlice<u64>,
+        weights: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        max_tiles: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+    ) -> Result<()> {
+        if n_out == 0 || max_tiles == 0 {
+            return Ok(());
+        }
+        if !k.is_multiple_of(256) {
+            bail!("tllm_iq2xxs_moe_grp: k={k} must be a multiple of 256");
+        }
+        let f = if accum_out { &self.grp_acc } else { &self.grp };
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(64) as u32, max_tiles as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 12288,
+        };
+        let (k_i, n_i, tk_i, xpp_i) = (k as i32, n_out as i32, top_k as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        lb.arg(out).arg(act_q8).arg(tiles).arg(tmeta).arg(perm).arg(ptrs);
+        if let Some(w) = weights {
+            lb.arg(w);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&k_i).arg(&n_i).arg(&tk_i).arg(&xpp_i);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
         unsafe { lb.launch(cfg) }?;
         Ok(())
@@ -525,7 +713,9 @@ pub struct W4MarlinKernels {
     i8_rep_q5_1: CudaFunction,
     i8_m1: [CudaFunction; 21],
     i8_m1x: [Option<(CudaFunction, usize, u32)>; 21],
-    i8_m1x4_k: [CudaFunction; 3],
+    i8_m1x4_k: [CudaFunction; 4],
+    hc_norm_down_m1: [CudaFunction; 5],
+    hc_act_up_mix_m1: [CudaFunction; 5],
     i8_m16: [CudaFunction; 21],
     i8_m32: [CudaFunction; 21],
     i8_rep_sb: [CudaFunction; 3],
@@ -659,6 +849,21 @@ impl W4MarlinKernels {
                 m_i8.load_function("tllm_i8_m1x4_q4k")?,
                 m_i8.load_function("tllm_i8_m1x4_q5k")?,
                 m_i8.load_function("tllm_i8_m1x4_q6k")?,
+                m_i8.load_function("tllm_i8_m1x4_q3k")?,
+            ],
+            hc_norm_down_m1: [
+                m_i8.load_function("tllm_hc_norm_down_m1_q8_0")?,
+                m_i8.load_function("tllm_hc_norm_down_m1_q4k")?,
+                m_i8.load_function("tllm_hc_norm_down_m1_q5k")?,
+                m_i8.load_function("tllm_hc_norm_down_m1_q6k")?,
+                m_i8.load_function("tllm_hc_norm_down_m1_q3k")?,
+            ],
+            hc_act_up_mix_m1: [
+                m_i8.load_function("tllm_hc_act_up_mix_m1_q8_0")?,
+                m_i8.load_function("tllm_hc_act_up_mix_m1_q4k")?,
+                m_i8.load_function("tllm_hc_act_up_mix_m1_q5k")?,
+                m_i8.load_function("tllm_hc_act_up_mix_m1_q6k")?,
+                m_i8.load_function("tllm_hc_act_up_mix_m1_q3k")?,
             ],
             i8_m16: [
                 m_i8.load_function("tllm_i8tc_q8_0_m16_at")?,
@@ -832,8 +1037,14 @@ impl W4MarlinKernels {
 
     /// Wave-balanced default split-K for `TLLM-INT8` (`sk=1` when `n_out >= 32768` already
     /// saturates the GPU with >=512 CTAs, avoiding `memset_zeros` + `atomicAdd` over huge logits;
-    /// else `sk=8` for `m<=16`, `sk=4` for `m<=32`).
+    /// else `sk=8` for `m<=16`, `sk=4` for `m<=32`). Override via `TLLM_I8TC_SK=<n>` (`>= 1`).
     pub fn default_split_k_i8tc(m: usize, n_in: usize, n_out: usize) -> usize {
+        static SK_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(sk) = *SK_OVERRIDE.get_or_init(|| {
+            std::env::var("TLLM_I8TC_SK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&sk| sk >= 1)
+        }) {
+            return sk;
+        }
         if m > 32 || n_in < 1024 || n_out >= 32768 {
             1
         } else if m <= 16 {
@@ -1094,6 +1305,7 @@ impl W4MarlinKernels {
                 I8tcKind::Q4K => Some(0),
                 I8tcKind::Q5K => Some(1),
                 I8tcKind::Q6K => Some(2),
+                I8tcKind::Q3K => Some(3),
                 _ => None,
             };
             if let Some(kidx) = m1x4_k_idx {
@@ -1191,6 +1403,88 @@ impl W4MarlinKernels {
             lb.arg(p2);
         }
         lb.arg(&m_i).arg(&k_i).arg(&n_i).arg(&kg_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Returns the fused `Qwen4` Hyper-Connection kernel table index (`0..5`) when `kind` is
+    /// supported by `tllm_hc_norm_down_m1_*` / `tllm_hc_act_up_mix_m1_*`.
+    pub fn hc_fused_idx(kind: I8tcKind) -> Option<usize> {
+        match kind {
+            I8tcKind::Q8_0 => Some(0),
+            I8tcKind::Q4K => Some(1),
+            I8tcKind::Q5K => Some(2),
+            I8tcKind::Q6K => Some(3),
+            I8tcKind::Q3K => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Launch Wave 10A fused HC Launch 1 (`m=1`, `hc=4`, `d=2048`, `hc_lr=256`):
+    /// deferred-scale per-half-stream RMS norm -> `ActQ8` in smem -> `down` dot -> `cnp[8, n_out]`, `cns[8]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_hc_norm_down_m1(
+        &self,
+        s: &Arc<CudaStream>,
+        cnp: &mut CudaSlice<f32>,
+        cns: &mut CudaSlice<f32>,
+        res: &CudaSlice<f32>,
+        w_norm: &CudaSlice<f32>,
+        w_down: &I8tcWeight,
+    ) -> Result<()> {
+        let Some(idx) = (!w_down.is_sb).then(|| Self::hc_fused_idx(w_down.kind)).flatten() else {
+            bail!("tllm_hc_norm_down_m1: unsupported weight (kind={:?}, is_sb={})", w_down.kind, w_down.is_sb);
+        };
+        let n_out = w_down.n_out as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (8, (w_down.n_out.div_ceil(64) * 2) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = s.launch_builder(&self.hc_norm_down_m1[idx]);
+        lb.arg(cnp).arg(cns).arg(res).arg(w_norm).arg(&w_down.p0).arg(&w_down.p1);
+        if idx != 0 {
+            let p2 = w_down.p2.as_ref().context("tllm_hc_norm_down_m1: missing p2 plane")?;
+            lb.arg(p2);
+        }
+        lb.arg(&n_out);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch Wave 10A fused HC Launch 2 (`m=1`, `hc=4`, `d=2048`, `hc_lr=256`):
+    /// `rs_s` + `silu` + optional `injw` + `ActQ8(lo)` in smem -> `up` dot -> `mixed[2048]` + `a_mixed[64]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_hc_act_up_mix_m1(
+        &self,
+        s: &Arc<CudaStream>,
+        mixed: &mut CudaSlice<f32>,
+        a_mixed: &mut CudaSlice<u8>,
+        injw: &mut CudaSlice<f32>,
+        cnp: &CudaSlice<f32>,
+        cns: &CudaSlice<f32>,
+        res: &CudaSlice<f32>,
+        w_norm: &CudaSlice<f32>,
+        w_up: &I8tcWeight,
+        cnp_stride: usize,
+        inject: bool,
+        eps: f32,
+    ) -> Result<()> {
+        let Some(idx) = (!w_up.is_sb).then(|| Self::hc_fused_idx(w_up.kind)).flatten() else {
+            bail!("tllm_hc_act_up_mix_m1: unsupported weight (kind={:?}, is_sb={})", w_up.kind, w_up.is_sb);
+        };
+        let cs = cnp_stride as i32;
+        let inj = i32::from(inject);
+        let cfg = LaunchConfig { grid_dim: (64, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut lb = s.launch_builder(&self.hc_act_up_mix_m1[idx]);
+        lb.arg(mixed).arg(a_mixed).arg(injw).arg(cnp).arg(cns).arg(res).arg(w_norm).arg(&w_up.p0).arg(&w_up.p1);
+        if idx != 0 {
+            let p2 = w_up.p2.as_ref().context("tllm_hc_act_up_mix_m1: missing p2 plane")?;
+            lb.arg(p2);
+        }
+        lb.arg(&cs).arg(&inj).arg(&eps);
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
         unsafe { lb.launch(cfg) }?;
         Ok(())
@@ -2191,6 +2485,25 @@ mod tests {
             let tol = 1e-4f32 * (1.0 + ref_dot.abs());
             assert!((got_m1 - ref_dot).abs() <= tol, "m1 mismatch row {row}: {got_m1} vs {ref_dot}");
             assert!((m1x2_sum - ref_dot).abs() <= tol, "m1x2 mismatch row {row}: {m1x2_sum} vs {ref_dot}");
+        }
+    }
+
+    #[test]
+    fn native_iq2xxs_gate_and_ptx_entries() {
+        assert!(is_native_iq2xxs_moe(GgmlType::IQ2XXS, GgmlType::IQ2XXS, GgmlType::IQ2XXS, 2048, 512, 256));
+        assert!(!is_native_iq2xxs_moe(GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2XXS, 2048, 512, 256));
+        assert!(!is_native_iq2xxs_moe(GgmlType::IQ2XXS, GgmlType::IQ2XXS, GgmlType::IQ2XXS, 192, 512, 256));
+        assert!(!is_native_iq2xxs_moe(GgmlType::IQ2XXS, GgmlType::IQ2XXS, GgmlType::IQ2XXS, 2048, 512, 513));
+        assert!(!is_native_iq2xxs_moe(GgmlType::IQ2XXS, GgmlType::IQ2XXS, GgmlType::IQ2XXS, 0, 512, 256));
+        for entry in [
+            "tllm_iq2xxs_moe_m1(",
+            "tllm_iq2xxs_moe_m1_acc(",
+            "tllm_iq2xxs_moe_m1x2(",
+            "tllm_iq2xxs_moe_m1x2_acc(",
+            "tllm_iq2xxs_moe_grp(",
+            "tllm_iq2xxs_moe_grp_acc(",
+        ] {
+            assert!(IQ2XXS_MOE_PTX.contains(entry), "missing entry {entry} in IQ2XXS_MOE_PTX");
         }
     }
 }

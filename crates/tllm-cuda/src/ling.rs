@@ -1105,8 +1105,86 @@ pub struct LingLoadOpts {
 
 const BLOCK_SIZE: usize = 64;
 
+struct PeerEvent(sys::CUevent);
+
+// SAFETY: `CUevent` handles may be sent across threads; record/wait bind the owning context, and
+// `peer_handoff` is declared before `ctx` on `LingBackend` so `cuEventDestroy_v2` runs while the
+// owning context is still alive.
+unsafe impl Send for PeerEvent {}
+unsafe impl Sync for PeerEvent {}
+
+impl Drop for PeerEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: event was created via `cuEventCreate` and destroyed before its owning context.
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for event cleanup
+            unsafe {
+                let _ = sys::cuEventDestroy_v2(self.0);
+            }
+        }
+    }
+}
+
+/// Optional peer-to-peer D2D pipeline handoff (`cuMemcpyPeerAsync` + `CUevent`) from one
+/// `LingBackend` stage's `sc.x` directly into `next.sc.x`.
+struct PeerHandoff {
+    ev: PeerEvent,
+    dst_ctx: sys::CUcontext,
+    dst_ptr: sys::CUdeviceptr,
+    max_elems: usize,
+    enabled: std::cell::Cell<bool>,
+}
+
+// SAFETY: `dst_ctx` and `dst_ptr` refer to `next.sc.x`, allocated once for the lifetime of `next`.
+unsafe impl Send for PeerHandoff {}
+
+/// Best-effort P2P initialization between adjacent pipeline stages `src` and `dst`.
+/// Returns `None` if disabled via `TLLM_LING_NO_P2P`, on the same physical GPU, when peer access
+/// is unavailable, or if event creation fails (caller falls back to host-staged D2H/H2D).
+fn init_peer_handoff(src: &LingBackend, dst: &LingBackend) -> Option<PeerHandoff> {
+    if std::env::var_os("TLLM_LING_NO_P2P").is_some() {
+        return None;
+    }
+    let (di, dj) = (src.ctx.cu_device(), dst.ctx.cu_device());
+    if di == dj {
+        return None;
+    }
+    let mut can_access = 0i32;
+    // SAFETY: `di` and `dj` are valid CUDA device ordinals owned by `src.ctx` and `dst.ctx`.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for P2P query
+    let q = unsafe { sys::cuDeviceCanAccessPeer(&mut can_access, di, dj) };
+    if q != sys::CUresult::CUDA_SUCCESS || can_access == 0 {
+        return None;
+    }
+    src.ctx.bind_to_thread().ok()?;
+    // SAFETY: `dst.ctx` is live and `src.ctx` is bound on the current thread.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for P2P enable
+    let en = unsafe { sys::cuCtxEnablePeerAccess(dst.ctx.cu_ctx(), 0) };
+    if en != sys::CUresult::CUDA_SUCCESS && en != sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+        tracing::warn!(?en, src_dev = di, dst_dev = dj, "Ling: cuCtxEnablePeerAccess failed; using host PP staging");
+        return None;
+    }
+    let mut ev: sys::CUevent = std::ptr::null_mut();
+    // SAFETY: `src.ctx` is bound; creates a non-timing event wrapped immediately in `PeerEvent`.
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for event creation
+    let cr = unsafe { sys::cuEventCreate(&mut ev, sys::CUevent_flags_enum::CU_EVENT_DISABLE_TIMING as u32) };
+    if cr != sys::CUresult::CUDA_SUCCESS || ev.is_null() {
+        tracing::warn!(?cr, src_dev = di, dst_dev = dj, "Ling: cuEventCreate failed; using host PP staging");
+        return None;
+    }
+    let ev = PeerEvent(ev);
+    let sc_dst = dst.sc.borrow();
+    let sc_dst_ref = sc_dst.as_ref()?;
+    let dst_ptr = sc_dst_ref.x.device_ptr(&dst.s).0;
+    let max_elems = sc_dst_ref.x.len();
+    Some(PeerHandoff { ev, dst_ctx: dst.ctx.cu_ctx(), dst_ptr, max_elems, enabled: std::cell::Cell::new(true) })
+}
+
 pub struct LingBackend {
     cfg: LingConfig,
+    /// Optional P2P D2D hidden-state handoff into `next.sc.x` (`cuMemcpyPeerAsync` + `CUevent`).
+    /// Declared before `ctx` and `next` so `ev` is destroyed before its owning `CudaContext`.
+    peer_handoff: Option<PeerHandoff>,
     #[allow(dead_code)]
     ctx: Arc<CudaContext>,
     s: Arc<CudaStream>,
@@ -1119,6 +1197,7 @@ pub struct LingBackend {
     /// Per-step activation scratch `(act_fp8 [max_rows * max_fp8_in], act_scale [max_rows])` for `Fp8Kernels`.
     fp8_scratch: std::cell::RefCell<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
     i8moe: Option<crate::w4_marlin::I8MoeKernels>,
+    iq2xxs: Option<crate::w4_marlin::Iq2XxsNativeKernels>,
     layers: Vec<Layer>,
     token_embd: Option<QuantWeight>,
     out_norm: CudaSlice<f32>,
@@ -1273,6 +1352,12 @@ impl LingBackend {
         // chain back to front so each stage owns its successor
         let mut next: Option<Box<LingBackend>> = None;
         while let Some(mut st) = stages.pop() {
+            if let Some(ref nx) = next {
+                if let Some(ph) = init_peer_handoff(&st, nx) {
+                    st.peer_handoff = Some(ph);
+                    tracing::info!("Ling: enabled P2P PP handoff (cuMemcpyPeerAsync + CUevent)");
+                }
+            }
             st.next = next;
             next = Some(Box::new(st));
         }
@@ -1310,6 +1395,25 @@ impl LingBackend {
         let i8moe = if crate::w4_marlin::W4MarlinKernels::i8tc_enabled() && cfg.n_experts <= 512 {
             crate::w4_marlin::I8MoeKernels::load(&ctx).unwrap_or_else(|e| {
                 tracing::warn!("Ling: I8MoeKernels PTX failed to load ({e}); using legacy MoE kernels");
+                None
+            })
+        } else {
+            None
+        };
+        let has_iq2_exps = (cfg.n_dense.max(lo)..hi).any(|il| {
+            let p = format!("blk.{il}");
+            let (Ok(gt), Ok(ut), Ok(dt)) = (
+                g.tensor(&format!("{p}.ffn_gate_exps.weight")),
+                g.tensor(&format!("{p}.ffn_up_exps.weight")),
+                g.tensor(&format!("{p}.ffn_down_exps.weight")),
+            ) else {
+                return false;
+            };
+            crate::w4_marlin::is_native_iq2xxs_moe(gt.ty, ut.ty, dt.ty, cfg.hidden, cfg.n_ff_exp, cfg.n_experts)
+        });
+        let iq2xxs = if has_iq2_exps && i8moe.is_some() && crate::w4_marlin::native_iq2xxs_enabled() {
+            crate::w4_marlin::Iq2XxsNativeKernels::load(&ctx).unwrap_or_else(|e| {
+                tracing::warn!("Ling: Iq2XxsNativeKernels PTX failed to load ({e}); using Iq2XxsQ4");
                 None
             })
         } else {
@@ -1497,6 +1601,7 @@ impl LingBackend {
         let n_moe_stage = hi.saturating_sub(moe_lo);
         let mut layer_i8_need = vec![0u64; n_moe_stage];
         let mut layer_i8_slot_bytes = vec![0u64; n_moe_stage];
+        let mut layer_native_iq2_need = vec![0u64; n_moe_stage];
         let mut peak_per_raw = 0usize;
         let mut first_skip: Option<(usize, GgmlType, GgmlType, GgmlType)> = None;
         for il in moe_lo..hi {
@@ -1508,6 +1613,18 @@ impl LingBackend {
                 .max(g_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64))
                 .max(u_t.ty.bytes_for((c.hidden * c.n_ff_exp) as u64))
                 .max(d_t.ty.bytes_for((c.n_ff_exp * c.hidden) as u64));
+            let idx = il - moe_lo;
+            if iq2xxs.is_some()
+                && i8moe.is_some()
+                && crate::w4_marlin::is_native_iq2xxs_moe(g_t.ty, u_t.ty, d_t.ty, c.hidden, c.n_ff_exp, c.n_experts)
+            {
+                let bg = expert_bytes(g, &format!("{p}.ffn_gate_exps.weight"))?;
+                let bu = expert_bytes(g, &format!("{p}.ffn_up_exps.weight"))?;
+                let bd = expert_bytes(g, &format!("{p}.ffn_down_exps.weight"))?;
+                layer_native_iq2_need[idx] =
+                    (bg + bu + bd + 3 * c.n_experts * std::mem::size_of::<u64>() + 3 * crate::quant::WEIGHT_PAD_BYTES)
+                        as u64;
+            }
             let can_i8 = canon.is_some()
                 && i8moe.is_some()
                 && c.n_experts <= 512
@@ -1518,7 +1635,6 @@ impl LingBackend {
                 let bg = i8_expert_bytes(g_t.ty, c.hidden, c.n_ff_exp, c.n_experts);
                 let bu = i8_expert_bytes(u_t.ty, c.hidden, c.n_ff_exp, c.n_experts);
                 let bd = i8_expert_bytes(d_t.ty, c.n_ff_exp, c.hidden, c.n_experts);
-                let idx = il - moe_lo;
                 layer_i8_need[idx] = (bg + bu + bd + 3 * 3 * c.n_experts * std::mem::size_of::<u64>()) as u64;
                 layer_i8_slot_bytes[idx] = (crate::w4_marlin::W4MarlinKernels::i8tc_bytes(g_t.ty, c.hidden, c.n_ff_exp)
                     + crate::w4_marlin::W4MarlinKernels::i8tc_bytes(u_t.ty, c.hidden, c.n_ff_exp)
@@ -1542,24 +1658,29 @@ impl LingBackend {
                 "Ling: falling back to raw MoE kernels for unsupported expert quant types"
             );
         }
-        let total_i8_need: u64 = layer_i8_need.iter().sum();
+        let total_eff_need: u64 = (0..n_moe_stage)
+            .map(|i| if layer_native_iq2_need[i] > 0 { layer_native_iq2_need[i] } else { layer_i8_need[i] })
+            .sum();
+        let fits_all = total_eff_need <= budget;
         let min_tiered_slots = c.top_k.clamp(1, c.n_experts) as u64;
         // Default ON when not 100% resident: equal per-layer slots cache Zipfian hot experts
         // in every MoE layer (Ling-3.3-Flash IQ1_M 4xA5000: n_slots=149..157,
         // B=1 6.0 -> 15.2 tok/s +153%, B=5 7.3 -> 25.4 tok/s +248%).
         let even_slots = std::env::var("TLLM_LING_EVEN_SLOTS").map_or(true, |v| v != "0");
-        if even_slots && total_i8_need > budget {
+        if even_slots && !fits_all {
             budget = 0;
         }
-        let mut repack_tmp =
-            if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && layer_i8_need.iter().any(|&b| b > 0) {
-                Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
-            } else {
-                None
-            };
+        let need_any_repack =
+            (0..n_moe_stage).any(|i| layer_i8_need[i] > 0 && (layer_native_iq2_need[i] == 0 || !fits_all));
+        let mut repack_tmp = if canon.is_some() && i8moe.is_some() && peak_per_raw > 0 && need_any_repack {
+            Some(s.alloc_zeros::<u8>(peak_per_raw + 64)?)
+        } else {
+            None
+        };
 
         let mut n_res_unified = 0usize;
         let mut n_res_raw = 0usize;
+        let mut n_res_native_iq2 = 0usize;
         let mut n_tiered = 0usize;
         let mut tiered_logged = false;
         let mut native_logged = false;
@@ -1570,22 +1691,32 @@ impl LingBackend {
             let u_name = format!("{p}.ffn_up_exps.weight");
             let d_name = format!("{p}.ffn_down_exps.weight");
             let idx = il - moe_lo;
+            let need_iq2 = layer_native_iq2_need[idx];
             let need_i8 = layer_i8_need[idx];
             let router = load_w(g, &s, &format!("{p}.ffn_gate_inp.weight"))?;
             let bias = load_vec(g, &s, &format!("{p}.exp_probs_b.bias"))?;
             let sh_gate = load_w(g, &s, &format!("{p}.ffn_gate_shexp.weight"))?;
             let sh_up = load_w(g, &s, &format!("{p}.ffn_up_shexp.weight"))?;
             let sh_down = load_w(g, &s, &format!("{p}.ffn_down_shexp.weight"))?;
-            let experts = if need_i8 > 0 {
+            // When not all layers fit resident, keep enough budget for `top_k` slots per remaining
+            // tiered layer when feasible so Resident -> Tiered transitions don't starve slots.
+            let rem_min_tiered = if !fits_all {
+                layer_i8_slot_bytes[idx + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
+            } else {
+                0
+            };
+            let experts = if need_iq2 > 0 && need_iq2 <= budget && budget.saturating_sub(need_iq2) >= rem_min_tiered {
+                budget -= need_iq2;
+                n_res_raw += 1;
+                n_res_native_iq2 += 1;
+                MoeExperts::ResidentRaw {
+                    gate: load_experts(g, &s, &g_name)?,
+                    up: load_experts(g, &s, &u_name)?,
+                    down: load_experts(g, &s, &d_name)?,
+                }
+            } else if need_i8 > 0 {
                 let can = canon.as_ref().context("missing CanonicalLinear for TLLM-INT8 MoE")?;
                 let tmp = repack_tmp.as_mut().context("missing repack temp buffer for TLLM-INT8 MoE")?;
-                // When not all layers fit resident, keep enough budget for `top_k` slots per remaining
-                // tiered layer when feasible so Resident -> Tiered transitions don't starve slots.
-                let rem_min_tiered = if total_i8_need > budget {
-                    layer_i8_slot_bytes[idx + 1..].iter().sum::<u64>().saturating_mul(min_tiered_slots)
-                } else {
-                    0
-                };
                 if need_i8 <= budget && budget.saturating_sub(need_i8) >= rem_min_tiered {
                     budget -= need_i8;
                     let (u_gate, gate_ty) = load_resident_i8_matrix(g, &s, &can.k, &g_name, tmp)?;
@@ -1931,7 +2062,7 @@ impl LingBackend {
                 );
             }
         }
-        if (n_res_unified > 0 || n_tiered > 0) && sc.i8_tiles.is_none() {
+        if (n_res_unified > 0 || n_tiered > 0 || n_res_native_iq2 > 0) && sc.i8_tiles.is_none() {
             sc.i8_tiles = Some(s.alloc_zeros::<u32>(tiles_u32)?);
             sc.i8_up = Some(s.alloc_zeros::<f32>(up_f32)?);
         }
@@ -1939,14 +2070,16 @@ impl LingBackend {
         let n_res = n_res_unified + n_res_raw;
         if n_tiered == 0 {
             tracing::info!(
-                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_raw} raw) \
+                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_native_iq2} native IQ2_XXS, {} raw) \
                  ({:.1}s total)",
+                n_res_raw.saturating_sub(n_res_native_iq2),
                 t0.elapsed().as_secs_f32()
             );
         } else {
             tracing::info!(
-                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_raw} raw), \
+                "Ling: {n_res} MoE layers resident in VRAM ({n_res_unified} unified TLLM-INT8, {n_res_native_iq2} native IQ2_XXS, {} raw), \
                  {n_tiered} tiered via UnifiedMoeLayer ({:.1}s total)",
+                n_res_raw.saturating_sub(n_res_native_iq2),
                 t0.elapsed().as_secs_f32()
             );
         }
@@ -1985,6 +2118,7 @@ impl LingBackend {
         }
         Ok(Self {
             cfg,
+            peer_handoff: None,
             ctx,
             s,
             k,
@@ -1994,6 +2128,7 @@ impl LingBackend {
             fp8_weights,
             fp8_scratch: std::cell::RefCell::new(fp8_scratch),
             i8moe,
+            iq2xxs,
             layers,
             token_embd,
             out_norm,
@@ -3080,6 +3215,110 @@ impl LingBackend {
                     }
                     MoeExperts::ResidentRaw { gate, up, down } => {
                         if self.skipped("moe") {
+                        } else if let Some((iq2, i8m)) = self.iq2xxs.as_ref().zip(self.i8moe.as_ref()).filter(|_| {
+                            crate::w4_marlin::is_native_iq2xxs_moe(
+                                gate.ty,
+                                up.ty,
+                                down.ty,
+                                c.hidden,
+                                c.n_ff_exp,
+                                c.n_experts,
+                            )
+                        }) {
+                            let i8_tiles =
+                                sc.i8_tiles.as_mut().context("native IQ2_XXS MoE missing i8_tiles scratch")?;
+                            let i8_up = sc.i8_up.as_mut().context("native IQ2_XXS MoE missing i8_up scratch")?;
+                            let n_pairs = rows * c.top_k;
+                            if rows > 1 || self.prof || !self.skip.borrow().is_empty() {
+                                self.quant(&mut sc.a_xn, &sc.xn, rows * c.hidden)?;
+                            }
+                            if rows == 1 {
+                                iq2.launch_iq2xxs_m1_with_world(
+                                    &self.s,
+                                    &mut sc.mid,
+                                    &sc.a_xn,
+                                    &sc.ids,
+                                    &gate.ptrs,
+                                    None,
+                                    c.hidden,
+                                    c.n_ff_exp,
+                                    c.top_k,
+                                    false,
+                                    false,
+                                    1,
+                                )?;
+                                iq2.launch_iq2xxs_m1_with_world(
+                                    &self.s, i8_up, &sc.a_xn, &sc.ids, &up.ptrs, None, c.hidden, c.n_ff_exp, c.top_k,
+                                    false, false, 1,
+                                )?;
+                            } else {
+                                let max_tiles = i8m.sort_pairs(
+                                    &self.s,
+                                    &mut sc.order,
+                                    i8_tiles,
+                                    &mut sc.ntiles,
+                                    &sc.ids,
+                                    c.n_experts,
+                                    n_pairs,
+                                )?;
+                                iq2.launch_iq2xxs_grp(
+                                    &self.s,
+                                    &mut sc.mid,
+                                    &sc.a_xn,
+                                    i8_tiles,
+                                    &sc.ntiles,
+                                    &sc.order,
+                                    &gate.ptrs,
+                                    None,
+                                    c.hidden,
+                                    c.n_ff_exp,
+                                    c.top_k,
+                                    max_tiles,
+                                    false,
+                                    false,
+                                )?;
+                                iq2.launch_iq2xxs_grp(
+                                    &self.s, i8_up, &sc.a_xn, i8_tiles, &sc.ntiles, &sc.order, &up.ptrs, None,
+                                    c.hidden, c.n_ff_exp, c.top_k, max_tiles, false, false,
+                                )?;
+                            }
+                            self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * c.n_ff_exp, layer.clamp_exp)?;
+                            self.quant(&mut sc.a_mid, &sc.mid, n_pairs * c.n_ff_exp)?;
+                            self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * c.hidden))?;
+                            if rows == 1 {
+                                iq2.launch_iq2xxs_m1_with_world(
+                                    &self.s,
+                                    &mut sc.ffn_out,
+                                    &sc.a_mid,
+                                    &sc.ids,
+                                    &down.ptrs,
+                                    Some(&sc.wts),
+                                    c.n_ff_exp,
+                                    c.hidden,
+                                    c.top_k,
+                                    true,
+                                    true,
+                                    1,
+                                )?;
+                            } else {
+                                let max_tiles = c.n_experts.min(n_pairs) + n_pairs / 16;
+                                iq2.launch_iq2xxs_grp(
+                                    &self.s,
+                                    &mut sc.ffn_out,
+                                    &sc.a_mid,
+                                    i8_tiles,
+                                    &sc.ntiles,
+                                    &sc.order,
+                                    &down.ptrs,
+                                    Some(&sc.wts),
+                                    c.n_ff_exp,
+                                    c.hidden,
+                                    c.top_k,
+                                    max_tiles,
+                                    true,
+                                    true,
+                                )?;
+                            }
                         } else if rows >= self.grouped_min
                             && self.lk.moe_gemm.is_some()
                             && c.hidden.is_multiple_of(64)
@@ -3335,11 +3574,12 @@ impl LingBackend {
 
     /// Run one step over `segs` (distinct sequences, `sum(tokens) <= max_rows`).
     fn run_step(&mut self, segs: &[Seg]) -> Result<Vec<Out>> {
-        self.run_stage(segs, None)
+        self.run_stage(segs, None, None)
     }
 
-    /// One pipeline stage of a step: `x_in` is the previous stage's hidden state (`rows * hidden` f32).
-    fn run_stage(&mut self, segs: &[Seg], x_in: Option<&[f32]>) -> Result<Vec<Out>> {
+    /// One pipeline stage of a step: `x_in` is the previous stage's host-staged hidden state,
+    /// or `peer_ev` is a CUDA event signalling a `cuMemcpyPeerAsync` already queued into `self.sc.x`.
+    fn run_stage(&mut self, segs: &[Seg], x_in: Option<&[f32]>, peer_ev: Option<sys::CUevent>) -> Result<Vec<Out>> {
         ensure!(
             !segs.is_empty() && segs.len() <= self.max_segs,
             "step of {} segments (max {})",
@@ -3360,14 +3600,21 @@ impl LingBackend {
             }
         }
         let mut x_out = Vec::new();
-        let r = self.run_step_inner(segs, &states, x_in, &mut x_out);
+        let mut next_peer_ev: Option<sys::CUevent> = None;
+        let r = self.run_step_inner(segs, &states, x_in, peer_ev, &mut x_out, &mut next_peer_ev);
         for (g, mut st) in segs.iter().zip(states) {
             // the recurrent state is unusable after a failed pass
             st.len = if r.is_ok() { g.start_pos + g.tokens.len() } else { usize::MAX };
             self.seqs.insert(g.seq, st);
         }
         match self.next.as_mut() {
-            Some(next) if r.is_ok() => next.run_stage(segs, Some(&x_out)),
+            Some(next) if r.is_ok() => {
+                if next_peer_ev.is_some() {
+                    next.run_stage(segs, None, next_peer_ev)
+                } else {
+                    next.run_stage(segs, Some(&x_out), None)
+                }
+            }
             _ => r,
         }
     }
@@ -3377,14 +3624,25 @@ impl LingBackend {
         segs: &[Seg],
         states: &[SeqState],
         x_in: Option<&[f32]>,
+        peer_ev: Option<sys::CUevent>,
         x_out: &mut Vec<f32>,
+        next_peer_ev: &mut Option<sys::CUevent>,
     ) -> Result<Vec<Out>> {
         let c = &self.cfg;
         let mut sc = self.sc.borrow_mut().take().expect("scratch in use");
         let r = (|| -> Result<Vec<Out>> {
             let (rows, nsel) = self.upload_step(&mut sc, segs, states)?;
             ensure!(rows <= self.max_rows, "step of {rows} rows (max {})", self.max_rows);
-            if let Some(x) = x_in {
+            if let Some(ev) = peer_ev {
+                self.ctx.bind_to_thread()?;
+                // SAFETY: `ev` was recorded on the predecessor stage's stream after `cuMemcpyPeerAsync`
+                // into `sc.x`; GPU-only wait orders subsequent compute after the peer copy with no host stall.
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for P2P PP handoff
+                let res = unsafe { sys::cuStreamWaitEvent(self.s.cu_stream(), ev, 0) };
+                if res != sys::CUresult::CUDA_SUCCESS {
+                    bail!("Ling PP handoff cuStreamWaitEvent failed: {res:?}");
+                }
+            } else if let Some(x) = x_in {
                 ensure!(x.len() == rows * c.hidden, "pipeline hidden state of {} floats for {rows} rows", x.len());
                 self.s.memcpy_htod(x, &mut sc.x.slice_mut(0..rows * c.hidden))?;
             }
@@ -3405,9 +3663,41 @@ impl LingBackend {
                 }
             }
             if !self.last {
-                // hand the hidden state to the next stage (host-staged: the GPUs need no peer access)
+                let n_elems = rows * c.hidden;
+                if let Some(ph) = self.peer_handoff.as_ref() {
+                    if ph.enabled.get() && n_elems <= ph.max_elems {
+                        self.ctx.bind_to_thread()?;
+                        let src_ptr = sc.x.device_ptr(&self.s).0;
+                        let nbytes = n_elems * std::mem::size_of::<f32>();
+                        let raw_s = self.s.cu_stream();
+                        // SAFETY: `sc.x` holds at least `n_elems` f32s on `self.ctx`; `ph.dst_ptr` points to
+                        // `next.sc.x` with at least `ph.max_elems >= n_elems` f32s on `ph.dst_ctx`, and peer
+                        // access was enabled at load time.
+                        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for P2P PP handoff
+                        let cp = unsafe {
+                            sys::cuMemcpyPeerAsync(ph.dst_ptr, ph.dst_ctx, src_ptr, self.ctx.cu_ctx(), nbytes, raw_s)
+                        };
+                        if cp == sys::CUresult::CUDA_SUCCESS {
+                            // SAFETY: `ph.ev` is a live `CU_EVENT_DISABLE_TIMING` event owned by `self.ctx`.
+                            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA driver FFI for P2P PP handoff
+                            let rec = unsafe { sys::cuEventRecord(ph.ev.0, raw_s) };
+                            if rec == sys::CUresult::CUDA_SUCCESS {
+                                *next_peer_ev = Some(ph.ev.0);
+                                return Ok(vec![]);
+                            }
+                            tracing::warn!(?rec, "Ling: PP handoff cuEventRecord failed; falling back to host staging");
+                        } else {
+                            tracing::warn!(
+                                ?cp,
+                                "Ling: PP handoff cuMemcpyPeerAsync failed; falling back to host staging"
+                            );
+                        }
+                        ph.enabled.set(false);
+                    }
+                }
+                // hand the hidden state to the next stage (host-staged fallback when peer access is unavailable)
                 self.s.synchronize()?;
-                *x_out = self.s.clone_dtoh(&sc.x.slice(0..rows * c.hidden))?;
+                *x_out = self.s.clone_dtoh(&sc.x.slice(0..n_elems))?;
                 return Ok(vec![]);
             }
             if nsel == 0 {

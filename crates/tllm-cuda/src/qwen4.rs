@@ -815,6 +815,8 @@ struct Scratch {
     lo_inj: CudaSlice<f32>,
     lo: CudaSlice<f32>,
     injw: CudaSlice<f32>,
+    hc_cnp: CudaSlice<f32>,
+    hc_cns: CudaSlice<f32>,
     blk: CudaSlice<f32>,
     big: CudaSlice<f32>,
     conv_out: CudaSlice<f32>,
@@ -908,6 +910,8 @@ impl Scratch {
             lo_inj: f(rows * (cfg.hc_lr + cfg.hc))?,
             lo: f(rows * cfg.hc_lr)?,
             injw: f(rows * cfg.hc)?,
+            hc_cnp: f(8 * (cfg.hc_lr + cfg.hc))?,
+            hc_cns: f(8)?,
             blk: f(rows * d)?,
             big: f(rows * (cfg.conv_dim() + cfg.value_dim()))?,
             conv_out: f(rows * cfg.conv_dim())?,
@@ -1784,6 +1788,7 @@ impl Qwen4Backend {
             f_bytes(max_rows * hcd) * 5
                 + f_bytes(max_rows * d) * 4
                 + f_bytes(max_rows * (cfg.hc_lr + cfg.hc) + max_rows * cfg.hc_lr + max_rows * cfg.hc)
+                + f_bytes(8 * (cfg.hc_lr + cfg.hc) + 8)
                 + f_bytes(max_rows * (cfg.conv_dim() + cfg.value_dim()) + max_rows * cfg.conv_dim())
                 + f_bytes(max_rows * cfg.value_dim() + max_rows * 2 * cfg.gdn_v_heads)
                 + f_bytes(max_rows * cfg.n_heads * 2 * cfg.head_dim + max_rows * kv * 2)
@@ -2361,6 +2366,48 @@ impl Qwen4Backend {
 
     fn hc_mix(&self, sc: &mut Scratch, w: &HcW, m: usize) -> Result<()> {
         let c = &self.cfg;
+        static HC_FUSED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hc_fused = *HC_FUSED_ON.get_or_init(|| std::env::var("TLLM_Q4_HC_FUSED").map_or(true, |v| v != "0"));
+        if hc_fused
+            && m == 1
+            && c.hc == 4
+            && c.hidden == 2048
+            && c.hc_lr == 256
+            && !self.trace.get()
+            && w.down.n_in == 8192
+            && w.up.n_in == 256
+            && w.up.n_out == 8192
+            && w.down.n_out == c.hc_lr + if w.inject { c.hc } else { 0 }
+            && w.down.out_scale == 1.0
+            && w.up.out_scale == 1.0
+        {
+            if let (Some(can), Some(d_i8), Some(u_i8)) = (&self.canon, w.down.i8tc.as_ref(), w.up.i8tc.as_ref()) {
+                if !d_i8.is_sb
+                    && !u_i8.is_sb
+                    && crate::w4_marlin::W4MarlinKernels::hc_fused_idx(d_i8.kind).is_some()
+                    && crate::w4_marlin::W4MarlinKernels::hc_fused_idx(u_i8.kind).is_some()
+                {
+                    can.k.launch_hc_norm_down_m1(&self.s, &mut sc.hc_cnp, &mut sc.hc_cns, &sc.res, &w.norm, d_i8)?;
+                    self.mark("k_hc_norm_down");
+                    can.k.launch_hc_act_up_mix_m1(
+                        &self.s,
+                        &mut sc.mixed,
+                        &mut sc.a_mixed,
+                        &mut sc.injw,
+                        &sc.hc_cnp,
+                        &sc.hc_cns,
+                        &sc.res,
+                        &w.norm,
+                        u_i8,
+                        w.down.n_out,
+                        w.inject,
+                        c.eps,
+                    )?;
+                    self.mark("k_hc_act_up_mix");
+                    return Ok(());
+                }
+            }
+        }
         let (d, hc) = (c.hidden as u32, c.hc as u32);
         let s = &self.s;
         let eps = c.eps;

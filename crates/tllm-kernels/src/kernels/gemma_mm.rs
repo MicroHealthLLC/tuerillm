@@ -726,6 +726,16 @@ unsafe fn warp_sum_f32(mut v: f32) -> f32 {
     v
 }
 
+#[inline(always)]
+unsafe fn warp_sum_i32(mut v: i32) -> i32 {
+    v = v.wrapping_add(shfl_bfly(v as u32, 16) as i32);
+    v = v.wrapping_add(shfl_bfly(v as u32, 8) as i32);
+    v = v.wrapping_add(shfl_bfly(v as u32, 4) as i32);
+    v = v.wrapping_add(shfl_bfly(v as u32, 2) as i32);
+    v = v.wrapping_add(shfl_bfly(v as u32, 1) as i32);
+    v
+}
+
 /// Repack raw GGUF `Q8_0` (`[n_out, n_in/32] * 34 B`) into `qs_out: [n_out, n_in] i8` and
 /// `scales_out: [n_in/64, n_out_al, 2] f16` (`u16`).
 /// Launch: `block = 256` (8 warps, 1 warp = 1 block of 32), `grid = (ceil(n_out * nblk / 8), 1, 1)`.
@@ -1159,6 +1169,224 @@ pub unsafe extern "ptx-kernel" fn gemma_gelu_mul_quant_split_q8(
         let sc_idx = ((kb >> 1) * m_al as usize + row) * 2 + (kb & 1);
         *a_scales.add(sc_idx) = d;
     }
+}
+
+/// Fused `post_norm(o)` + `x += o` + optional `out_norm = next_norm(x)` + 40-byte `ActQ8` quantization.
+/// Replaces `rms_norm_add` + `rms_norm_quantize_q8` (or `rms_norm_inplace` + `rms_norm_add_quantize_q8`).
+/// Launch: `block = 256`, `grid = (m, 1, 1)`, `0 B` dynamic smem (`n_in % 32 == 0`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "ptx-kernel" fn gemma_post_add_norm_quant_q8(
+    out_act: *mut u8,
+    out_norm: *mut f32,
+    x_io: *mut f32,
+    o_in: *const f32,
+    post_w: *const f32,
+    next_w: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_pan_q8_smem[32];",
+        "mov.u32 {0}, gmm_pan_q8_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x_io.add(row * n);
+    let or = o_in.add(row * n);
+
+    // Pass 1: rms of `o_in`
+    let mut ssq_o = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *or.add(i);
+        ssq_o += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq_o);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_o = f32::from_bits(lds_u32(smem));
+
+    // Pass 2: `x += o * inv_o * post_w` + rms of updated `x`
+    let mut ssq_x = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *xr.add(i) + (*or.add(i)) * inv_o * (*post_w.add(i));
+        *xr.add(i) = v;
+        ssq_x += v * v;
+        i += 256;
+    }
+    let ws2 = warp_sum_f32(ssq_x);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws2.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_x = f32::from_bits(lds_u32(smem));
+
+    // Pass 3: quantize `x * inv_x * next_w` into 40-byte `ActQ8` (matching `quantize_act_q8_f32`).
+    let has_norm = !out_norm.is_null();
+    let nr = if has_norm { out_norm.add(row * n) } else { core::ptr::null_mut() };
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = (*xr.add(idx)) * inv_x * (*next_w.add(idx));
+        if has_norm {
+            *nr.add(idx) = v;
+        }
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let qi = quant_one(v, id);
+        let sum_q = warp_sum_i32(qi);
+        let dst = out_act.add((row * nblk + kb) * 40);
+        if lane == 0 {
+            *(dst as *mut f32) = d;
+            *(dst.add(4) as *mut i32) = sum_q;
+        }
+        *dst.add(8 + lane) = (qi as i8) as u8;
+        kb += 8;
+    }
+}
+
+/// Fused `post_norm(o)` + `x += o` + 40-byte `ActQ8` quantization of `x` (without a second norm).
+/// Replaces `rms_norm_add` + `quantize_act_q8_f32(x)` (or `rms_norm_inplace` + `add_assign` + `quantize_act_q8_f32`) before PLE.
+/// Launch: `block = 256`, `grid = (m, 1, 1)`, `0 B` dynamic smem (`n_in % 32 == 0`).
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_post_add_quant_q8(
+    out_act: *mut u8,
+    x_io: *mut f32,
+    o_in: *const f32,
+    post_w: *const f32,
+    eps: f32,
+    m: u32,
+    n_in: u32,
+) {
+    let row = _block_idx_x() as usize;
+    if row >= m as usize {
+        return;
+    }
+    let smem: u32;
+    core::arch::asm!(
+        ".shared .align 16 .b8 gmm_paq_q8_smem[32];",
+        "mov.u32 {0}, gmm_paq_q8_smem;",
+        out(reg32) smem,
+    );
+    let tid = _thread_idx_x() as usize;
+    let wid = tid >> 5;
+    let lane = tid & 31;
+    let n = n_in as usize;
+    let nblk = n >> 5;
+    let xr = x_io.add(row * n);
+    let or = o_in.add(row * n);
+
+    let mut ssq_o = 0.0f32;
+    let mut i = tid;
+    while i < n {
+        let v = *or.add(i);
+        ssq_o += v * v;
+        i += 256;
+    }
+    let ws = warp_sum_f32(ssq_o);
+    if lane == 0 {
+        sts_u32(smem + (wid * 4) as u32, ws.to_bits());
+    }
+    _syncthreads();
+    if wid == 0 {
+        let v = if lane < 8 { f32::from_bits(lds_u32(smem + (lane * 4) as u32)) } else { 0.0 };
+        let tot = warp_sum_f32(v);
+        if lane == 0 {
+            let inv = rsqrt_f32(tot / (n as f32) + eps);
+            sts_u32(smem, inv.to_bits());
+        }
+    }
+    _syncthreads();
+    let inv_o = f32::from_bits(lds_u32(smem));
+
+    // Pass 2: update `x += o * inv_o * post_w` AND quantize `x` into 40-byte `ActQ8`.
+    let mut kb = wid;
+    while kb < nblk {
+        let idx = kb * 32 + lane;
+        let v = *xr.add(idx) + (*or.add(idx)) * inv_o * (*post_w.add(idx));
+        *xr.add(idx) = v;
+        let av = if v < 0.0 { -v } else { v };
+        let amax = warp_amax_f32(av);
+        let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let qi = quant_one(v, id);
+        let sum_q = warp_sum_i32(qi);
+        let dst = out_act.add((row * nblk + kb) * 40);
+        if lane == 0 {
+            *(dst as *mut f32) = d;
+            *(dst.add(4) as *mut i32) = sum_q;
+        }
+        *dst.add(8 + lane) = (qi as i8) as u8;
+        kb += 8;
+    }
+}
+
+/// Fused `gelu_tanh(pe) * ple_tok` -> 40-byte `ActQ8` quantization in ONE launch!
+/// Replaces `gelu_tanh_inplace(pe)` + `mul_assign(pe, ple_tok)` + `quantize_act_q8_f32(pe)` in PLE.
+/// Launch: `block = 256` (8 warps = 8 blocks/CTA), `grid = (ceil(n_blocks / 8), 1, 1)`, `0 B` smem.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn gemma_gelu_mul_quant_q8(
+    out_act: *mut u8,
+    pe: *const f32,
+    ple_tok: *const f32,
+    n_blocks: u32,
+) {
+    let tid = _thread_idx_x() as u32;
+    let wid = tid >> 5;
+    let lane = (tid & 31) as usize;
+    let blk = _block_idx_x() as u32 * 8 + wid;
+    if blk >= n_blocks {
+        return;
+    }
+    let idx = blk as usize * 32 + lane;
+    let v = math::gelu_tanh_one(*pe.add(idx)) * (*ple_tok.add(idx));
+    let av = if v < 0.0 { -v } else { v };
+    let amax = warp_amax_f32(av);
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let qi = quant_one(v, id);
+    let sum_q = warp_sum_i32(qi);
+    let dst = out_act.add(blk as usize * 40);
+    if lane == 0 {
+        *(dst as *mut f32) = d;
+        *(dst.add(4) as *mut i32) = sum_q;
+    }
+    *dst.add(8 + lane) = (qi as i8) as u8;
 }
 
 /// Stage layout for `128 x 64 x 64` all-consumer repacked GEMM (2 CTAs/SM with 3 stages = 39 KB!):

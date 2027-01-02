@@ -113,6 +113,33 @@ pub fn compile_safe_msl_library(
     })
 }
 
+/// Compile MSL `source` with fast-math enabled so pure linear GEMV/MMA kernels can use AGX FMA
+/// contraction and dot-product scheduling.
+///
+/// Only pass pure linear multiply-add kernels (never `tanh`, `exp`, `rsqrt`, `softcap`, or
+/// `gelu_tanh_f32`) to this helper; nonlinear kernels must use [`compile_safe_msl_library`].
+pub fn compile_fast_msl_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    source: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    pooled(|| {
+        let options = MTLCompileOptions::new();
+        if options.respondsToSelector(sel!(setMathMode:))
+            && options.respondsToSelector(sel!(setMathFloatingPointFunctions:))
+        {
+            options.setMathMode(MTLMathMode::Fast);
+            options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        } else {
+            #[allow(deprecated)]
+            options.setFastMathEnabled(true);
+        }
+        let ns_source = NSString::from_str(source);
+        device
+            .newLibraryWithSource_options_error(&ns_source, Some(&options))
+            .map_err(|err| anyhow!("metal: fast-math MSL compilation failed: {}", err.localizedDescription()))
+    })
+}
+
 /// Build an `MTLComputePipelineState` for kernel function `entry` from a compiled `library`.
 pub fn create_compute_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
