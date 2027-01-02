@@ -706,7 +706,7 @@ impl Drop for DflashEvent {
 struct Dflash2Graph {
     k: Kernels,
     // Drop graphs and events before `s` (which keeps the owning `CudaContext` alive).
-    graphs: std::collections::HashMap<(usize, u64), DflashGraphSlot>,
+    graphs: std::collections::HashMap<(usize, u64, u32), DflashGraphSlot>,
     ev_in: DflashEvent,
     ev_out: DflashEvent,
     s: Arc<CudaStream>,
@@ -1740,6 +1740,12 @@ impl Dflash2Draft {
         let sel_hidden = &self.sel_hidden;
         let mv = self.mmvq.as_ref();
 
+        let eff_kv = kv_n.min(win) as u32;
+        let split_bucket = if use_dflash_attn {
+            mv.map_or(0, |m| m.dflash_attn16_n_splits(blk as u32, nkv as u32, Some(eff_kv)))
+        } else {
+            0
+        };
         let mv_fused = mv.filter(|m| m.has_fused());
         let use_attn16_q8 = use_dflash_attn
             && q_q8
@@ -1886,7 +1892,7 @@ impl Dflash2Draft {
                     per as u32,
                 )?;
                 let act_attn = if use_attn16_q8 {
-                    mv.expect("checked").dflash_attn_opt_causal(
+                    mv.expect("checked").dflash_attn_opt_causal_kv(
                         kk.stream(),
                         None,
                         Some(&mut ws.x_act),
@@ -1898,11 +1904,12 @@ impl Dflash2Draft {
                         nkv as u32,
                         scale,
                         c.causal,
+                        Some(eff_kv),
                     )?;
                     Some(&ws.x_act)
                 } else {
                     if use_dflash_attn {
-                        mv.expect("checked").dflash_attn_opt_causal(
+                        mv.expect("checked").dflash_attn_opt_causal_kv(
                             kk.stream(),
                             Some(&mut ws.attn),
                             None,
@@ -1914,6 +1921,7 @@ impl Dflash2Draft {
                             nkv as u32,
                             scale,
                             c.causal,
+                            Some(eff_kv),
                         )?;
                     } else {
                         kk.attn_decode_batched(
@@ -2112,7 +2120,7 @@ impl Dflash2Draft {
             let (p, _g) = embd.bytes.device_ptr(&s);
             p
         };
-        let gkey = (blk, embd_ptr);
+        let gkey = (blk, embd_ptr, split_bucket);
         let mut ran_graph = false;
         let mut steady = true;
         let mut graph_err: Option<anyhow::Error> = None;

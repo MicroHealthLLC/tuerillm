@@ -2758,39 +2758,60 @@ impl InklingBackend {
         let canon = Self::load_canon(&ctx);
         if let Some(c) = &canon {
             let mut net_extra = 0usize;
+            let mut keep_q8_extra = 0usize;
             let mut peak_one = 0usize;
-            let mut account = |w: &QuantWeight| {
+            let mut account = |w: &QuantWeight, is_layer_dense: bool| {
                 if w.n_out < 64 {
                     return;
                 }
                 let est = canon_repack_bytes(w);
                 if est > 0 {
-                    net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                    let delta = est.saturating_sub(w.bytes.len());
+                    net_extra = net_extra.saturating_add(delta);
+                    if is_layer_dense && w.ty == GgmlType::Q8_0 {
+                        keep_q8_extra = keep_q8_extra.saturating_add(w.bytes.len());
+                    }
                     peak_one = peak_one.max(est);
                 }
             };
             if let Some(lm) = lm_head.as_ref() {
-                account(lm);
+                account(lm, false);
             }
             for l in &layers {
                 for w in [&l.2, &l.3, &l.4, &l.5, &l.6, &l.7, &l.8] {
-                    account(w);
+                    account(w, true);
                 }
                 if let Some(w) = l.9.as_ref() {
-                    account(w);
+                    account(w, true);
                 }
                 if let Some(w) = l.10.as_ref() {
-                    account(w);
+                    account(w, true);
                 }
             }
             let extra = net_extra.saturating_add(peak_one);
-            let fits =
-                ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+            let free_bytes = ctx.mem_get_info().map_or(0u64, |(free, _)| free as u64);
+            let fits = free_bytes > (extra as u64).saturating_add(3u64 << 30);
+            // Keep raw Q8_0 bytes alongside I8tc on layer dense weights when VRAM allows so
+            // m=1..16 uses fused `gemv_q8_0_v4_multi` / `gemv_q8_0_v4_m1` while m>16 uses I8tc MMA.
+            let keep_q8_bytes = free_bytes > (extra.saturating_add(keep_q8_extra) as u64).saturating_add(3u64 << 30)
+                && !std::env::var("TLLM_INK_NO_Q8_SHADOW").is_ok_and(|v| v == "1");
             if fits {
                 let mut n_rep = 0usize;
+                let mut n_q8_shadow = 0usize;
                 let t0 = std::time::Instant::now();
-                let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                let mut try_rep = |w: &mut QuantWeight, is_layer_dense: bool| -> Result<()> {
                     if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                        return Ok(());
+                    }
+                    if is_layer_dense
+                        && keep_q8_bytes
+                        && w.ty == GgmlType::Q8_0
+                        && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                        && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+                    {
+                        w.i8tc = Some(Box::new(c.k.repack_i8tc(&s, &w.bytes, w.ty, w.n_in, w.n_out)?));
+                        n_rep += 1;
+                        n_q8_shadow += 1;
                         return Ok(());
                     }
                     if c.repack(&s, w)? {
@@ -2799,23 +2820,24 @@ impl InklingBackend {
                     Ok(())
                 };
                 if let Some(lm) = lm_head.as_mut() {
-                    try_rep(lm)?;
+                    try_rep(lm, false)?;
                 }
                 for l in &mut layers {
                     for w in [&mut l.2, &mut l.3, &mut l.4, &mut l.5, &mut l.6, &mut l.7, &mut l.8] {
-                        try_rep(w)?;
+                        try_rep(w, true)?;
                     }
                     if let Some(w) = l.9.as_mut() {
-                        try_rep(w)?;
+                        try_rep(w, true)?;
                     }
                     if let Some(w) = l.10.as_mut() {
-                        try_rep(w)?;
+                        try_rep(w, true)?;
                     }
                 }
                 if n_rep > 0 {
                     s.synchronize()?;
                     tracing::info!(
                         repacked = n_rep,
+                        q8_shadow = n_q8_shadow,
                         ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
                         "Inkling-2: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
                     );
@@ -3321,39 +3343,59 @@ impl InklingBackend {
             let canon = Self::load_canon(&ctx);
             if let Some(c) = &canon {
                 let mut net_extra = 0usize;
+                let mut keep_q8_extra = 0usize;
                 let mut peak_one = 0usize;
-                let mut account = |w: &QuantWeight| {
+                let mut account = |w: &QuantWeight, is_layer_dense: bool| {
                     if w.n_out < 64 {
                         return;
                     }
                     let est = canon_repack_bytes(w);
                     if est > 0 {
-                        net_extra = net_extra.saturating_add(est.saturating_sub(w.bytes.len()));
+                        let delta = est.saturating_sub(w.bytes.len());
+                        net_extra = net_extra.saturating_add(delta);
+                        if is_layer_dense && w.ty == GgmlType::Q8_0 {
+                            keep_q8_extra = keep_q8_extra.saturating_add(w.bytes.len());
+                        }
                         peak_one = peak_one.max(est);
                     }
                 };
                 if let Some(lm) = lm_head.as_ref() {
-                    account(lm);
+                    account(lm, false);
                 }
                 for l in &layers {
                     for w in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.sink_proj, &l.rel] {
-                        account(w);
+                        account(w, true);
                     }
                     if let Some(w) = l.k_conv_proj.as_ref() {
-                        account(w);
+                        account(w, true);
                     }
                     if let Some(w) = l.v_conv_proj.as_ref() {
-                        account(w);
+                        account(w, true);
                     }
                 }
                 let extra = net_extra.saturating_add(peak_one);
-                let fits =
-                    ctx.mem_get_info().is_ok_and(|(free, _)| (free as u64) > (extra as u64).saturating_add(3u64 << 30));
+                let free_bytes = ctx.mem_get_info().map_or(0u64, |(free, _)| free as u64);
+                let fits = free_bytes > (extra as u64).saturating_add(3u64 << 30);
+                let keep_q8_bytes = free_bytes
+                    > (extra.saturating_add(keep_q8_extra) as u64).saturating_add(3u64 << 30)
+                    && !std::env::var("TLLM_INK_NO_Q8_SHADOW").is_ok_and(|v| v == "1");
                 if fits {
                     let mut n_rep = 0usize;
+                    let mut n_q8_shadow = 0usize;
                     let t0 = std::time::Instant::now();
-                    let mut try_rep = |w: &mut QuantWeight| -> Result<()> {
+                    let mut try_rep = |w: &mut QuantWeight, is_layer_dense: bool| -> Result<()> {
                         if w.n_out < 64 || !w.n_in.is_multiple_of(32) {
+                            return Ok(());
+                        }
+                        if is_layer_dense
+                            && keep_q8_bytes
+                            && w.ty == GgmlType::Q8_0
+                            && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                            && crate::w4_marlin::W4MarlinKernels::supports_i8tc(w.ty, w.n_in)
+                        {
+                            w.i8tc = Some(Box::new(c.k.repack_i8tc(&s, &w.bytes, w.ty, w.n_in, w.n_out)?));
+                            n_rep += 1;
+                            n_q8_shadow += 1;
                             return Ok(());
                         }
                         if c.repack(&s, w)? {
@@ -3362,25 +3404,26 @@ impl InklingBackend {
                         Ok(())
                     };
                     if let Some(lm) = lm_head.as_mut() {
-                        try_rep(lm)?;
+                        try_rep(lm, false)?;
                     }
                     for l in &mut layers {
                         for w in
                             [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.w_gate, &mut l.sink_proj, &mut l.rel]
                         {
-                            try_rep(w)?;
+                            try_rep(w, true)?;
                         }
                         if let Some(w) = l.k_conv_proj.as_mut() {
-                            try_rep(w)?;
+                            try_rep(w, true)?;
                         }
                         if let Some(w) = l.v_conv_proj.as_mut() {
-                            try_rep(w)?;
+                            try_rep(w, true)?;
                         }
                     }
                     if n_rep > 0 {
                         s.synchronize()?;
                         tracing::info!(
                             repacked = n_rep,
+                            q8_shadow = n_q8_shadow,
                             ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
                             "Inkling-2: canonical TLLM-INT8/W4/Compact-U8/W8 dense repack complete"
                         );
@@ -3832,8 +3875,7 @@ impl InklingBackend {
         }
         let m = b.m;
         let n_in = jobs[0].0.n_in;
-        let all_fast_q8 = jobs.iter().all(|(w, _)| self.is_fast_q8(w, n_in));
-        let fast = |w: &QuantWeight| self.is_fast_q8(w, n_in) && (all_fast_q8 || w.i8tc.is_none());
+        let fast = |w: &QuantWeight| self.is_fast_q8(w, n_in);
         let wants_act = |w: &QuantWeight| {
             w.n_in == n_in
                 && (w.i8tc.is_some()
@@ -4098,6 +4140,10 @@ impl InklingBackend {
         x_act: Option<&CudaSlice<u8>>,
         m: usize,
     ) -> Result<()> {
+        // At m == 1, `gemv_q8_0_v4_m1` (~2.5 us) beats `tllm_i8tc_q8_0_m16_at` (~7.3 us) by ~3x.
+        if m == 1 && self.is_fast_q8(w, w.n_in) {
+            return w.matmul(&self.k, y, x, x_act, 1);
+        }
         if let Some(c) = &self.canon {
             if c.try_matmul(&self.k, w, y, x, x_act, m as u32)? {
                 return Ok(());
@@ -4865,7 +4911,11 @@ impl InklingBackend {
             jobs.push((kp, ai(1)));
             jobs.push((vp, ai(2)));
         }
-        let can_fuse_attn_norm = !self.ik.v1 && h.is_multiple_of(32) && n_ins <= 3 && m * (h / 32) * 40 <= ACT_CAP;
+        // At m == 1, `ink_rms_norm` (~1.6 us) + `quantize_act_q8` (~1.1 us) beats
+        // `rms_norm_quantize_q8_f32` (~6.2 us) across 153 calls/tok (+6-7% live on A6000 & 4090D).
+        let split_norm = m == 1 && !std::env::var("TLLM_INK_FUSED_NORM").is_ok_and(|v| v == "1");
+        let can_fuse_attn_norm =
+            !self.ik.v1 && !split_norm && h.is_multiple_of(32) && n_ins <= 3 && m * (h / 32) * 40 <= ACT_CAP;
         let all_i8_jobs = self.canon.is_some() && jobs.iter().all(|(w, _)| w.i8tc.is_some() && w.n_in == h);
         let all_fast_q8_will_run = self.ik.multi.is_some()
             && (1..=16).contains(&m)
@@ -5092,7 +5142,7 @@ impl InklingBackend {
         }
         self.lap(b, "c1 ffn mix");
         let (ffn_normed, act_x_ready) =
-            if matches!(l.experts, InkExperts::Unified(_)) && !self.ik.v1 && h.is_multiple_of(32) {
+            if matches!(l.experts, InkExperts::Unified(_)) && !self.ik.v1 && !split_norm && h.is_multiple_of(32) {
                 let mut ffn_normed = self.buf(h)?;
                 let mut sc = self.i8_scr.borrow_mut();
                 let need_act_x = m * (h / 32) * 40;

@@ -29,12 +29,17 @@ pub const FP8_SM89_PTX: &str = include_str!("../ptx/tllm_int8_fp8.sm_89.ptx");
 /// desktop VRAM/RAM/NVMe expert streaming across all 10 MoE priority models.
 pub struct I8MoeKernels {
     sort: CudaFunction,
-    grp: [CudaFunction; 20],
-    grp_acc: [CudaFunction; 20],
-    m1: [CudaFunction; 20],
-    m1_acc: [CudaFunction; 20],
-    m1x2: [CudaFunction; 20],
-    m1x2_acc: [CudaFunction; 20],
+    grp: [CudaFunction; 21],
+    grp_acc: [CudaFunction; 21],
+    grp_sqrelu_q8: [CudaFunction; 21],
+    m1: [CudaFunction; 21],
+    m1_acc: [CudaFunction; 21],
+    m1x2: [CudaFunction; 21],
+    m1x2_acc: [CudaFunction; 21],
+    m1x2_sqrelu_q8: [CudaFunction; 21],
+    w16_sqrelu_q8: [CudaFunction; 4], // [Q8_0, Q4K, Q5_0, Q5_1]
+    m1x4: [CudaFunction; 3],          // [Q4K, Q5_0, Q5_1]
+    m1x4_acc: [CudaFunction; 3],      // [Q4K, Q5_0, Q5_1]
 }
 
 impl I8MoeKernels {
@@ -45,141 +50,50 @@ impl I8MoeKernels {
             return Ok(None);
         }
         let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(I8MOE_PTX)).context("load tllm_int8_moe PTX")?;
+        const SUFFIXES: [&str; 21] = [
+            "q8_0", "q4k", "iq3s", "iq3xxs", "iq4xs", "iq2xxs", "iq2", "q2k", "q3k", "iq1s", "iq1m", "q2_0", "nvfp4",
+            "q5_0", "q1_0", "q5k", "q6k", "q4_0", "iq4nl", "mxfp4", "q5_1",
+        ];
+        let load21 = |prefix: &str, tail: &str| -> Result<[CudaFunction; 21]> {
+            let mut v = Vec::with_capacity(21);
+            for sfx in SUFFIXES {
+                v.push(m.load_function(&format!("{prefix}{sfx}{tail}"))?);
+            }
+            Ok(v.try_into().expect("21 kinds"))
+        };
         Ok(Some(Self {
             sort: m.load_function("tllm_i8_moe_sort")?,
-            grp: [
-                m.load_function("tllm_i8_moe_q8_0")?,
-                m.load_function("tllm_i8_moe_q4k")?,
-                m.load_function("tllm_i8_moe_iq3s")?,
-                m.load_function("tllm_i8_moe_iq3xxs")?,
-                m.load_function("tllm_i8_moe_iq4xs")?,
-                m.load_function("tllm_i8_moe_iq2xxs")?,
-                m.load_function("tllm_i8_moe_iq2")?,
-                m.load_function("tllm_i8_moe_q2k")?,
-                m.load_function("tllm_i8_moe_q3k")?,
-                m.load_function("tllm_i8_moe_iq1s")?,
-                m.load_function("tllm_i8_moe_iq1m")?,
-                m.load_function("tllm_i8_moe_q2_0")?,
-                m.load_function("tllm_i8_moe_nvfp4")?,
-                m.load_function("tllm_i8_moe_q5_0")?,
-                m.load_function("tllm_i8_moe_q1_0")?,
-                m.load_function("tllm_i8_moe_q5k")?,
-                m.load_function("tllm_i8_moe_q6k")?,
-                m.load_function("tllm_i8_moe_q4_0")?,
-                m.load_function("tllm_i8_moe_iq4nl")?,
-                m.load_function("tllm_i8_moe_mxfp4")?,
+            grp: load21("tllm_i8_moe_", "")?,
+            grp_acc: load21("tllm_i8_moe_", "_acc")?,
+            grp_sqrelu_q8: load21("tllm_i8_moe_", "_sqrelu_q8")?,
+            m1: load21("tllm_i8_moe_m1_", "")?,
+            m1_acc: load21("tllm_i8_moe_m1_", "_acc")?,
+            m1x2: load21("tllm_i8_moe_m1x2_", "")?,
+            m1x2_acc: load21("tllm_i8_moe_m1x2_", "_acc")?,
+            m1x2_sqrelu_q8: load21("tllm_i8_moe_m1x2_", "_sqrelu_q8")?,
+            w16_sqrelu_q8: [
+                m.load_function("tllm_i8_moe_m1x2w16_q8_0_sqrelu_q8")?,
+                m.load_function("tllm_i8_moe_m1x2w16_q4k_sqrelu_q8")?,
+                m.load_function("tllm_i8_moe_m1x2w16_q5_0_sqrelu_q8")?,
+                m.load_function("tllm_i8_moe_m1x2w16_q5_1_sqrelu_q8")?,
             ],
-            grp_acc: [
-                m.load_function("tllm_i8_moe_q8_0_acc")?,
-                m.load_function("tllm_i8_moe_q4k_acc")?,
-                m.load_function("tllm_i8_moe_iq3s_acc")?,
-                m.load_function("tllm_i8_moe_iq3xxs_acc")?,
-                m.load_function("tllm_i8_moe_iq4xs_acc")?,
-                m.load_function("tllm_i8_moe_iq2xxs_acc")?,
-                m.load_function("tllm_i8_moe_iq2_acc")?,
-                m.load_function("tllm_i8_moe_q2k_acc")?,
-                m.load_function("tllm_i8_moe_q3k_acc")?,
-                m.load_function("tllm_i8_moe_iq1s_acc")?,
-                m.load_function("tllm_i8_moe_iq1m_acc")?,
-                m.load_function("tllm_i8_moe_q2_0_acc")?,
-                m.load_function("tllm_i8_moe_nvfp4_acc")?,
-                m.load_function("tllm_i8_moe_q5_0_acc")?,
-                m.load_function("tllm_i8_moe_q1_0_acc")?,
-                m.load_function("tllm_i8_moe_q5k_acc")?,
-                m.load_function("tllm_i8_moe_q6k_acc")?,
-                m.load_function("tllm_i8_moe_q4_0_acc")?,
-                m.load_function("tllm_i8_moe_iq4nl_acc")?,
-                m.load_function("tllm_i8_moe_mxfp4_acc")?,
+            m1x4: [
+                m.load_function("tllm_i8_moe_m1x4_q4k")?,
+                m.load_function("tllm_i8_moe_m1x4_q5_0")?,
+                m.load_function("tllm_i8_moe_m1x4_q5_1")?,
             ],
-            m1: [
-                m.load_function("tllm_i8_moe_m1_q8_0")?,
-                m.load_function("tllm_i8_moe_m1_q4k")?,
-                m.load_function("tllm_i8_moe_m1_iq3s")?,
-                m.load_function("tllm_i8_moe_m1_iq3xxs")?,
-                m.load_function("tllm_i8_moe_m1_iq4xs")?,
-                m.load_function("tllm_i8_moe_m1_iq2xxs")?,
-                m.load_function("tllm_i8_moe_m1_iq2")?,
-                m.load_function("tllm_i8_moe_m1_q2k")?,
-                m.load_function("tllm_i8_moe_m1_q3k")?,
-                m.load_function("tllm_i8_moe_m1_iq1s")?,
-                m.load_function("tllm_i8_moe_m1_iq1m")?,
-                m.load_function("tllm_i8_moe_m1_q2_0")?,
-                m.load_function("tllm_i8_moe_m1_nvfp4")?,
-                m.load_function("tllm_i8_moe_m1_q5_0")?,
-                m.load_function("tllm_i8_moe_m1_q1_0")?,
-                m.load_function("tllm_i8_moe_m1_q5k")?,
-                m.load_function("tllm_i8_moe_m1_q6k")?,
-                m.load_function("tllm_i8_moe_m1_q4_0")?,
-                m.load_function("tllm_i8_moe_m1_iq4nl")?,
-                m.load_function("tllm_i8_moe_m1_mxfp4")?,
-            ],
-            m1_acc: [
-                m.load_function("tllm_i8_moe_m1_q8_0_acc")?,
-                m.load_function("tllm_i8_moe_m1_q4k_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq3s_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq3xxs_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq4xs_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq2xxs_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq2_acc")?,
-                m.load_function("tllm_i8_moe_m1_q2k_acc")?,
-                m.load_function("tllm_i8_moe_m1_q3k_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq1s_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq1m_acc")?,
-                m.load_function("tllm_i8_moe_m1_q2_0_acc")?,
-                m.load_function("tllm_i8_moe_m1_nvfp4_acc")?,
-                m.load_function("tllm_i8_moe_m1_q5_0_acc")?,
-                m.load_function("tllm_i8_moe_m1_q1_0_acc")?,
-                m.load_function("tllm_i8_moe_m1_q5k_acc")?,
-                m.load_function("tllm_i8_moe_m1_q6k_acc")?,
-                m.load_function("tllm_i8_moe_m1_q4_0_acc")?,
-                m.load_function("tllm_i8_moe_m1_iq4nl_acc")?,
-                m.load_function("tllm_i8_moe_m1_mxfp4_acc")?,
-            ],
-            m1x2: [
-                m.load_function("tllm_i8_moe_m1x2_q8_0")?,
-                m.load_function("tllm_i8_moe_m1x2_q4k")?,
-                m.load_function("tllm_i8_moe_m1x2_iq3s")?,
-                m.load_function("tllm_i8_moe_m1x2_iq3xxs")?,
-                m.load_function("tllm_i8_moe_m1x2_iq4xs")?,
-                m.load_function("tllm_i8_moe_m1x2_iq2xxs")?,
-                m.load_function("tllm_i8_moe_m1x2_iq2")?,
-                m.load_function("tllm_i8_moe_m1x2_q2k")?,
-                m.load_function("tllm_i8_moe_m1x2_q3k")?,
-                m.load_function("tllm_i8_moe_m1x2_iq1s")?,
-                m.load_function("tllm_i8_moe_m1x2_iq1m")?,
-                m.load_function("tllm_i8_moe_m1x2_q2_0")?,
-                m.load_function("tllm_i8_moe_m1x2_nvfp4")?,
-                m.load_function("tllm_i8_moe_m1x2_q5_0")?,
-                m.load_function("tllm_i8_moe_m1x2_q1_0")?,
-                m.load_function("tllm_i8_moe_m1x2_q5k")?,
-                m.load_function("tllm_i8_moe_m1x2_q6k")?,
-                m.load_function("tllm_i8_moe_m1x2_q4_0")?,
-                m.load_function("tllm_i8_moe_m1x2_iq4nl")?,
-                m.load_function("tllm_i8_moe_m1x2_mxfp4")?,
-            ],
-            m1x2_acc: [
-                m.load_function("tllm_i8_moe_m1x2_q8_0_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q4k_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq3s_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq3xxs_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq4xs_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq2xxs_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq2_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q2k_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q3k_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq1s_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq1m_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q2_0_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_nvfp4_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q5_0_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q1_0_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q5k_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q6k_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_q4_0_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_iq4nl_acc")?,
-                m.load_function("tllm_i8_moe_m1x2_mxfp4_acc")?,
+            m1x4_acc: [
+                m.load_function("tllm_i8_moe_m1x4_q4k_acc")?,
+                m.load_function("tllm_i8_moe_m1x4_q5_0_acc")?,
+                m.load_function("tllm_i8_moe_m1x4_q5_1_acc")?,
             ],
         }))
+    }
+
+    /// Fused `relu(x)^2` + `ActQ8` epilogue toggle (`TLLM_I8_MOE_SQRELU_Q8=0` disables for A/B).
+    pub fn sqrelu_q8_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("TLLM_I8_MOE_SQRELU_Q8").map_or(true, |v| v != "0"))
     }
 
     /// Sort `n_pairs = M * top_k` routed `(tok, slot)` pairs into `BM=16` expert tiles.
@@ -260,7 +174,328 @@ impl I8MoeKernels {
         Ok(())
     }
 
-    /// Split-CTA `m1x2` dispatch mode from `TLLM_I8_MOE_M1X2`:
+    /// Launch grouped `BM=16` INT8 Tensor-Core MoE with fused `relu(x)^2` + `ActQ8` epilogue,
+    /// writing 40-byte `ActQ8` blocks directly to `out_act` (eliminates FP32 intermediate buffer,
+    /// `sqrelu_inplace`, and `quantize_act_q8`!). Requires `n_out % 32 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grouped_sqrelu_q8(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out_act: &mut CudaSlice<u8>,
+        act_q8: &CudaSlice<u8>,
+        tiles: &CudaSlice<u32>,
+        tmeta: &CudaSlice<u32>,
+        perm: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        max_tiles: usize,
+        x_per_pair: bool,
+    ) -> Result<()> {
+        let idx = kind as usize;
+        if idx >= self.grp_sqrelu_q8.len() {
+            bail!("tllm_int8_moe_sqrelu_q8: unsupported kind {kind:?}");
+        }
+        if !n_out.is_multiple_of(32) {
+            bail!("tllm_int8_moe_sqrelu_q8: n_out={n_out} must be a multiple of 32");
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (n_out.div_ceil(64) as u32, max_tiles as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 3 * 1024 * 4,
+        };
+        let (k_i, n_i, tk_i, xpp_i) = (k as i32, n_out as i32, top_k as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(&self.grp_sqrelu_q8[idx]);
+        lb.arg(out_act).arg(act_q8).arg(tiles).arg(tmeta).arg(perm).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&null_ptr).arg(&k_i).arg(&n_i).arg(&tk_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Max batch `m` for zero-sort multi-token `m1x2` MoE dispatch on sparse MoE (`n_exp >= 64`).
+    /// Wave 12C live A/B showed grouped `i8m_grp_impl` + fused `sqrelu_q8` beats multi-token `m1x2`
+    /// on correlated speculative/batched routing (`252.4` vs `208.4` on Cascade-3 EP2 + DF2), so
+    /// default is `1` (opt-in via `TLLM_I8_MOE_M1X2_MAX_M=<m>`).
+    pub fn m1x2_max_m() -> usize {
+        static MAX_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MAX_M.get_or_init(|| std::env::var("TLLM_I8_MOE_M1X2_MAX_M").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+    }
+
+    fn w16_idx(kind: I8tcKind) -> Option<usize> {
+        match kind {
+            I8tcKind::Q8_0 => Some(0),
+            I8tcKind::Q4K => Some(1),
+            I8tcKind::Q5_0 => Some(2),
+            I8tcKind::Q5_1 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn m1x4_idx(kind: I8tcKind) -> Option<usize> {
+        match kind {
+            I8tcKind::Q4K => Some(0),
+            I8tcKind::Q5_0 => Some(1),
+            I8tcKind::Q5_1 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// 16-warp `m1x2w16_sqrelu_q8` toggle (`TLLM_I8_MOE_W16=1|all`; default `0` after live A/B
+    /// showed 8-warp `m1x2` beat 16-warp on Cascade-3 EP2: `210.8` vs `204.9` tok/s).
+    fn w16_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("TLLM_I8_MOE_W16").as_deref() {
+            Ok("1") => 1,
+            Ok("all") | Ok("ALL") => 2,
+            _ => 0,
+        })
+    }
+
+    /// 16-col `m1x4` toggle for `M=1` `Q4_K`/`Q5_0`/`Q5_1` MoE `down` & `down_sh`
+    /// (`TLLM_I8_MOE_M1X4=1|all`; default `0` after live A/B showed `m1x2` beat `m1x4` on Cascade-3).
+    fn m1x4_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("TLLM_I8_MOE_M1X4").as_deref() {
+            Ok("1") => 1,
+            Ok("all") | Ok("ALL") => 2,
+            _ => 0,
+        })
+    }
+
+    /// Launch 16-col `m1x4` (`256 threads, 16 cols/CTA`) for `M=1` `Q4_K`/`Q5_0`/`Q5_1` single-expert
+    /// or low-CTA projections (returns `Ok(false)` if unsupported or disabled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_launch_m1x4(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        weights: Option<&CudaSlice<f32>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        x_per_pair: bool,
+        accum_out: bool,
+        world: usize,
+    ) -> Result<bool> {
+        let mode = Self::m1x4_mode();
+        if mode == 0 || n_out == 0 || !n_out.is_multiple_of(64) {
+            return Ok(false);
+        }
+        let Some(m4) = Self::m1x4_idx(kind) else {
+            return Ok(false);
+        };
+        let active_k = top_k.div_ceil(world.max(1));
+        if mode != 2 && (n_out / 32) * active_k > 128 {
+            return Ok(false);
+        }
+        let f = if accum_out { &self.m1x4_acc[m4] } else { &self.m1x4[m4] };
+        let cfg = LaunchConfig {
+            grid_dim: ((n_out / 16) as u32, top_k as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 7 * 16 * 4,
+        };
+        let (k_i, n_i, xpp_i) = (k as i32, n_out as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(f);
+        lb.arg(out).arg(act_q8).arg(eids).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        if let Some(w) = weights {
+            lb.arg(w);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(true)
+    }
+
+    /// Launch zero-sort `m1x2` MoE `up` with fused `relu(x)^2` + `ActQ8` epilogue for `m >= 1`
+    /// (`n_pairs = m * top_k` slots; `xpp_code = 0` for `m == 1`, `top_k` for `m >= 2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_m1x2_sqrelu_q8_multi(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out_act: &mut CudaSlice<u8>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        k: usize,
+        n_out: usize,
+        m: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        let idx = kind as usize;
+        if idx >= self.m1x2_sqrelu_q8.len() {
+            bail!("tllm_int8_moe_m1x2_sqrelu_q8: unsupported kind {kind:?}");
+        }
+        if n_out == 0 || !n_out.is_multiple_of(64) {
+            bail!("tllm_int8_moe_m1x2_sqrelu_q8: n_out={n_out} must be a non-zero multiple of 64");
+        }
+        let n_pairs = m * top_k;
+        let xpp_i: i32 = if m == 1 { 0 } else { top_k as i32 };
+        let cfg = LaunchConfig {
+            grid_dim: ((n_out / 32) as u32, n_pairs as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 8 * 32 * 4,
+        };
+        let (k_i, n_i) = (k as i32, n_out as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(&self.m1x2_sqrelu_q8[idx]);
+        lb.arg(out_act).arg(act_q8).arg(eids).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&null_ptr).arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch zero-sort `m1x2_acc` MoE `down` for `m >= 1` (`n_pairs = m * top_k` slots,
+    /// reading `inter_act[slot]` and atomically accumulating into `out[slot / top_k, col]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_m1x2_down_multi(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out: &mut CudaSlice<f32>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        weights: &CudaSlice<f32>,
+        k: usize,
+        n_out: usize,
+        m: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        let idx = kind as usize;
+        if idx >= self.m1x2_acc.len() {
+            bail!("tllm_int8_moe_m1x2_acc: unsupported kind {kind:?}");
+        }
+        if n_out == 0 || !n_out.is_multiple_of(64) {
+            bail!("tllm_int8_moe_m1x2_acc: n_out={n_out} must be a non-zero multiple of 64");
+        }
+        let n_pairs = m * top_k;
+        let xpp_i: i32 = if m == 1 { 1 } else { -(top_k as i32) };
+        let cfg = LaunchConfig {
+            grid_dim: ((n_out / 32) as u32, n_pairs as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 7 * 32 * 4,
+        };
+        let (k_i, n_i) = (k as i32, n_out as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(&self.m1x2_acc[idx]);
+        lb.arg(out).arg(act_q8).arg(eids).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(weights).arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Launch zero-sort `M=1` `m1x2` (`32 cols/CTA = 1 exact ActQ8 block`) MoE `up` with fused
+    /// `relu(x)^2` + `ActQ8` epilogue directly into `out_act` (zero FP32 intermediate traffic,
+    /// zero `sqrelu_inplace` / `quantize_act_q8` launches!). Requires `n_out % 64 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_m1_sqrelu_q8(
+        &self,
+        s: &Arc<CudaStream>,
+        kind: I8tcKind,
+        out_act: &mut CudaSlice<u8>,
+        act_q8: &CudaSlice<u8>,
+        eids: &CudaSlice<u32>,
+        p0_ptrs: &CudaSlice<u64>,
+        p1_ptrs: &CudaSlice<u64>,
+        p2_ptrs: Option<&CudaSlice<u64>>,
+        k: usize,
+        n_out: usize,
+        top_k: usize,
+        x_per_pair: bool,
+    ) -> Result<()> {
+        let idx = kind as usize;
+        if idx >= self.m1x2_sqrelu_q8.len() {
+            bail!("tllm_int8_moe_m1x2_sqrelu_q8: unsupported kind {kind:?}");
+        }
+        if n_out == 0 || !n_out.is_multiple_of(64) {
+            bail!("tllm_int8_moe_m1x2_sqrelu_q8: n_out={n_out} must be a non-zero multiple of 64");
+        }
+        let w16_m = Self::w16_mode();
+        if w16_m != 0 {
+            if let Some(wi) = Self::w16_idx(kind) {
+                if w16_m == 2 || (n_out / 32) * top_k <= 128 {
+                    let cfg = LaunchConfig {
+                        grid_dim: ((n_out / 32) as u32, top_k as u32, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 16 * 32 * 4,
+                    };
+                    let (k_i, n_i, xpp_i) = (k as i32, n_out as i32, x_per_pair as i32);
+                    let null_ptr: u64 = 0;
+                    let mut lb = s.launch_builder(&self.w16_sqrelu_q8[wi]);
+                    lb.arg(out_act).arg(act_q8).arg(eids).arg(p0_ptrs).arg(p1_ptrs);
+                    if let Some(p2) = p2_ptrs {
+                        lb.arg(p2);
+                    } else {
+                        lb.arg(&null_ptr);
+                    }
+                    lb.arg(&k_i).arg(&n_i).arg(&xpp_i);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(());
+                }
+            }
+        }
+        let cfg = LaunchConfig {
+            grid_dim: ((n_out / 32) as u32, top_k as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 8 * 32 * 4,
+        };
+        let (k_i, n_i, xpp_i) = (k as i32, n_out as i32, x_per_pair as i32);
+        let null_ptr: u64 = 0;
+        let mut lb = s.launch_builder(&self.m1x2_sqrelu_q8[idx]);
+        lb.arg(out_act).arg(act_q8).arg(eids).arg(p0_ptrs).arg(p1_ptrs);
+        if let Some(p2) = p2_ptrs {
+            lb.arg(p2);
+        } else {
+            lb.arg(&null_ptr);
+        }
+        lb.arg(&null_ptr).arg(&k_i).arg(&n_i).arg(&xpp_i);
+        // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch FFI
+        unsafe { lb.launch(cfg) }?;
+        Ok(())
+    }
     /// - `0`: disabled (always use 64-col, 4-warp `m1`)
     /// - `1` (default): enabled when `n_out % 64 == 0 && (n_out / 64) * active_k < 256`
     ///   where `active_k = top_k.div_ceil(world.max(1))`
@@ -326,6 +561,12 @@ impl I8MoeKernels {
         let idx = kind as usize;
         if idx >= self.m1.len() {
             bail!("tllm_int8_moe_m1: unsupported kind {kind:?}");
+        }
+        if self.try_launch_m1x4(
+            s, kind, out, act_q8, eids, p0_ptrs, p1_ptrs, p2_ptrs, weights, k, n_out, top_k, x_per_pair, accum_out,
+            world,
+        )? {
+            return Ok(());
         }
         let mode = Self::m1x2_mode();
         let active_k = top_k.div_ceil(world.max(1));
@@ -1006,9 +1247,9 @@ impl W4MarlinKernels {
         }
     }
 
-    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (21/21 MoE GGUF formats; `Q5_1` is dense-only).
+    /// True when `(ty, n_in)` is supported by [`I8MoeKernels`] (all 22/22 sub-BF16 GGUF formats including `Q5_1`).
     pub fn supports_i8_moe(ty: GgmlType, n_in: usize) -> bool {
-        !matches!(ty, GgmlType::Q5_1) && Self::supports_i8tc(ty, n_in)
+        Self::supports_i8tc(ty, n_in)
     }
 
     /// Exact byte size of `TLLM-INT8` representation for `(ty, n_in, n_out)`.
@@ -1347,7 +1588,11 @@ impl W4MarlinKernels {
                 }
             }
             if let Some((ref f, cols_per_cta, smem)) = self.i8_m1x[w.kind as usize] {
-                let enabled = env.unwrap_or(cols_per_cta == 32);
+                // Wave 12C: also default-enable `m1x4_q8_0` (`cols_per_cta == 16`) for medium `N`
+                // (`1024 <= n_pad < 5120`) where `i8_m1` is skipped and it otherwise falls back to
+                // `memset_zeros` + `split_k=8` atomic MMA (+3.5% live on Cascade-3 EP2 B=1!).
+                let default_on = cols_per_cta == 32 || (w.n_pad / 16 >= 64 && w.n_pad / 64 < 80);
+                let enabled = env.unwrap_or(default_on);
                 let gx = w.n_pad / cols_per_cta;
                 if enabled
                     && (gx >= 48 || *M1X_ALL.get_or_init(|| std::env::var("TLLM_I8TC_M1X_ALL").is_ok_and(|v| v != "0")))
@@ -2314,7 +2559,7 @@ mod tests {
         assert!(W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 32));
         assert!(W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 2048));
         assert!(!W4MarlinKernels::supports_i8tc(GgmlType::Q5_1, 16));
-        assert!(!W4MarlinKernels::supports_i8_moe(GgmlType::Q5_1, 2048));
+        assert!(W4MarlinKernels::supports_i8_moe(GgmlType::Q5_1, 2048));
         // Exact 1.000x raw GGUF VRAM: 24 B / 32 elems vs 34 B / 32 elems for Q8_0 fallback.
         let q5_1 = W4MarlinKernels::i8tc_bytes(GgmlType::Q5_1, 2048, 64);
         let q8_0 = W4MarlinKernels::i8tc_bytes(GgmlType::Q8_0, 2048, 64);
@@ -2522,6 +2767,42 @@ mod tests {
             "tllm_iq2xxs_moe_grp_acc(",
         ] {
             assert!(IQ2XXS_MOE_PTX.contains(entry), "missing entry {entry} in IQ2XXS_MOE_PTX");
+        }
+    }
+
+    #[test]
+    fn i8_moe_sqrelu_q8_and_q5_1_ptx_entries() {
+        const SUFFIXES: [&str; 21] = [
+            "q8_0", "q4k", "iq3s", "iq3xxs", "iq4xs", "iq2xxs", "iq2", "q2k", "q3k", "iq1s", "iq1m", "q2_0", "nvfp4",
+            "q5_0", "q1_0", "q5k", "q6k", "q4_0", "iq4nl", "mxfp4", "q5_1",
+        ];
+        for sfx in SUFFIXES {
+            for entry in [
+                format!("tllm_i8_moe_{sfx}("),
+                format!("tllm_i8_moe_{sfx}_acc("),
+                format!("tllm_i8_moe_{sfx}_sqrelu_q8("),
+                format!("tllm_i8_moe_m1_{sfx}("),
+                format!("tllm_i8_moe_m1_{sfx}_acc("),
+                format!("tllm_i8_moe_m1x2_{sfx}("),
+                format!("tllm_i8_moe_m1x2_{sfx}_acc("),
+                format!("tllm_i8_moe_m1x2_{sfx}_sqrelu_q8("),
+            ] {
+                assert!(I8MOE_PTX.contains(&entry), "missing entry {entry} in I8MOE_PTX");
+            }
+        }
+        for entry in [
+            "tllm_i8_moe_m1x2w16_q8_0_sqrelu_q8(",
+            "tllm_i8_moe_m1x2w16_q4k_sqrelu_q8(",
+            "tllm_i8_moe_m1x2w16_q5_0_sqrelu_q8(",
+            "tllm_i8_moe_m1x2w16_q5_1_sqrelu_q8(",
+            "tllm_i8_moe_m1x4_q4k(",
+            "tllm_i8_moe_m1x4_q4k_acc(",
+            "tllm_i8_moe_m1x4_q5_0(",
+            "tllm_i8_moe_m1x4_q5_0_acc(",
+            "tllm_i8_moe_m1x4_q5_1(",
+            "tllm_i8_moe_m1x4_q5_1_acc(",
+        ] {
+            assert!(I8MOE_PTX.contains(entry), "missing entry {entry} in I8MOE_PTX");
         }
     }
 }

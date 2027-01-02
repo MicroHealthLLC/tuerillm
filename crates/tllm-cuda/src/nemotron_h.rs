@@ -39,7 +39,7 @@ use crate::moe::{GroupedMoe, MoeBufs, MoeShape};
 use crate::paged_kv::{KvDtype, PagedKvPool};
 use crate::ptx::{Kernels, KERNELS_PTX};
 use crate::quant::QuantWeight;
-use crate::tp::{TpEventBarrier, TpGroup};
+use crate::tp::{PinnedHostArena, TpEventBarrier, TpGroup};
 use crate::unified_moe::{PinnedPlane, SlotTracker, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer};
 
 // ---------------------------------------------------------------------------------------------
@@ -1688,6 +1688,8 @@ impl MoeExperts {
     }
 }
 
+type SingleExpertPtrs = (CudaSlice<u64>, CudaSlice<u64>, Option<CudaSlice<u64>>);
+
 struct MoeW {
     norm: CudaSlice<f32>,
     router: QuantWeight,
@@ -1695,6 +1697,10 @@ struct MoeW {
     experts: MoeExperts,
     up_sh: Option<QuantWeight>,
     down_sh: Option<QuantWeight>,
+    /// Single-expert `(p0, p1, p2)` pointer tables for `up_sh.i8tc` / `down_sh.i8tc` so `M=1`
+    /// shared-expert `up` runs fused `sqrelu_q8` (`m1x2w16`) and `down_sh` (`Q5_1`) runs 16-col `m1x4`.
+    up_sh_ptrs: Option<SingleExpertPtrs>,
+    down_sh_ptrs: Option<SingleExpertPtrs>,
 }
 
 struct MlpW {
@@ -1744,6 +1750,7 @@ struct PendingMeta {
 /// and output hidden-state buffer (all device addresses are baked into the graph).
 struct DecGraph {
     batch: Batch,
+    last: HostTables,
     x: CudaSlice<f32>,
     graph: SendGraph,
 }
@@ -2289,6 +2296,8 @@ struct NhRank {
     /// Reusable output-head buffers (avoids per-token alloc + memset on `lm_rows`).
     lm_logits: RefCell<CudaSlice<f32>>,
     lm_ids: RefCell<CudaSlice<u32>>,
+    /// Page-locked host arena for zero-sync async H2D uploads of decode graph tables.
+    pinned: RefCell<PinnedHostArena>,
     /// Optional single-rank DFlash2 drafter (rank 0 only).
     dflash: Option<RefCell<NhDflash>>,
 }
@@ -2944,7 +2953,16 @@ impl NemotronHBackend {
                                 }
                             }
                         };
-                        LayerW::Moe(MoeW { norm, router, bias: v(K::RouterBias)?, experts, up_sh, down_sh })
+                        LayerW::Moe(MoeW {
+                            norm,
+                            router,
+                            bias: v(K::RouterBias)?,
+                            experts,
+                            up_sh,
+                            down_sh,
+                            up_sh_ptrs: None,
+                            down_sh_ptrs: None,
+                        })
                     }
                     NhKind::Mlp => {
                         ord.push(0);
@@ -3058,9 +3076,46 @@ impl NemotronHBackend {
                             LayerW::Moe(mw) => {
                                 if let Some(w) = mw.up_sh.as_mut() {
                                     try_rep(w)?;
+                                    if let Some(t) = w.i8tc.as_ref() {
+                                        if !t.is_sb
+                                            && !w.has_out_scale()
+                                            && t.n_out > 0
+                                            && t.n_out.is_multiple_of(64)
+                                            && (t.kind as usize) < 21
+                                        {
+                                            let p0 = s.clone_htod(&[t.p0.device_ptr(&s).0])?;
+                                            let p1 = s.clone_htod(&[t.p1.device_ptr(&s).0])?;
+                                            let p2 = match t.p2.as_ref() {
+                                                Some(b) => Some(s.clone_htod(&[b.device_ptr(&s).0])?),
+                                                None => None,
+                                            };
+                                            mw.up_sh_ptrs = Some((p0, p1, p2));
+                                        }
+                                    }
                                 }
                                 if let Some(w) = mw.down_sh.as_mut() {
                                     try_rep(w)?;
+                                    if let Some(t) = w.i8tc.as_ref() {
+                                        if !t.is_sb
+                                            && !w.has_out_scale()
+                                            && t.n_out > 0
+                                            && t.n_out.is_multiple_of(64)
+                                            && matches!(
+                                                t.kind,
+                                                crate::w4_marlin::I8tcKind::Q4K
+                                                    | crate::w4_marlin::I8tcKind::Q5_0
+                                                    | crate::w4_marlin::I8tcKind::Q5_1
+                                            )
+                                        {
+                                            let p0 = s.clone_htod(&[t.p0.device_ptr(&s).0])?;
+                                            let p1 = s.clone_htod(&[t.p1.device_ptr(&s).0])?;
+                                            let p2 = match t.p2.as_ref() {
+                                                Some(b) => Some(s.clone_htod(&[b.device_ptr(&s).0])?),
+                                                None => None,
+                                            };
+                                            mw.down_sh_ptrs = Some((p0, p1, p2));
+                                        }
+                                    }
                                 }
                             }
                             LayerW::Mlp(mw) => {
@@ -3116,6 +3171,7 @@ impl NemotronHBackend {
                 ar_recv: RefCell::new(s.alloc_zeros::<f32>(1)?),
                 lm_logits: RefCell::new(s.alloc_zeros::<f32>(1)?),
                 lm_ids: RefCell::new(s.alloc_zeros::<u32>(1)?),
+                pinned: RefCell::new(PinnedHostArena::with_capacity(ctx, 256 << 10)),
                 s,
                 k,
                 nk,
@@ -3851,10 +3907,67 @@ impl NhRank {
         if shared_first {
             let up_sh = w.up_sh.as_ref().expect("checked");
             let down_sh = w.down_sh.as_ref().expect("checked");
-            let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
-            self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
-            self.proj_into_a(b, down_sh, &sh_act, None, out)?;
-            self.give(sh_act);
+            let mut fused_sh = false;
+            if m == 1
+                && crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled()
+                && down_sh.i8tc.is_some()
+                && !down_sh.has_out_scale()
+            {
+                if let (Some(i8m), Some(t), Some((p0, p1, p2)), Some(act_in), Some(can)) =
+                    (self.i8_moe.as_ref(), up_sh.i8tc.as_ref(), w.up_sh_ptrs.as_ref(), act, self.canon.as_ref())
+                {
+                    let need_z = (sh.shared_ff / 32) * 40;
+                    {
+                        let mut sc = self.moe_bufs.borrow_mut();
+                        if sc.z_act.len() < need_z {
+                            sc.z_act = self.s.alloc_zeros::<u8>(need_z)?;
+                        }
+                        i8m.launch_m1_sqrelu_q8(
+                            &self.s,
+                            t.kind,
+                            &mut sc.z_act,
+                            act_in,
+                            &self.zero_ids,
+                            p0,
+                            p1,
+                            p2.as_ref(),
+                            t.n_in,
+                            t.n_out,
+                            1,
+                            false,
+                        )?;
+                    }
+                    let sc = self.moe_bufs.borrow();
+                    if let (Some(dt), Some((dp0, dp1, dp2))) = (down_sh.i8tc.as_ref(), w.down_sh_ptrs.as_ref()) {
+                        fused_sh = i8m.try_launch_m1x4(
+                            &self.s,
+                            dt.kind,
+                            out,
+                            &sc.z_act,
+                            &self.zero_ids,
+                            dp0,
+                            dp1,
+                            dp2.as_ref(),
+                            None,
+                            dt.n_in,
+                            dt.n_out,
+                            1,
+                            false,
+                            false,
+                            1,
+                        )?;
+                    }
+                    if !fused_sh {
+                        fused_sh = can.try_matmul(&self.k, down_sh, out, normed, Some(&sc.z_act), 1)?;
+                    }
+                }
+            }
+            if !fused_sh {
+                let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
+                self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
+                self.proj_into_a(b, down_sh, &sh_act, None, out)?;
+                self.give(sh_act);
+            }
             self.lap("shared");
         } else {
             self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
@@ -3931,30 +4044,112 @@ impl NhRank {
             self.k.quantize_act_q8(&mut sc.z_act, normed, (m * h / 32) as u32)?;
             &sc.z_act
         };
+        let (up_kind, up_in, up_out, up_p0, up_p1, up_p2) = um.up.active_ptrs();
+        let (dn_kind, dn_in, dn_out, dn_p0, dn_p1, dn_p2) = um.down.active_ptrs();
+        let use_zero_sort_multi = m >= 2
+            && m <= crate::w4_marlin::I8MoeKernels::m1x2_max_m()
+            && ne >= 64
+            && crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled()
+            && up_out > 0
+            && up_out.is_multiple_of(64)
+            && dn_out > 0
+            && dn_out.is_multiple_of(64);
+        if use_zero_sort_multi {
+            i8m.launch_m1x2_sqrelu_q8_multi(
+                &self.s,
+                up_kind,
+                &mut sc.inter_act,
+                act_in,
+                ids,
+                up_p0,
+                up_p1,
+                up_p2,
+                up_in,
+                up_out,
+                m,
+                tk,
+            )?;
+            i8m.launch_m1x2_down_multi(
+                &self.s,
+                dn_kind,
+                out,
+                &sc.inter_act,
+                ids,
+                dn_p0,
+                dn_p1,
+                dn_p2,
+                tw,
+                dn_in,
+                dn_out,
+                m,
+                tk,
+            )?;
+            return Ok(());
+        }
         let max_tiles = if m == 1 {
             0
         } else {
             i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, ids, ne, n_pairs)?
         };
-        um.up.launch_with_world(
-            i8m,
-            &self.s,
-            m,
-            &mut sc.i8_inter,
-            act_in,
-            ids,
-            &sc.i8_tiles,
-            &sc.i8_tmeta,
-            &sc.i8_perm,
-            None,
-            tk,
-            max_tiles,
-            false,
-            false,
-            self.world,
-        )?;
-        self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
-        self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+        let can_fuse_sqrelu = crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled()
+            && ((m == 1 && up_out > 0 && up_out.is_multiple_of(64))
+                || (m >= 2 && up_out > 0 && up_out.is_multiple_of(32)));
+        if can_fuse_sqrelu {
+            if m == 1 {
+                i8m.launch_m1_sqrelu_q8(
+                    &self.s,
+                    up_kind,
+                    &mut sc.inter_act,
+                    act_in,
+                    ids,
+                    up_p0,
+                    up_p1,
+                    up_p2,
+                    up_in,
+                    up_out,
+                    tk,
+                    false,
+                )?;
+            } else {
+                i8m.launch_grouped_sqrelu_q8(
+                    &self.s,
+                    up_kind,
+                    &mut sc.inter_act,
+                    act_in,
+                    &sc.i8_tiles,
+                    &sc.i8_tmeta,
+                    &sc.i8_perm,
+                    up_p0,
+                    up_p1,
+                    up_p2,
+                    up_in,
+                    up_out,
+                    tk,
+                    max_tiles,
+                    false,
+                )?;
+            }
+        } else {
+            um.up.launch_with_world(
+                i8m,
+                &self.s,
+                m,
+                &mut sc.i8_inter,
+                act_in,
+                ids,
+                &sc.i8_tiles,
+                &sc.i8_tmeta,
+                &sc.i8_perm,
+                None,
+                tk,
+                max_tiles,
+                false,
+                false,
+                self.world,
+            )?;
+            self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+            self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+        }
         um.down.launch_with_world(
             i8m,
             &self.s,
@@ -4039,24 +4234,42 @@ impl NhRank {
             let act_in = act.unwrap_or(&sc.z_act);
             if m == 1 {
                 if !multi_wave {
-                    um_ref.up.launch(
-                        i8m,
-                        &self.s,
-                        1,
-                        &mut sc.i8_inter,
-                        act_in,
-                        ids,
-                        &sc.i8_tiles,
-                        &sc.i8_tmeta,
-                        &sc.i8_perm,
-                        None,
-                        tk,
-                        0,
-                        false,
-                        false,
-                    )?;
-                    self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
-                    self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                    let (up_kind, up_in, up_out, up_p0, up_p1, up_p2) = um_ref.up.active_ptrs();
+                    if crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled() && up_out > 0 && up_out.is_multiple_of(64) {
+                        i8m.launch_m1_sqrelu_q8(
+                            &self.s,
+                            up_kind,
+                            &mut sc.inter_act,
+                            act_in,
+                            ids,
+                            up_p0,
+                            up_p1,
+                            up_p2,
+                            up_in,
+                            up_out,
+                            tk,
+                            false,
+                        )?;
+                    } else {
+                        um_ref.up.launch(
+                            i8m,
+                            &self.s,
+                            1,
+                            &mut sc.i8_inter,
+                            act_in,
+                            ids,
+                            &sc.i8_tiles,
+                            &sc.i8_tmeta,
+                            &sc.i8_perm,
+                            None,
+                            tk,
+                            0,
+                            false,
+                            false,
+                        )?;
+                        self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+                        self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                    }
                     um_ref.down.launch(
                         i8m,
                         &self.s,
@@ -4097,25 +4310,46 @@ impl NhRank {
                         let wave_k = wave_ids.len();
                         let wave_ids_dev = self.s.clone_htod(&wave_ids)?;
                         let wave_wts_dev = self.s.clone_htod(&wave_wts)?;
-                        um_ref.up.launch(
-                            i8m,
-                            &self.s,
-                            1,
-                            &mut sc.i8_inter,
-                            act_in,
-                            &wave_ids_dev,
-                            &sc.i8_tiles,
-                            &sc.i8_tmeta,
-                            &sc.i8_perm,
-                            None,
-                            wave_k,
-                            0,
-                            false,
-                            false,
-                        )?;
-                        let wave_inter = wave_k * c.moe_ff;
-                        self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, wave_inter as u32)?;
-                        self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (wave_inter / 32) as u32)?;
+                        let (up_kind, up_in, up_out, up_p0, up_p1, up_p2) = um_ref.up.active_ptrs();
+                        if crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled()
+                            && up_out > 0
+                            && up_out.is_multiple_of(64)
+                        {
+                            i8m.launch_m1_sqrelu_q8(
+                                &self.s,
+                                up_kind,
+                                &mut sc.inter_act,
+                                act_in,
+                                &wave_ids_dev,
+                                up_p0,
+                                up_p1,
+                                up_p2,
+                                up_in,
+                                up_out,
+                                wave_k,
+                                false,
+                            )?;
+                        } else {
+                            um_ref.up.launch(
+                                i8m,
+                                &self.s,
+                                1,
+                                &mut sc.i8_inter,
+                                act_in,
+                                &wave_ids_dev,
+                                &sc.i8_tiles,
+                                &sc.i8_tmeta,
+                                &sc.i8_perm,
+                                None,
+                                wave_k,
+                                0,
+                                false,
+                                false,
+                            )?;
+                            let wave_inter = wave_k * c.moe_ff;
+                            self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, wave_inter as u32)?;
+                            self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (wave_inter / 32) as u32)?;
+                        }
                         um_ref.down.launch(
                             i8m,
                             &self.s,
@@ -4166,24 +4400,45 @@ impl NhRank {
                         n_pairs,
                     )?
                 };
-                um_ref.up.launch(
-                    i8m,
-                    &self.s,
-                    m,
-                    &mut sc.i8_inter,
-                    act_in,
-                    ids,
-                    &sc.i8_tiles,
-                    &sc.i8_tmeta,
-                    &sc.i8_perm,
-                    None,
-                    tk,
-                    max_tiles,
-                    false,
-                    false,
-                )?;
-                self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
-                self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                let (up_kind, up_in, up_out, up_p0, up_p1, up_p2) = um_ref.up.active_ptrs();
+                if crate::w4_marlin::I8MoeKernels::sqrelu_q8_enabled() && up_out > 0 && up_out.is_multiple_of(32) {
+                    i8m.launch_grouped_sqrelu_q8(
+                        &self.s,
+                        up_kind,
+                        &mut sc.inter_act,
+                        act_in,
+                        &sc.i8_tiles,
+                        &sc.i8_tmeta,
+                        &sc.i8_perm,
+                        up_p0,
+                        up_p1,
+                        up_p2,
+                        up_in,
+                        up_out,
+                        tk,
+                        max_tiles,
+                        false,
+                    )?;
+                } else {
+                    um_ref.up.launch(
+                        i8m,
+                        &self.s,
+                        m,
+                        &mut sc.i8_inter,
+                        act_in,
+                        ids,
+                        &sc.i8_tiles,
+                        &sc.i8_tmeta,
+                        &sc.i8_perm,
+                        None,
+                        tk,
+                        max_tiles,
+                        false,
+                        false,
+                    )?;
+                    self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
+                    self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
+                }
                 um_ref.down.launch(
                     i8m,
                     &self.s,
@@ -4999,20 +5254,31 @@ impl NemotronHBackend {
                         ensure!(d.batch.btables.len() == h.btables.len(), "graph btables len mismatch");
                         ensure!(d.batch.seq_lens.len() == h.seq_lens.len(), "graph seq_lens len mismatch");
                         ensure!(d.batch.ring_base == expected_ring_base, "graph ring_base mismatch");
-                        s.memcpy_htod(&h.item_start, &mut d.batch.item_start)?;
-                        s.memcpy_htod(&h.item_len, &mut d.batch.item_len)?;
-                        s.memcpy_htod(&h.ch_item, &mut d.batch.chunk_item)?;
-                        s.memcpy_htod(&h.ch_t0, &mut d.batch.chunk_t0)?;
-                        s.memcpy_htod(&h.ch_row0, &mut d.batch.chunk_row0)?;
-                        s.memcpy_htod(&h.ch_len, &mut d.batch.chunk_len)?;
-                        s.memcpy_htod(&h.first_chunk, &mut d.batch.item_first_chunk)?;
-                        s.memcpy_htod(&h.n_chunks_item, &mut d.batch.item_n_chunks)?;
-                        s.memcpy_htod(&h.conv_ptrs, &mut d.batch.conv_ptrs)?;
-                        s.memcpy_htod(&h.ssm_ptrs, &mut d.batch.ssm_ptrs)?;
-                        s.memcpy_htod(&h.slots, &mut d.batch.slots)?;
-                        s.memcpy_htod(&h.btables, &mut d.batch.btables)?;
-                        s.memcpy_htod(&h.seq_lens, &mut d.batch.seq_lens)?;
-                        s.memcpy_htod(&h.ids, &mut d.batch.ids)?;
+                        {
+                            let mut pin = r.pinned.borrow_mut();
+                            macro_rules! sync_tbl {
+                                ($src:expr, $prev:expr, $dst:expr) => {
+                                    if $src.as_slice() != $prev.as_slice() {
+                                        pin.upload_async(s, &$src, &mut $dst)?;
+                                        $prev.copy_from_slice(&$src);
+                                    }
+                                };
+                            }
+                            sync_tbl!(h.item_start, d.last.item_start, d.batch.item_start);
+                            sync_tbl!(h.item_len, d.last.item_len, d.batch.item_len);
+                            sync_tbl!(h.ch_item, d.last.ch_item, d.batch.chunk_item);
+                            sync_tbl!(h.ch_t0, d.last.ch_t0, d.batch.chunk_t0);
+                            sync_tbl!(h.ch_row0, d.last.ch_row0, d.batch.chunk_row0);
+                            sync_tbl!(h.ch_len, d.last.ch_len, d.batch.chunk_len);
+                            sync_tbl!(h.first_chunk, d.last.first_chunk, d.batch.item_first_chunk);
+                            sync_tbl!(h.n_chunks_item, d.last.n_chunks_item, d.batch.item_n_chunks);
+                            sync_tbl!(h.conv_ptrs, d.last.conv_ptrs, d.batch.conv_ptrs);
+                            sync_tbl!(h.ssm_ptrs, d.last.ssm_ptrs, d.batch.ssm_ptrs);
+                            sync_tbl!(h.slots, d.last.slots, d.batch.slots);
+                            sync_tbl!(h.btables, d.last.btables, d.batch.btables);
+                            sync_tbl!(h.seq_lens, d.last.seq_lens, d.batch.seq_lens);
+                            sync_tbl!(h.ids, d.last.ids, d.batch.ids);
+                        }
                         d.graph.0.launch()?;
                         Ok(())
                     })();
@@ -5067,7 +5333,7 @@ impl NemotronHBackend {
                                 key.2
                             );
                         }
-                        dg = Some(DecGraph { batch: b, x: xg, graph: SendGraph(gr) });
+                        dg = Some(DecGraph { batch: b, last: host, x: xg, graph: SendGraph(gr) });
                     } else {
                         if let Ok((xg, _)) = cap_res {
                             r.give(xg);

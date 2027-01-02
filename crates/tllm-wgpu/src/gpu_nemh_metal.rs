@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLLibrary};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLLibrary};
 use tllm_core::device_sample::SampleCandidates;
 use tllm_core::kv::SeqId;
 use tllm_gguf::GgmlType;
@@ -36,8 +36,8 @@ use crate::metal_concurrent::{
     raw_device, ConcurrentEncoder,
 };
 use crate::metal_matvec::{
-    compile_matvec_library, dispatch_matvec_batch_epilogue, dispatch_mul_mat_id, dispatch_mul_mat_id_indirect,
-    is_supported_type, mul_mat_id_batch_gx, MatvecPipelines, MMI_JOB_STRIDE,
+    compile_matvec_library, dispatch_matvec_batch_epilogue, dispatch_matvec_batch_splitk, dispatch_mul_mat_id,
+    dispatch_mul_mat_id_indirect, is_supported_type, mul_mat_id_batch_gx, MatvecPipelines, MMI_JOB_STRIDE,
 };
 use crate::metal_mem::{alloc_shared, raw_buffer};
 
@@ -416,6 +416,17 @@ fn alloc_f32_shared(device: &ProtocolObject<dyn MTLDevice>, label: &str, floats:
     Ok(MtlBuf(buf))
 }
 
+fn alloc_f16_shared(device: &ProtocolObject<dyn MTLDevice>, label: &str, elems: usize) -> Result<MtlBuf> {
+    let buf = alloc_shared(device, (elems.max(8) * 2).next_multiple_of(16), label)?;
+    Ok(MtlBuf(buf))
+}
+
+fn zero_shared_bytes(buf: &MtlBuf, bytes: usize) {
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — StorageModeShared buffer synchronized by caller
+    let dst = unsafe { contents_f32_mut(buf.raw(), bytes.div_ceil(4)) };
+    dst.fill(0.0);
+}
+
 fn zero_shared(buf: &MtlBuf, floats: usize) {
     // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — StorageModeShared buffer synchronized by caller
     let dst = unsafe { contents_f32_mut(buf.raw(), floats) };
@@ -594,6 +605,8 @@ struct NemhScratch {
     logits: MtlBuf,
     argmax_part: MtlBuf,
     argmax_out: MtlBuf,
+    splitk: MtlBuf,
+    splitk_cap: usize,
 }
 
 impl NemhScratch {
@@ -601,6 +614,7 @@ impl NemhScratch {
         let b = |label: &str, floats: usize| alloc_f32_shared(device, label, floats);
         let h = dm.hidden;
         let slots = (m * dm.max_top_k).max(1);
+        let splitk_cap = 8 * m * h.max(dm.max_dense_inter).max(4096);
         Ok(Self {
             m_cap: m,
             x: b("nemh_x", m * h)?,
@@ -634,7 +648,53 @@ impl NemhScratch {
             logits: b("nemh_logits", dm.logit_rows * dm.vocab)?,
             argmax_part: b("nemh_argmax_part", dm.logit_rows * SAMPLE_MAX_PARTS * 2)?,
             argmax_out: b("nemh_argmax_out", (dm.logit_rows * 2).max(4))?,
+            splitk: b("nemh_splitk", splitk_cap)?,
+            splitk_cap,
         })
+    }
+}
+
+struct SectionProf<'a> {
+    queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+    enabled: bool,
+    totals: Vec<(&'static str, f64, usize)>,
+}
+
+impl<'a> SectionProf<'a> {
+    fn new(queue: &'a ProtocolObject<dyn MTLCommandQueue>, enabled: bool) -> Self {
+        Self { queue, enabled, totals: Vec::new() }
+    }
+
+    fn mark(&mut self, ce: &mut ConcurrentEncoder, name: &'static str) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let fresh = ConcurrentEncoder::begin(self.queue, Some(name))?;
+        let old = std::mem::replace(ce, fresh);
+        let cb = old.end_and_commit();
+        pooled(|| cb.waitUntilCompleted());
+        let (t0, t1): (f64, f64) =
+            unsafe { (objc2::msg_send![&*cb, GPUStartTime], objc2::msg_send![&*cb, GPUEndTime]) };
+        let ms = (t1 - t0) * 1e3;
+        if let Some(entry) = self.totals.iter_mut().find(|e| e.0 == name) {
+            entry.1 += ms;
+            entry.2 += 1;
+        } else {
+            self.totals.push((name, ms, 1));
+        }
+        Ok(())
+    }
+
+    fn dump(&self, label: &str) {
+        if !self.enabled || self.totals.is_empty() {
+            return;
+        }
+        let sum: f64 = self.totals.iter().map(|e| e.1).sum();
+        eprintln!("=== [nemh-prof] {label} sum={sum:.3}ms ===");
+        for &(name, ms, cnt) in &self.totals {
+            let pct = if sum > 0.0 { ms * 100.0 / sum } else { 0.0 };
+            eprintln!("  {name:20}: {ms:7.3} ms ({pct:5.1}%) [{cnt}x, {:.3}ms/ea]", ms / cnt as f64);
+        }
     }
 }
 
@@ -678,6 +738,10 @@ pub(crate) struct NemhMetal {
     logits_unscaled: bool,
     no_metal_batch: bool,
     no_ssd: bool,
+    f16_state: bool,
+    prof_m1: std::sync::atomic::AtomicUsize,
+    prof_b5: std::sync::atomic::AtomicUsize,
+    prof_b32: std::sync::atomic::AtomicUsize,
 }
 
 impl NemhMetal {
@@ -1039,6 +1103,10 @@ impl NemhMetal {
             logits_unscaled: false,
             no_metal_batch: std::env::var("TLLM_NEMH_NO_METAL_BATCH").is_ok_and(|v| v == "1"),
             no_ssd: std::env::var("TLLM_WGPU_SSD_CHUNK").is_ok_and(|v| v.trim() == "0"),
+            f16_state: !std::env::var("TLLM_NEMH_F32_STATE").is_ok_and(|v| v == "1"),
+            prof_m1: std::sync::atomic::AtomicUsize::new(0),
+            prof_b5: std::sync::atomic::AtomicUsize::new(0),
+            prof_b32: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1149,9 +1217,16 @@ impl NemhMetal {
             for sd in &self.ssm_dims {
                 match sd {
                     Some(d) => {
-                        let sb = alloc_f32_shared(&self.device.0, "nemh_ssm_s", d.state_floats)?;
+                        let sb = if self.f16_state {
+                            let b = alloc_f16_shared(&self.device.0, "nemh_ssm_s", d.state_floats)?;
+                            zero_shared_bytes(&b, d.state_floats * 2);
+                            b
+                        } else {
+                            let b = alloc_f32_shared(&self.device.0, "nemh_ssm_s", d.state_floats)?;
+                            zero_shared(&b, d.state_floats);
+                            b
+                        };
                         let cb = alloc_f32_shared(&self.device.0, "nemh_ssm_conv", d.conv_floats())?;
-                        zero_shared(&sb, d.state_floats);
                         zero_shared(&cb, d.conv_floats());
                         ssm_s.push(Some(sb));
                         ssm_conv.push(Some(cb));
@@ -1214,8 +1289,10 @@ impl NemhMetal {
     }
 
     fn ensure_ck(&mut self, seq: SeqId, slots: usize) -> bool {
-        let per_slot: usize = self.ssm_dims.iter().flatten().map(|d| d.state_floats + d.conv_floats()).sum();
-        if (slots * per_slot * 4) as u64 > (1u64 << 30) {
+        let s_elem_bytes = if self.f16_state { 2usize } else { 4usize };
+        let per_slot_bytes: usize =
+            self.ssm_dims.iter().flatten().map(|d| d.state_floats * s_elem_bytes + d.conv_floats() * 4).sum();
+        if (slots * per_slot_bytes) as u64 > (1u64 << 30) {
             return false;
         }
         let Some(gs) = self.seqs.get_mut(&seq) else {
@@ -1229,7 +1306,11 @@ impl NemhMetal {
         for sd in &self.ssm_dims {
             match sd {
                 Some(d) => {
-                    let Ok(sb) = alloc_f32_shared(&self.device.0, "nemh_ck_s", slots * d.state_floats) else {
+                    let Ok(sb) = (if self.f16_state {
+                        alloc_f16_shared(&self.device.0, "nemh_ck_s", slots * d.state_floats)
+                    } else {
+                        alloc_f32_shared(&self.device.0, "nemh_ck_s", slots * d.state_floats)
+                    }) else {
                         return false;
                     };
                     let Ok(cb) = alloc_f32_shared(&self.device.0, "nemh_ck_conv", slots * d.conv_floats()) else {
@@ -1412,10 +1493,11 @@ impl NemhMetal {
         self.logits_unscaled = fold_ss;
 
         let gs = self.seqs.remove(&seq).unwrap();
+        let s_elem_bytes = if self.f16_state { 2usize } else { 4usize };
         if do_reset {
             for (il, sd) in self.ssm_dims.iter().enumerate() {
                 if let (Some(d), Some(sb), Some(cb)) = (sd, gs.ssm_s[il].as_ref(), gs.ssm_conv[il].as_ref()) {
-                    zero_shared(sb, d.state_floats);
+                    zero_shared_bytes(sb, d.state_floats * s_elem_bytes);
                     zero_shared(cb, d.conv_floats());
                 }
             }
@@ -1433,7 +1515,7 @@ impl NemhMetal {
                         gs.ck_s[il].as_ref(),
                         gs.ck_conv[il].as_ref(),
                     ) {
-                        let sbytes = d.state_floats * 4;
+                        let sbytes = d.state_floats * s_elem_bytes;
                         let cbytes = d.conv_floats() * 4;
                         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — buffers live in gs until wait completes
                         unsafe {
@@ -1454,13 +1536,17 @@ impl NemhMetal {
                     ) {
                         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — buffers live in gs until wait completes
                         unsafe {
-                            ce.blit_copy(sb.raw(), 0, cks.raw(), 0, d.state_floats * 4)?;
+                            ce.blit_copy(sb.raw(), 0, cks.raw(), 0, d.state_floats * s_elem_bytes)?;
                             ce.blit_copy(cb.raw(), 0, ckc.raw(), 0, d.conv_floats() * 4)?;
                         }
                     }
                 }
             }
-            self.encode_single_seq(&mut ce, &gs, m, start_pos, n_rows, ck_on)?;
+            let prof_on = m == 1
+                && std::env::var_os("TLLM_NEMH_PROFILE").is_some()
+                && self.prof_m1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4;
+            let mut prof = SectionProf::new(&self.queue, prof_on);
+            self.encode_single_seq(&mut ce, &gs, m, start_pos, n_rows, ck_on, &mut prof)?;
             if !fold_ss && need_ss {
                 ce.barrier();
                 let len = n_rows * vocab;
@@ -1553,16 +1639,34 @@ impl NemhMetal {
             let stats = ce.stats();
             crate::profile::note_dispatches(stats.dispatches);
             let t_rec = t_start.elapsed();
-            ce.end_commit_and_wait()?;
-            if std::env::var_os("TLLM_NEMH_TIMING").is_some() {
-                eprintln!(
-                    "[nemh-m] m={m} disp={} bar={} prep {:.2}ms rec {:.2}ms done {:.2}ms",
-                    stats.dispatches,
-                    stats.barriers,
-                    t_prep.as_secs_f64() * 1e3,
-                    t_rec.as_secs_f64() * 1e3,
-                    t_start.elapsed().as_secs_f64() * 1e3
-                );
+            if prof_on {
+                prof.mark(&mut ce, "tail_sample")?;
+                ce.end_commit_and_wait()?;
+                prof.dump(&format!("m={m}"));
+            } else {
+                let cb = ce.end_and_commit();
+                pooled(|| cb.waitUntilCompleted());
+                if cb.status() == objc2_metal::MTLCommandBufferStatus::Error {
+                    let detail = cb
+                        .error()
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "unknown Metal error".to_owned());
+                    bail!("metal: concurrent command buffer failed: {detail}");
+                }
+                if std::env::var_os("TLLM_NEMH_TIMING").is_some() {
+                    let (t0, t1): (f64, f64) =
+                        unsafe { (objc2::msg_send![&*cb, GPUStartTime], objc2::msg_send![&*cb, GPUEndTime]) };
+                    let gpu_ms = (t1 - t0) * 1e3;
+                    eprintln!(
+                        "[nemh-m] m={m} disp={} bar={} prep {:.2}ms rec {:.2}ms gpu {:.2}ms done {:.2}ms",
+                        stats.dispatches,
+                        stats.barriers,
+                        t_prep.as_secs_f64() * 1e3,
+                        t_rec.as_secs_f64() * 1e3,
+                        gpu_ms,
+                        t_start.elapsed().as_secs_f64() * 1e3
+                    );
+                }
             }
             Ok(stats.dispatches)
         });
@@ -1698,7 +1802,11 @@ impl NemhMetal {
         let encode_res = pooled(|| -> Result<usize> {
             let _rec = crate::profile::scope(crate::profile::Bucket::Record);
             let mut ce = ConcurrentEncoder::begin(&self.queue, Some("nemh_decode_batch"))?;
-            self.encode_decode_batch(&mut ce, &batch_seqs)?;
+            let prof_on = std::env::var_os("TLLM_NEMH_PROFILE").is_some()
+                && ((b_len == 5 && self.prof_b5.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4)
+                    || (b_len == 32 && self.prof_b32.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4));
+            let mut prof = SectionProf::new(&self.queue, prof_on);
+            self.encode_decode_batch(&mut ce, &batch_seqs, &mut prof)?;
             if apply_ss_buf {
                 ce.barrier();
                 let len = b_len * vocab;
@@ -1799,16 +1907,34 @@ impl NemhMetal {
             let stats = ce.stats();
             crate::profile::note_dispatches(stats.dispatches);
             let t_rec = t_start.elapsed();
-            ce.end_commit_and_wait()?;
-            if std::env::var_os("TLLM_NEMH_TIMING").is_some() {
-                eprintln!(
-                    "[nemh-m-batch] B={b_len} disp={} bar={} prep {:.2}ms rec {:.2}ms done {:.2}ms",
-                    stats.dispatches,
-                    stats.barriers,
-                    t_prep.as_secs_f64() * 1e3,
-                    t_rec.as_secs_f64() * 1e3,
-                    t_start.elapsed().as_secs_f64() * 1e3
-                );
+            if prof_on {
+                prof.mark(&mut ce, "tail_sample")?;
+                ce.end_commit_and_wait()?;
+                prof.dump(&format!("B={b_len}"));
+            } else {
+                let cb = ce.end_and_commit();
+                pooled(|| cb.waitUntilCompleted());
+                if cb.status() == objc2_metal::MTLCommandBufferStatus::Error {
+                    let detail = cb
+                        .error()
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "unknown Metal error".to_owned());
+                    bail!("metal: concurrent command buffer failed: {detail}");
+                }
+                if std::env::var_os("TLLM_NEMH_TIMING").is_some() {
+                    let (t0, t1): (f64, f64) =
+                        unsafe { (objc2::msg_send![&*cb, GPUStartTime], objc2::msg_send![&*cb, GPUEndTime]) };
+                    let gpu_ms = (t1 - t0) * 1e3;
+                    eprintln!(
+                        "[nemh-m-batch] B={b_len} disp={} bar={} prep {:.2}ms rec {:.2}ms gpu {:.2}ms done {:.2}ms",
+                        stats.dispatches,
+                        stats.barriers,
+                        t_prep.as_secs_f64() * 1e3,
+                        t_rec.as_secs_f64() * 1e3,
+                        gpu_ms,
+                        t_start.elapsed().as_secs_f64() * 1e3
+                    );
+                }
             }
             Ok(stats.dispatches)
         });
@@ -1862,7 +1988,8 @@ impl NemhMetal {
         Ok(Some(out))
     }
 
-    fn dispatch_matmul(
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_matmul_splitk(
         &self,
         ce: &mut ConcurrentEncoder,
         w_name: &str,
@@ -1871,13 +1998,15 @@ impl NemhMetal {
         rows: usize,
         out_off: usize,
         epilogue: u32,
+        use_splitk: bool,
     ) -> Result<()> {
         let mw = self.weights.get(w_name).context("nemh_metal: weight missing")?;
         if mw.chunks.len() == 1 {
             let c = &mw.chunks[0];
+            let sk = if use_splitk && rows >= 2 { Some((self.s.splitk.raw(), self.s.splitk_cap)) } else { None };
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal buffer lifetimes
             return unsafe {
-                dispatch_matvec_batch_epilogue(
+                dispatch_matvec_batch_splitk(
                     ce,
                     &self.mv_pipes,
                     mw.ty,
@@ -1892,6 +2021,8 @@ impl NemhMetal {
                     c.rows,
                     rows,
                     epilogue,
+                    sk.map(|(b, _)| b),
+                    sk.map_or(0, |(_, cap)| cap),
                 )
             };
         }
@@ -1919,6 +2050,19 @@ impl NemhMetal {
             row_start += c.rows;
         }
         Ok(())
+    }
+
+    fn dispatch_matmul(
+        &self,
+        ce: &mut ConcurrentEncoder,
+        w_name: &str,
+        x: &MtlBuf,
+        out: &MtlBuf,
+        rows: usize,
+        out_off: usize,
+        epilogue: u32,
+    ) -> Result<()> {
+        self.dispatch_matmul_splitk(ce, w_name, x, out, rows, out_off, epilogue, false)
     }
 
     fn dispatch_norm_in(
@@ -1990,6 +2134,7 @@ impl NemhMetal {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_moe_block(
         &self,
         ce: &mut ConcurrentEncoder,
@@ -2002,6 +2147,7 @@ impl NemhMetal {
         shared: Option<&(String, String, usize)>,
         next_norm_w: Option<&MtlBuf>,
         m: usize,
+        prof: &mut SectionProf<'_>,
     ) -> Result<bool> {
         let s = &self.s;
         let hidden = self.dims.hidden;
@@ -2011,9 +2157,10 @@ impl NemhMetal {
         // 1. Router + shared_up (with fused relu2!) both read `s.xn` -> CONCURRENT!
         self.dispatch_matmul(ce, router, &s.xn, &s.moe_logits, m, 0, 0)?;
         if let Some((su, _, _)) = shared {
-            self.dispatch_matmul(ce, su, &s.xn, &s.sh_mid, m, 0, 1)?;
+            self.dispatch_matmul_splitk(ce, su, &s.xn, &s.sh_mid, m, 0, 1, true)?;
         }
         ce.barrier();
+        prof.mark(ce, "moe_router+sh_up")?;
 
         // 2. Top-K routing (+ per-slot jobs for m == 1) CONCURRENT with `shared_down`!
         let r_prm = RouteJobsMslParams {
@@ -2040,13 +2187,14 @@ impl NemhMetal {
                 ],
                 Some((bytemuck::bytes_of(&r_prm), 5)),
                 (m, 1, 1),
-                (64, 1, 1),
+                (128, 1, 1),
             )?;
         }
         if let Some((_, sd, _)) = shared {
-            self.dispatch_matmul(ce, sd, &s.sh_mid, &s.sh_out, m, 0, 0)?;
+            self.dispatch_matmul_splitk(ce, sd, &s.sh_mid, &s.sh_out, m, 0, 0, true)?;
         }
         ce.barrier();
+        prof.mark(ce, "moe_route+sh_dn")?;
 
         let ub = self.expert_banks.get(up_exps).context("nemh_metal: up_exps missing")?;
         let db = self.expert_banks.get(down_exps).context("nemh_metal: down_exps missing")?;
@@ -2080,6 +2228,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_group")?;
             // 3. Expert-grouped `up_exps` (fused relu2)!
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
             unsafe {
@@ -2103,6 +2252,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_up_exps")?;
             // 4. Expert-grouped `down_exps`!
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
             unsafe {
@@ -2126,6 +2276,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_down_exps")?;
         } else {
             // 3. Direct `m == 1` R=2 `up_exps` (fused relu2)!
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
@@ -2148,6 +2299,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_up_exps")?;
             // 4. Direct `m == 1` R=2 `down_exps`!
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
             unsafe {
@@ -2169,6 +2321,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_down_exps")?;
         }
 
         // 5. Weighted routed combine + shared expert add, fused with residual add + NEXT RMSNorm
@@ -2203,6 +2356,7 @@ impl NemhMetal {
                 )?;
             }
             ce.barrier();
+            prof.mark(ce, "moe_finish_rms")?;
             return Ok(true);
         }
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
@@ -2216,9 +2370,11 @@ impl NemhMetal {
             )?;
         }
         ce.barrier();
+        prof.mark(ce, "moe_finish")?;
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_single_seq(
         &self,
         ce: &mut ConcurrentEncoder,
@@ -2227,6 +2383,7 @@ impl NemhMetal {
         pos0: usize,
         n_rows: usize,
         ck_on: bool,
+        prof: &mut SectionProf<'_>,
     ) -> Result<()> {
         let s = &self.s;
         let dm = &self.dims;
@@ -2252,10 +2409,12 @@ impl NemhMetal {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, m)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     self.dispatch_matmul(ce, in_proj, &s.xn, &s.zx, m, 0, 0)?;
                     ce.barrier();
+                    prof.mark(ce, "mamba_in_proj")?;
 
                     let conv_dim = *d_inner + 2 * *n_group * *d_state;
                     let d_in_proj = 2 * *d_inner + 2 * *n_group * *d_state + *n_head;
@@ -2293,6 +2452,7 @@ impl NemhMetal {
                         )?;
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_conv")?;
 
                     let sprm = ScanMslParams {
                         n_head: *n_head as u32,
@@ -2306,7 +2466,7 @@ impl NemhMetal {
                         dt_off: (2 * *d_inner + 2 * *n_group * *d_state) as u32,
                         ck_on: u32::from(ck_ssm.is_some()),
                         row_off: 0,
-                        _p: 0,
+                        _p: u32::from(self.f16_state),
                     };
                     let use_ssd =
                         !self.no_ssd && !ck_on && m >= SSD_MIN_TOKENS && *d_state % 32 == 0 && *d_state <= 256;
@@ -2370,6 +2530,7 @@ impl NemhMetal {
                         }
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_scan")?;
 
                     let gprm = GnormMslParams {
                         gsz: (*d_inner / *n_group) as u32,
@@ -2377,7 +2538,7 @@ impl NemhMetal {
                         d_inner: *d_inner as u32,
                         zx_stride: d_in_proj as u32,
                         eps: self.eps,
-                        _p0: 0,
+                        _p0: u32::from(!use_ssd),
                         _p1: 0,
                         _p2: 0,
                     };
@@ -2392,15 +2553,18 @@ impl NemhMetal {
                         )?;
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_gnorm")?;
 
-                    self.dispatch_matmul(ce, out_proj, &s.ssm_yn, &s.o, m, 0, 0)?;
+                    self.dispatch_matmul_splitk(ce, out_proj, &s.ssm_yn, &s.o, m, 0, 0, true)?;
                     ce.barrier();
+                    prof.mark(ce, "mamba_out_proj")?;
                     pending = Some(&s.o);
                 }
                 NemhBlock::Attention { norm_w, wq, wk, wv, wo, n_kv_heads, use_rope, swa, window } => {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, m)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     // Q, K, V projections are independent -> CONCURRENT!
@@ -2408,6 +2572,7 @@ impl NemhMetal {
                     self.dispatch_matmul(ce, wk, &s.xn, &s.k, m, 0, 0)?;
                     self.dispatch_matmul(ce, wv, &s.xn, &s.v, m, 0, 0)?;
                     ce.barrier();
+                    prof.mark(ce, "attn_qkv")?;
 
                     let kc = gs.k[il].as_ref().context("nemh_metal: missing K cache")?;
                     let vc = gs.v[il].as_ref().context("nemh_metal: missing V cache")?;
@@ -2442,6 +2607,7 @@ impl NemhMetal {
                         )?;
                     }
                     ce.barrier();
+                    prof.mark(ce, "attn_kv_write")?;
 
                     if m == 1 {
                         let len = pos0 + 1;
@@ -2527,8 +2693,10 @@ impl NemhMetal {
                         }
                     }
                     ce.barrier();
-                    self.dispatch_matmul(ce, wo, &s.attn, &s.o, m, 0, 0)?;
+                    prof.mark(ce, "attn_score")?;
+                    self.dispatch_matmul_splitk(ce, wo, &s.attn, &s.o, m, 0, 0, true)?;
                     ce.barrier();
+                    prof.mark(ce, "attn_wo")?;
                     pending = Some(&s.o);
                 }
                 NemhBlock::Moe {
@@ -2537,6 +2705,7 @@ impl NemhMetal {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, m)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     let next_nw = self.block_norm_w(il + 1).or_else(|| (n_rows > 0).then_some(&self.out_norm));
@@ -2551,6 +2720,7 @@ impl NemhMetal {
                         shared.as_ref(),
                         next_nw,
                         m,
+                        prof,
                     )? {
                         pending = None;
                         xn_ready = true;
@@ -2586,6 +2756,7 @@ impl NemhMetal {
                     ce.barrier();
                     self.dispatch_matmul(ce, &self.lm_head_name, &s.xf, &s.logits, 1, 0, 0)?;
                 }
+                prof.mark(ce, "lm_head")?;
             } else {
                 let lm = self.weights.get(&self.lm_head_name).context("nemh_metal: lm_head missing")?;
                 if lm.chunks.len() == 1 {
@@ -2607,6 +2778,7 @@ impl NemhMetal {
         &self,
         ce: &mut ConcurrentEncoder,
         batch_seqs: &[(SeqId, NemhSeq, usize, u32)],
+        prof: &mut SectionProf<'_>,
     ) -> Result<()> {
         let b_len = batch_seqs.len();
         let s = &self.s;
@@ -2634,11 +2806,13 @@ impl NemhMetal {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, b_len)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     // Shared `in_proj` across all B users!
                     self.dispatch_matmul(ce, in_proj, &s.xn, &s.zx, b_len, 0, 0)?;
                     ce.barrier();
+                    prof.mark(ce, "mamba_in_proj")?;
 
                     let conv_dim = *d_inner + 2 * *n_group * *d_state;
                     let d_in_proj = 2 * *d_inner + 2 * *n_group * *d_state + *n_head;
@@ -2675,6 +2849,7 @@ impl NemhMetal {
                         }
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_conv")?;
 
                     // Per-user zero-barrier `simd_sum` scans run CONCURRENTLY across all B users!
                     for (b, (_, gs, _, _)) in batch_seqs.iter().enumerate() {
@@ -2691,7 +2866,7 @@ impl NemhMetal {
                             dt_off: (2 * *d_inner + 2 * *n_group * *d_state) as u32,
                             ck_on: 0,
                             row_off: b as u32,
-                            _p: 0,
+                            _p: u32::from(self.f16_state),
                         };
                         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — validated Metal slot bindings
                         unsafe {
@@ -2712,6 +2887,7 @@ impl NemhMetal {
                         }
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_scan")?;
 
                     let gprm = GnormMslParams {
                         gsz: (*d_inner / *n_group) as u32,
@@ -2719,7 +2895,7 @@ impl NemhMetal {
                         d_inner: *d_inner as u32,
                         zx_stride: d_in_proj as u32,
                         eps: self.eps,
-                        _p0: 0,
+                        _p0: 1,
                         _p1: 0,
                         _p2: 0,
                     };
@@ -2734,22 +2910,26 @@ impl NemhMetal {
                         )?;
                     }
                     ce.barrier();
+                    prof.mark(ce, "mamba_gnorm")?;
 
                     // Shared `out_proj` across all B users!
-                    self.dispatch_matmul(ce, out_proj, &s.ssm_yn, &s.o, b_len, 0, 0)?;
+                    self.dispatch_matmul_splitk(ce, out_proj, &s.ssm_yn, &s.o, b_len, 0, 0, true)?;
                     ce.barrier();
+                    prof.mark(ce, "mamba_out_proj")?;
                     pending = Some(&s.o);
                 }
                 NemhBlock::Attention { norm_w, wq, wk, wv, wo, n_kv_heads, use_rope, swa, window } => {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, b_len)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     self.dispatch_matmul(ce, wq, &s.xn, &s.q, b_len, 0, 0)?;
                     self.dispatch_matmul(ce, wk, &s.xn, &s.k, b_len, 0, 0)?;
                     self.dispatch_matmul(ce, wv, &s.xn, &s.v, b_len, 0, 0)?;
                     ce.barrier();
+                    prof.mark(ce, "attn_qkv")?;
 
                     let (cos, sin) = if *swa { (&s.cos_s, &s.sin_s) } else { (&s.cos_g, &s.sin_g) };
                     let q_slots = if *use_rope { dm.n_q_heads } else { 0 };
@@ -2863,8 +3043,10 @@ impl NemhMetal {
                         }
                     }
                     ce.barrier();
-                    self.dispatch_matmul(ce, wo, &s.attn, &s.o, b_len, 0, 0)?;
+                    prof.mark(ce, "attn_score")?;
+                    self.dispatch_matmul_splitk(ce, wo, &s.attn, &s.o, b_len, 0, 0, true)?;
                     ce.barrier();
+                    prof.mark(ce, "attn_wo")?;
                     pending = Some(&s.o);
                 }
                 NemhBlock::Moe {
@@ -2873,6 +3055,7 @@ impl NemhMetal {
                     if !xn_ready {
                         self.dispatch_norm_in(ce, &mut pending, norm_w, b_len)?;
                         ce.barrier();
+                        prof.mark(ce, "norm_in")?;
                     }
                     xn_ready = false;
                     let next_nw = self.block_norm_w(il + 1).or(Some(&self.out_norm));
@@ -2887,6 +3070,7 @@ impl NemhMetal {
                         shared.as_ref(),
                         next_nw,
                         b_len,
+                        prof,
                     )? {
                         pending = None;
                         xn_ready = true;
@@ -2924,6 +3108,7 @@ impl NemhMetal {
                 ce.barrier();
             }
         }
+        prof.mark(ce, "lm_head")?;
         Ok(())
     }
 }
@@ -3282,14 +3467,15 @@ kernel void nemh_mamba_conv(
     }
 }
 
-// Zero-barrier simd_sum Mamba-2 selective scan: 4 simdgroups (128 threads) = 4 state rows/TG.
+// Zero-barrier simd_sum Mamba-2 selective scan with coalesced float4/half4 state + fused silu(z).
+// p._p != 0 selects half (f16) state storage (half bandwidth).
 kernel void nemh_mamba_scan(
     const device float* zx [[buffer(0)]],
     const device float* cv [[buffer(1)]],
     const device float* adt [[buffer(2)]],
-    device float* state [[buffer(3)]],
+    device uchar* state_raw [[buffer(3)]],
     device float* y [[buffer(4)]],
-    device float* ck [[buffer(5)]],
+    device uchar* ck_raw [[buffer(5)]],
     constant ScanParams& p [[buffer(6)]],
     uint3 wg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -3300,14 +3486,55 @@ kernel void nemh_mamba_scan(
     uint h = row / p.head_dim;
     uint g = h / max(p.n_head / p.n_group, 1u);
     uint ds = p.d_state;
-    uint npt = ds >> 5u;
-    uint total = p.n_head * p.head_dim * ds;
+    uint total4 = (p.n_head * p.head_dim * ds) >> 2u;
     float a_h = adt[h];
     float dtb = adt[p.n_head + h];
     float d_h = adt[2u * p.n_head + h];
+    const device float4* cv4 = reinterpret_cast<const device float4*>(cv);
+
+    if (ds == 128u) {
+        device half4* st_h4 = reinterpret_cast<device half4*>(state_raw);
+        device float4* st_f4 = reinterpret_cast<device float4*>(state_raw);
+        device half4* ck_h4 = reinterpret_cast<device half4*>(ck_raw);
+        device float4* ck_f4 = reinterpret_cast<device float4*>(ck_raw);
+        uint s_idx = row * 32u + lane;
+        float4 sv = (p._p != 0u) ? float4(st_h4[s_idx]) : st_f4[s_idx];
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            uint rt = p.row_off + t;
+            float dt_raw = zx[rt * p.zx_stride + p.dt_off + h] + dtb;
+            float dt = (dt_raw > 20.0f) ? dt_raw : log(1.0f + exp(dt_raw));
+            float da = exp(dt * a_h);
+            uint cb = rt * p.conv_dim;
+            float xv = cv[cb + row];
+            float xdt = xv * dt;
+            uint bb4 = (cb + p.d_inner + g * 128u) >> 2u;
+            uint cc4 = (cb + p.d_inner + p.n_group * 128u + g * 128u) >> 2u;
+            sv = sv * da + cv4[bb4 + lane] * xdt;
+            float tot = simd_sum(dot(sv, cv4[cc4 + lane]));
+            if (lane == 0u) {
+                float zv = zx[rt * p.zx_stride + row];
+                y[rt * p.d_inner + row] = (tot + d_h * xv) * (zv / (1.0f + exp(-zv)));
+            }
+            if (p.ck_on != 0u) {
+                if (p._p != 0u) ck_h4[(t + 1u) * total4 + s_idx] = half4(clamp(sv, -65504.0f, 65504.0f));
+                else ck_f4[(t + 1u) * total4 + s_idx] = sv;
+            }
+        }
+        if (p._p != 0u) st_h4[s_idx] = half4(clamp(sv, -65504.0f, 65504.0f));
+        else st_f4[s_idx] = sv;
+        return;
+    }
+
+    device half* st_h = reinterpret_cast<device half*>(state_raw);
+    device float* st_f = reinterpret_cast<device float*>(state_raw);
+    device half* ck_h = reinterpret_cast<device half*>(ck_raw);
+    device float* ck_f = reinterpret_cast<device float*>(ck_raw);
+    uint npt = ds >> 5u;
+    uint total = p.n_head * p.head_dim * ds;
     float st[8];
     for (uint q = 0u; q < npt; ++q) {
-        st[q] = state[row * ds + lane + 32u * q];
+        uint idx = row * ds + lane + 32u * q;
+        st[q] = (p._p != 0u) ? float(st_h[idx]) : st_f[idx];
     }
     for (uint t = 0u; t < p.n_tok; ++t) {
         uint rt = p.row_off + t;
@@ -3328,16 +3555,21 @@ kernel void nemh_mamba_scan(
         }
         float tot = simd_sum(sum);
         if (lane == 0u) {
-            y[rt * p.d_inner + row] = tot + d_h * xv;
+            float zv = zx[rt * p.zx_stride + row];
+            y[rt * p.d_inner + row] = (tot + d_h * xv) * (zv / (1.0f + exp(-zv)));
         }
         if (p.ck_on != 0u) {
             for (uint q = 0u; q < npt; ++q) {
-                ck[(t + 1u) * total + row * ds + lane + 32u * q] = st[q];
+                uint idx = (t + 1u) * total + row * ds + lane + 32u * q;
+                if (p._p != 0u) ck_h[idx] = half(clamp(st[q], -65504.0f, 65504.0f));
+                else ck_f[idx] = st[q];
             }
         }
     }
     for (uint q = 0u; q < npt; ++q) {
-        state[row * ds + lane + 32u * q] = st[q];
+        uint idx = row * ds + lane + 32u * q;
+        if (p._p != 0u) st_h[idx] = half(clamp(st[q], -65504.0f, 65504.0f));
+        else st_f[idx] = st[q];
     }
 }
 
@@ -3483,7 +3715,7 @@ kernel void nemh_ssd_state(
     const device float* cv [[buffer(0)]],
     const device float* dtv [[buffer(1)]],
     const device float* sv [[buffer(2)]],
-    device float* state [[buffer(3)]],
+    device uchar* state_raw [[buffer(3)]],
     device float* y [[buffer(4)]],
     constant ScanParams& p [[buffer(5)]],
     uint3 wg [[threadgroup_position_in_grid]],
@@ -3504,12 +3736,16 @@ kernel void nemh_ssd_state(
     uint c_off = p.d_inner + p.n_group * ds + g * ds;
     uint nchunk = (p.n_tok + L - 1u) / L;
 
+    device half* st_h = reinterpret_cast<device half*>(state_raw);
+    device float* st_f = reinterpret_cast<device float*>(state_raw);
+
     threadgroup float s_sh[R * 256u];
     threadgroup float xw_sh[L * R];
 
     for (uint e = lid; e < R * ds; e += 128u) {
         uint r = e / ds;
-        s_sh[e] = (r0 + r < hd) ? state[(row0 + r) * ds + (e % ds)] : 0.0f;
+        uint sidx = (row0 + r) * ds + (e % ds);
+        s_sh[e] = (r0 + r < hd) ? ((p._p != 0u) ? float(st_h[sidx]) : st_f[sidx]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint t = lid % L;
@@ -3568,7 +3804,9 @@ kernel void nemh_ssd_state(
     for (uint e = lid; e < R * ds; e += 128u) {
         uint r = e / ds;
         if (r0 + r < hd) {
-            state[(row0 + r) * ds + (e % ds)] = s_sh[e];
+            uint sidx = (row0 + r) * ds + (e % ds);
+            if (p._p != 0u) st_h[sidx] = half(clamp(s_sh[e], -65504.0f, 65504.0f));
+            else st_f[sidx] = s_sh[e];
         }
     }
 }
@@ -3589,6 +3827,16 @@ kernel void nemh_mamba_gnorm(
     uint g = wg.x % p.ng;
     uint by = t * p.d_inner + g * p.gsz;
     uint bz = t * p.zx_stride + g * p.gsz;
+    bool z_fused = (p._p0 != 0u);
+    if (z_fused && p.gsz == 512u && (by & 3u) == 0u) {
+        const device float4* y4 = reinterpret_cast<const device float4*>(y + by);
+        const device float4* w4 = reinterpret_cast<const device float4*>(w + g * p.gsz);
+        device float4* o4 = reinterpret_cast<device float4*>(out + by);
+        float4 v = y4[tid];
+        float inv = rsqrt(tg_sum_128(dot(v, v), lane, sg, red) / 512.0f + p.eps);
+        o4[tid] = v * inv * w4[tid];
+        return;
+    }
     if (p.gsz <= 1024u) {
         float vv[8];
         float ss = 0.0f;
@@ -3596,8 +3844,11 @@ kernel void nemh_mamba_gnorm(
         for (uint k = 0u; k < 8u; ++k) {
             uint i = tid + k * 128u;
             if (i < p.gsz) {
-                float zv = zx[bz + i];
-                float v = y[by + i] * (zv / (1.0f + exp(-zv)));
+                float v = y[by + i];
+                if (!z_fused) {
+                    float zv = zx[bz + i];
+                    v *= (zv / (1.0f + exp(-zv)));
+                }
                 vv[k] = v;
                 ss += v * v;
             }
@@ -3614,14 +3865,20 @@ kernel void nemh_mamba_gnorm(
     }
     float ss = 0.0f;
     for (uint i = tid; i < p.gsz; i += 128u) {
-        float zv = zx[bz + i];
-        float v = y[by + i] * (zv / (1.0f + exp(-zv)));
+        float v = y[by + i];
+        if (!z_fused) {
+            float zv = zx[bz + i];
+            v *= (zv / (1.0f + exp(-zv)));
+        }
         ss += v * v;
     }
     float inv = rsqrt(tg_sum_128(ss, lane, sg, red) / float(p.gsz) + p.eps);
     for (uint i = tid; i < p.gsz; i += 128u) {
-        float zv = zx[bz + i];
-        float v = y[by + i] * (zv / (1.0f + exp(-zv)));
+        float v = y[by + i];
+        if (!z_fused) {
+            float zv = zx[bz + i];
+            v *= (zv / (1.0f + exp(-zv)));
+        }
         out[by + i] = v * inv * w[g * p.gsz + i];
     }
 }
@@ -3936,64 +4193,80 @@ kernel void nemh_route_jobs(
 
     threadgroup float probs[1024];
     threadgroup float ranks[1024];
-    threadgroup uint used[1024];
-    threadgroup float smem[2];
+    threadgroup float smem[4];
+    threadgroup float sv[4];
+    threadgroup uint si[4];
 
     if (p.use_sigmoid != 0u) {
-        for (uint i = tid; i < n_exp; i += 64u) {
+        for (uint i = tid; i < n_exp; i += 128u) {
             float lg = logits[base + i];
             float pr = 1.0f / (1.0f + exp(-lg));
             probs[i] = pr;
             ranks[i] = pr + ((p.has_bias != 0u) ? bias[i] : 0.0f);
-            used[i] = 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         float mx = -3.0e38f;
-        for (uint i = tid; i < n_exp; i += 64u) mx = max(mx, logits[base + i]);
-        float sm = simd_max(mx);
-        if (lane == 0u) smem[sg] = sm;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float gmax = max(smem[0], smem[1]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n_exp; i += 128u) mx = max(mx, logits[base + i]);
+        float gmax = tg_max_128(mx, lane, sg, smem);
         float sum_e = 0.0f;
-        for (uint i = tid; i < n_exp; i += 64u) {
+        for (uint i = tid; i < n_exp; i += 128u) {
             float e = exp(logits[base + i] - gmax);
             probs[i] = e;
             sum_e += e;
         }
-        float ss = simd_sum(sum_e);
-        if (lane == 0u) smem[sg] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv = 1.0f / max(smem[0] + smem[1], 1.0e-12f);
-        for (uint i = tid; i < n_exp; i += 64u) {
+        float inv = 1.0f / max(tg_sum_128(sum_e, lane, sg, smem), 1.0e-12f);
+        for (uint i = tid; i < n_exp; i += 128u) {
             float pr = probs[i] * inv;
             probs[i] = pr;
             ranks[i] = pr + ((p.has_bias != 0u) ? bias[i] : 0.0f);
-            used[i] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint top_k = min(p.top_k, n_exp);
+    uint out_base = r * p.top_k * 2u;
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < top_k; ++k) {
+        float bv = -3.0e38f;
+        uint bi = 0xffffffffu;
+        for (uint i = tid; i < n_exp; i += 128u) {
+            float rv = ranks[i];
+            if (rv > bv || (rv == bv && i < bi)) {
+                bv = rv;
+                bi = i;
+            }
+        }
+        #pragma unroll
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, off);
+            uint oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { sv[sg] = bv; si[sg] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tv = (lane < 4u) ? sv[lane] : -3.0e38f;
+            uint ti = (lane < 4u) ? si[lane] : 0xffffffffu;
+            #pragma unroll
+            for (ushort off = 2; off > 0; off >>= 1) {
+                float ov = simd_shuffle_xor(tv, off);
+                uint oi = simd_shuffle_xor(ti, off);
+                if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+            }
+            if (lane == 0u) {
+                uint best_i = ti;
+                ranks[best_i] = -3.0e38f;
+                float w = probs[best_i];
+                w_sum += w;
+                route_out[out_base + k * 2u] = best_i;
+                route_out[out_base + k * 2u + 1u] = as_type<uint>(w);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0u) {
-        uint top_k = min(p.top_k, n_exp);
-        float w_sum = 0.0f;
-        uint out_base = r * p.top_k * 2u;
-        for (uint k = 0u; k < top_k; ++k) {
-            uint best_i = 0u;
-            float best_r = -3.0e38f;
-            for (uint i = 0u; i < n_exp; ++i) {
-                if (used[i] == 0u && ranks[i] > best_r) {
-                    best_r = ranks[i];
-                    best_i = i;
-                }
-            }
-            used[best_i] = 1u;
-            float w = probs[best_i];
-            w_sum += w;
-            route_out[out_base + k * 2u] = best_i;
-            route_out[out_base + k * 2u + 1u] = as_type<uint>(w);
-        }
         float norm_inv = (p.norm_weights != 0u) ? (1.0f / max(w_sum, 1.0e-12f)) : 1.0f;
         float sc = (p.weights_scale != 0.0f) ? p.weights_scale : 1.0f;
         float factor = norm_inv * sc;
@@ -4123,8 +4396,48 @@ kernel void nemh_moe_finish_rms(
     if (r >= p.n_tokens) return;
     threadgroup float smem[8];
     uint dim = p.hidden;
-    uint base = r * dim;
     uint slot_base = r * p.top_k;
+
+    if ((dim & 3u) == 0u && dim <= 4096u && p.top_k <= 16u) {
+        uint d4 = dim >> 2u;
+        uint b4 = r * d4;
+        const device float4* eo4 = reinterpret_cast<const device float4*>(expert_out);
+        const device float4* sh4 = reinterpret_cast<const device float4*>(shared_out);
+        device float4* x4 = reinterpret_cast<device float4*>(x);
+        const device float4* nw4 = reinterpret_cast<const device float4*>(norm_w);
+        device float4* xn4 = reinterpret_cast<device float4*>(xn);
+        float wk[16];
+        for (uint k = 0u; k < p.top_k; ++k) {
+            wk[k] = as_type<float>(route_out[(slot_base + k) * 2u + 1u]);
+        }
+        float4 xv[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = tid + j * 256u;
+            if (idx < d4) {
+                float4 acc = (p.has_shared != 0u) ? sh4[b4 + idx] : float4(0.0f);
+                for (uint k = 0u; k < p.top_k; ++k) {
+                    acc += wk[k] * eo4[(slot_base + k) * d4 + idx];
+                }
+                float4 v = x4[b4 + idx] + acc;
+                xv[j] = v;
+                x4[b4 + idx] = v;
+                ss += dot(v, v);
+            }
+        }
+        float inv = rsqrt(tg_sum_256(ss, lane, sg, smem) / float(dim) + p.eps);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            uint idx = tid + j * 256u;
+            if (idx < d4) {
+                xn4[b4 + idx] = xv[j] * inv * nw4[idx];
+            }
+        }
+        return;
+    }
+
+    uint base = r * dim;
     float ss = 0.0f;
     for (uint d = tid; d < dim; d += 256u) {
         float acc = (p.has_shared != 0u) ? shared_out[base + d] : 0.0f;

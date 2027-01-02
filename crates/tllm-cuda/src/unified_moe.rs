@@ -51,7 +51,10 @@ pub const BUS_SHARE_FAST_STEP: f32 = 0.05;
 /// Number of initial fast-step paired CPU+PCIe observations per decode-window regime.
 pub const BUS_SHARE_FAST_OBS: u32 = 24;
 /// Threshold at which a lone miss (`misses == 1`) is sent to PCIe instead of CPU.
-pub const BUS_SHARE_SINGLE: f32 = 0.7975;
+/// Kept below [`BUS_SHARE_INIT`] (`0.75`) so single-miss `B=1` steps on multi-GPU EP models
+/// (where `top_k / world <= 1.5` means almost every layer has `misses <= 1`) use parallel PCIe
+/// by default and only route lone misses to CPU after paired observations prove PCIe is slower.
+pub const BUS_SHARE_SINGLE: f32 = 0.55;
 /// Maximum batch row count belonging to small-window regime `0` (`rows <= 2` vs `rows > 2`).
 pub const BUS_SMALL_MAX_ROWS: usize = 2;
 /// Default number of ticks lookahead-predicted experts stay protected from eviction.
@@ -519,23 +522,69 @@ impl BusShareTuner {
     }
 }
 
-/// Whether closed-loop hybrid CPU+GPU tiered MoE (`BusShareTuner`) is enabled.
+/// Maximum tiered VRAM slot residency (`n_slots / n_local`) below which zero-config auto-hybrid
+/// (`BusShareTuner`) enables CPU+GPU overlap by default.
 ///
-/// Defaults to **`true`** (`TLLM_MOE_HYBRID != "0"` and `TLLM_MOE_NO_CPU_FALLBACK != "1"`).
-/// Because [`BusShareTuner`] starts by probing 1 CPU miss and immediately converges to
-/// `share = 1.0` (pure GPU-only) whenever PCIe finishes before CPU, this is safe on every
-/// machine; set `TLLM_MOE_HYBRID=0` to force pure GPU-only for A/B benchmarking.
-pub fn moe_hybrid_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if std::env::var("TLLM_MOE_HYBRID").is_ok_and(|v| v == "0") {
-            return false;
-        }
+/// Low-residency models (`GLM-5.3` `33%`, `Ling-3.3` `58%`, `MiniMax-M3.1` `28%`) saturate PCIe
+/// and gain `+25%`..`+71%` from overlapping 32-core AVX2 CPU compute beside H2D DMA.
+/// High-residency models (`DSv4.1` `82%`+) hit VRAM on almost every lookup so skipping CPU probing
+/// avoids warmup latency and D2H overhead altogether.
+pub const MOE_HYBRID_AUTO_MAX_RESIDENCY: f64 = 0.70;
+
+/// Explicit hybrid mode override parsed from environment (`TLLM_MOE_HYBRID`, `TLLM_MOE_NO_CPU_FALLBACK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeHybridPolicy {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+/// Resolve explicit env overrides for hybrid CPU+GPU tiered MoE without forcing a residency choice.
+pub fn moe_hybrid_policy() -> MoeHybridPolicy {
+    static POLICY: OnceLock<MoeHybridPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
         if std::env::var("TLLM_MOE_NO_CPU_FALLBACK").is_ok_and(|v| v == "1") {
-            return false;
+            return MoeHybridPolicy::ForceOff;
         }
-        true
+        match std::env::var("TLLM_MOE_HYBRID").as_deref() {
+            Ok("0") => MoeHybridPolicy::ForceOff,
+            Ok("1") => MoeHybridPolicy::ForceOn,
+            _ => MoeHybridPolicy::Auto,
+        }
     })
+}
+
+/// Evaluate hybrid enablement given a policy and average tiered VRAM slot residency (`n_slots / n_local`).
+#[inline]
+pub fn resolve_hybrid_for_residency(policy: MoeHybridPolicy, residency: f64) -> bool {
+    match policy {
+        MoeHybridPolicy::ForceOff => false,
+        MoeHybridPolicy::ForceOn => true,
+        MoeHybridPolicy::Auto => residency.is_finite() && residency < MOE_HYBRID_AUTO_MAX_RESIDENCY,
+    }
+}
+
+/// Zero-config residency-aware hybrid CPU+GPU tiered MoE decision:
+/// - Honors explicit `TLLM_MOE_HYBRID=0|1` and `TLLM_MOE_NO_CPU_FALLBACK=1` overrides.
+/// - With zero env vars (`Auto`), enables `BusShareTuner` when average tiered slot residency
+///   `n_slots / n_local < 0.70` and skips CPU probing when residency `>= 0.70`.
+#[inline]
+pub fn moe_hybrid_for_residency(residency: f64) -> bool {
+    resolve_hybrid_for_residency(moe_hybrid_policy(), residency)
+}
+
+/// Whether compact native-bytes PCIe H2D + on-GPU repack (`native_raw`) is enabled.
+/// Defaults to `true`; set `TLLM_MOE_NATIVE_H2D=0` to force pre-repacked `(p0, p1, p2)` host planes.
+pub fn moe_native_h2d_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TLLM_MOE_NATIVE_H2D").map_or(true, |v| v != "0"))
+}
+
+/// Whether closed-loop hybrid CPU+GPU tiered MoE (`BusShareTuner`) is enabled (env check only).
+///
+/// Backends with known tiered slot residency should prefer [`moe_hybrid_for_residency`].
+pub fn moe_hybrid_enabled() -> bool {
+    moe_hybrid_policy() != MoeHybridPolicy::ForceOff
 }
 
 /// Result of resolving one layer's routed experts against the slot tracker.
@@ -3397,8 +3446,11 @@ impl TieredI8Matrix {
             if !pending.is_empty() {
                 let want_tmps = pending.len().min(NATIVE_RAW_BATCH_CAP);
                 while raw.gpu_tmps.len() < want_tmps {
+                    // Require >= 6 GiB free VRAM before lazily growing per-matrix staging buffers:
+                    // models with large recurrent states (e.g. GLM-5.3 KDA: 4.66 GiB at B=32) hold
+                    // that free headroom for concurrent sequence states allocated later at B=32.
                     let free_ok = cudarc::driver::result::mem_get_info()
-                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(2usize << 30))
+                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(6usize << 30))
                         .unwrap_or(false);
                     if !free_ok {
                         break;
@@ -4009,13 +4061,14 @@ pub fn cpu_fallback_enabled() -> bool {
     })
 }
 
-/// Detect physical CPU core count on Linux via `/sys/devices/system/cpu/cpu*/topology`,
-/// falling back to `available_parallelism() / 2` (minimum `1`).
-pub fn detect_physical_cores() -> usize {
+/// Enumerate one representative logical CPU ID per physical core on Linux, sorted by
+/// `(physical_package_id, core_id)` so workers `0..N/2` sit on NUMA socket 0 and workers
+/// `N/2..N` sit on NUMA socket 1 without colliding on SMT sibling hyperthreads.
+pub fn detect_physical_core_ids() -> Vec<usize> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
-            let mut seen: Vec<(u32, u32)> = Vec::new();
+            let mut pairs: Vec<(u32, u32, usize)> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(s) = name.to_str() else { continue };
@@ -4023,6 +4076,7 @@ pub fn detect_physical_cores() -> usize {
                 if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
                     continue;
                 }
+                let Ok(cpu_id) = rest.parse::<usize>() else { continue };
                 let topo = entry.path().join("topology");
                 let pkg = std::fs::read_to_string(topo.join("physical_package_id"))
                     .ok()
@@ -4030,15 +4084,59 @@ pub fn detect_physical_cores() -> usize {
                 let core =
                     std::fs::read_to_string(topo.join("core_id")).ok().and_then(|v| v.trim().parse::<u32>().ok());
                 if let (Some(p), Some(c)) = (pkg, core) {
-                    if !seen.contains(&(p, c)) {
-                        seen.push((p, c));
-                    }
+                    pairs.push((p, c, cpu_id));
                 }
             }
-            if !seen.is_empty() {
-                return seen.len();
+            if !pairs.is_empty() {
+                pairs.sort_unstable();
+                let mut out: Vec<usize> = Vec::new();
+                let mut last: Option<(u32, u32)> = None;
+                for (p, c, cpu_id) in pairs {
+                    if last != Some((p, c)) {
+                        last = Some((p, c));
+                        out.push(cpu_id);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
             }
         }
+    }
+    Vec::new()
+}
+
+/// Pin the calling OS thread to a single logical CPU core on Linux (best-effort; silently ignored
+/// if affinity is disabled via `TLLM_MOE_CPU_PIN=0` or restricted by cgroups).
+#[cfg(target_os = "linux")]
+fn pin_current_thread_to_cpu(cpu_id: usize) {
+    if std::env::var("TLLM_MOE_CPU_PIN").is_ok_and(|v| v == "0") {
+        return;
+    }
+    const CPU_SET_WORDS: usize = 16; // 1024 CPUs
+    let word = cpu_id / (usize::BITS as usize);
+    let bit = cpu_id % (usize::BITS as usize);
+    if word >= CPU_SET_WORDS {
+        return;
+    }
+    let mut mask = [0usize; CPU_SET_WORDS];
+    mask[word] = 1usize << bit;
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
+    }
+    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — bounded Linux thread-affinity syscall
+    let _ = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread_to_cpu(_cpu_id: usize) {}
+
+/// Detect physical CPU core count on Linux via `/sys/devices/system/cpu/cpu*/topology`,
+/// falling back to `available_parallelism() / 2` (minimum `1`).
+pub fn detect_physical_cores() -> usize {
+    let ids = detect_physical_core_ids();
+    if !ids.is_empty() {
+        return ids.len();
     }
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
@@ -4066,6 +4164,7 @@ struct CpuMoeJob {
     func: fn(*const c_void, usize, usize),
     n_items: usize,
     n_threads: usize,
+    stride: usize,
 }
 
 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — immutable job descriptor shared strictly within one `job_gen` while caller blocks until `pending == 0`
@@ -4076,6 +4175,7 @@ unsafe impl Sync for CpuMoeJob {}
 struct CpuMoePoolInner {
     job_gen: AtomicU64,
     job: UnsafeCell<CpuMoeJob>,
+    next_item: AtomicUsize,
     pending: AtomicUsize,
     shutdown: AtomicBool,
     park_mu: Mutex<u64>,
@@ -4135,12 +4235,21 @@ pub struct CpuMoePool {
 }
 
 impl CpuMoePool {
-    /// Create a new pool with up to `n_threads` total participating threads (caller + workers).
+    /// Create a new pool with up to `n_threads` total participating threads (caller + workers),
+    /// pinning each worker to its own physical core (NUMA-socket-grouped on dual-socket Xeon hosts).
     pub fn new(n_threads: usize) -> Self {
         let target = n_threads.max(1);
+        let core_ids = detect_physical_core_ids();
         let inner = Arc::new(CpuMoePoolInner {
             job_gen: AtomicU64::new(0),
-            job: UnsafeCell::new(CpuMoeJob { data: std::ptr::null(), func: cpu_moe_noop, n_items: 0, n_threads: 1 }),
+            job: UnsafeCell::new(CpuMoeJob {
+                data: std::ptr::null(),
+                func: cpu_moe_noop,
+                n_items: 0,
+                n_threads: 1,
+                stride: 1,
+            }),
+            next_item: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             park_mu: Mutex::new(0),
@@ -4151,7 +4260,11 @@ impl CpuMoePool {
         for _ in 1..target {
             let tid = workers.len() + 1;
             let worker_inner = Arc::clone(&inner);
+            let pin_cpu = if core_ids.len() >= target { Some(core_ids[tid]) } else { None };
             let handle = std::thread::Builder::new().name(format!("tllm-moe-cpu-{tid}")).spawn(move || {
+                if let Some(cpu) = pin_cpu {
+                    pin_current_thread_to_cpu(cpu);
+                }
                 cpu_moe_worker_loop(tid, worker_inner);
             });
             if let Ok(h) = handle {
@@ -4168,7 +4281,9 @@ impl CpuMoePool {
         CPU_MOE_POOL.get_or_init(|| Self::new(moe_cpu_threads()))
     }
 
-    /// Execute `f(start, end)` over disjoint contiguous subranges partitioning `0..n_items`.
+    /// Execute `f(start, end)` over disjoint subranges partitioning `0..n_items` using lock-free
+    /// dynamic work-stealing across physical cores so heterogeneous multi-token jobs never stall
+    /// on a straggler core.
     pub fn parallel_for<F>(&self, n_items: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
@@ -4183,16 +4298,19 @@ impl CpuMoePool {
         }
 
         let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stride = (n_items / (active_threads * 4)).max(1);
         let job = CpuMoeJob {
             data: (&f as *const F) as *const c_void,
             func: cpu_moe_trampoline::<F>,
             n_items,
             n_threads: active_threads,
+            stride,
         };
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — exclusive writer under `call_lock`, published via `job_gen` SeqCst store below
         unsafe {
             *self.inner.job.get() = job;
         }
+        self.inner.next_item.store(0, Ordering::Relaxed);
         self.inner.pending.store(self.n_workers, Ordering::Relaxed);
         let next_gen = self.inner.job_gen.load(Ordering::Relaxed).wrapping_add(1);
         self.inner.job_gen.store(next_gen, Ordering::SeqCst);
@@ -4204,8 +4322,14 @@ impl CpuMoePool {
 
         // Wait for all workers before returning (or unwinding) so `f` stays valid.
         let _wait_guard = WaitPending(&self.inner.pending);
-        let chunk = n_items.div_ceil(active_threads);
-        f(0, chunk.min(n_items));
+        loop {
+            let start = self.inner.next_item.fetch_add(stride, Ordering::Relaxed);
+            if start >= n_items {
+                break;
+            }
+            let end = (start + stride).min(n_items);
+            f(start, end);
+        }
     }
 }
 
@@ -4258,10 +4382,13 @@ fn cpu_moe_worker_loop(tid: usize, inner: Arc<CpuMoePoolInner>) {
         // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — synchronized by `job_gen` Acquire/SeqCst load above; caller waits for `pending == 0` before overwriting
         let job = unsafe { *inner.job.get() };
         if tid < job.n_threads {
-            let chunk = job.n_items.div_ceil(job.n_threads);
-            let start = tid * chunk;
-            if start < job.n_items {
-                let end = (start + chunk).min(job.n_items);
+            let stride = job.stride.max(1);
+            loop {
+                let start = inner.next_item.fetch_add(stride, Ordering::Relaxed);
+                if start >= job.n_items {
+                    break;
+                }
+                let end = (start + stride).min(job.n_items);
                 (job.func)(job.data, start, end);
             }
         }
@@ -5703,8 +5830,10 @@ impl UnifiedI8Matrix {
                 let batch_cap = n_slots.clamp(1, NATIVE_RAW_BATCH_CAP);
                 let want_tmps = pending.len().min(batch_cap);
                 while raw.gpu_tmps.len() < want_tmps {
+                    // Require >= 6 GiB free VRAM before lazily growing per-matrix staging buffers
+                    // so dynamic B=32 KDA/KV sequence state headroom is never stolen during B=1..5.
                     let free_ok = cudarc::driver::result::mem_get_info()
-                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(2usize << 30))
+                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(6usize << 30))
                         .unwrap_or(false);
                     if !free_ok {
                         break;
@@ -6088,6 +6217,18 @@ impl UnifiedI8Matrix {
         t.finish_miss_wave(compute, had_scratch)
     }
 
+    /// Returns the active device pointer tables `(kind, n_in, n_out, p0, p1, p2)` for this matrix.
+    #[allow(clippy::type_complexity)]
+    pub fn active_ptrs(&self) -> (I8tcKind, usize, usize, &CudaSlice<u64>, &CudaSlice<u64>, Option<&CudaSlice<u64>>) {
+        match self {
+            Self::Resident(r) => (r.kind, r.n_in, r.n_out, &r.p0_ptrs, &r.p1_ptrs, r.p2_ptrs.as_ref()),
+            Self::Tiered(t) if t.staged_ptrs_active => {
+                (t.kind, t.n_in, t.n_out, &t.p0_ptrs_staged, &t.p1_ptrs_staged, t.p2_ptrs_staged.as_ref())
+            }
+            Self::Tiered(t) => (t.kind, t.n_in, t.n_out, &t.p0_ptrs, &t.p1_ptrs, t.p2_ptrs.as_ref()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn launch_with_world(
         &self,
@@ -6107,13 +6248,7 @@ impl UnifiedI8Matrix {
         accum_out: bool,
         world: usize,
     ) -> Result<()> {
-        let (kind, n_in, n_out, p0, p1, p2) = match self {
-            Self::Resident(r) => (r.kind, r.n_in, r.n_out, &r.p0_ptrs, &r.p1_ptrs, r.p2_ptrs.as_ref()),
-            Self::Tiered(t) if t.staged_ptrs_active => {
-                (t.kind, t.n_in, t.n_out, &t.p0_ptrs_staged, &t.p1_ptrs_staged, t.p2_ptrs_staged.as_ref())
-            }
-            Self::Tiered(t) => (t.kind, t.n_in, t.n_out, &t.p0_ptrs, &t.p1_ptrs, t.p2_ptrs.as_ref()),
-        };
+        let (kind, n_in, n_out, p0, p1, p2) = self.active_ptrs();
         if m == 1 {
             k.launch_m1_with_world(
                 s, kind, out, act_q8, eids, p0, p1, p2, weights, n_in, n_out, top_k, x_per_pair, accum_out, world,
@@ -7841,17 +7976,21 @@ Node 1, zone  Movable     10      8      6      4      2      1      0      0   
         assert_eq!(off.split(1, 6, 6), (6, false));
         assert_eq!(off.current_share(1), 1.0);
 
-        // Enabled tuner starts at BUS_SHARE_INIT (0.75) and probes with >= 1 CPU miss.
+        // Enabled tuner starts at BUS_SHARE_INIT (0.75): lone misses use parallel PCIe until
+        // paired observations prove PCIe is slower, while multi-miss steps probe >= 1 CPU miss.
         let mut tuner = BusShareTuner::new(true);
+        assert_eq!(tuner.split(1, 1, 1), (1, false));
         let (gpu0, obs0) = tuner.split(1, 6, 6);
         assert!((1..6).contains(&gpu0), "expected hybrid probe split, got gpu={gpu0}");
         assert!(obs0);
 
-        // Scenario A (regime 0, rows=1): PCIe is busy -> share steps down until floor BUS_SHARE_MIN.
+        // Scenario A (regime 0, rows=1): PCIe is busy -> share steps down until floor BUS_SHARE_MIN,
+        // and once below BUS_SHARE_SINGLE lone misses route to CPU too.
         for _ in 0..30 {
             tuner.observe(1, true);
         }
         assert!(tuner.current_share(1) <= BUS_SHARE_MIN + 1e-5);
+        assert_eq!(tuner.split(1, 1, 1), (0, false));
         // Regime 1 (rows=8) must remain completely independent at BUS_SHARE_INIT!
         assert!((tuner.current_share(8) - BUS_SHARE_INIT).abs() < 1e-6);
 
@@ -7926,5 +8065,25 @@ Node 1, zone  Movable     10      8      6      4      2      1      0      0   
         assert_eq!(st.flip_bank(), 1);
         assert!(!st.release_pending(1).unwrap());
         assert_eq!(st.flip_bank(), 0);
+    }
+
+    #[test]
+    fn residency_aware_hybrid_policy_and_work_stealing_pool() {
+        assert!(!resolve_hybrid_for_residency(MoeHybridPolicy::ForceOff, 0.25));
+        assert!(resolve_hybrid_for_residency(MoeHybridPolicy::ForceOn, 0.95));
+        assert!(resolve_hybrid_for_residency(MoeHybridPolicy::Auto, 0.33));
+        assert!(resolve_hybrid_for_residency(MoeHybridPolicy::Auto, 0.69));
+        assert!(!resolve_hybrid_for_residency(MoeHybridPolicy::Auto, MOE_HYBRID_AUTO_MAX_RESIDENCY));
+        assert!(!resolve_hybrid_for_residency(MoeHybridPolicy::Auto, 0.82));
+
+        let pool = CpuMoePool::new(4);
+        let hits: Vec<std::sync::atomic::AtomicUsize> =
+            (0..64).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        pool.parallel_for(hits.len(), |start, end| {
+            for hit in &hits[start..end] {
+                hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(hits.iter().all(|h| h.load(std::sync::atomic::Ordering::Relaxed) == 1));
     }
 }

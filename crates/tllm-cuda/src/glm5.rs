@@ -44,9 +44,10 @@ use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
 use crate::unified_moe::{
-    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_enabled, order_misses_for_fetch,
-    probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane, SlotPlan, SlotTracker,
-    TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_for_residency, moe_native_h2d_enabled,
+    order_misses_for_fetch, probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane,
+    SlotPlan, SlotTracker, TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer,
+    DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -614,16 +615,21 @@ fn load_tiered_i8_matrix(
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
     let n_local = hi - lo;
-    if matches!(
-        t.ty,
-        GgmlType::IQ1S
-            | GgmlType::IQ1M
-            | GgmlType::IQ2XXS
-            | GgmlType::IQ2XS
-            | GgmlType::IQ2S
-            | GgmlType::Q2K
-            | GgmlType::Q4K
-    ) {
+    if moe_native_h2d_enabled()
+        && matches!(
+            t.ty,
+            GgmlType::IQ1S
+                | GgmlType::IQ1M
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ3XXS
+                | GgmlType::IQ3S
+                | GgmlType::IQ4XS
+                | GgmlType::Q2K
+                | GgmlType::Q4K
+        )
+    {
         let (_kind, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
         let i8_per = b0 + b1 + b2;
         if per <= i8_per {
@@ -1561,7 +1567,13 @@ impl Glm5Backend {
         let tp = TpGroup::new(&opts.ordinals)?;
         let min_total_vram =
             tp.ctxs.iter().filter_map(|c| c.mem_get_info().ok().map(|(_, t)| t as u64)).min().unwrap_or(u64::MAX);
-        let max_rows = if min_total_vram <= (28u64 << 30) { max_rows.min(128) } else { max_rows };
+        let max_rows = if min_total_vram <= (28u64 << 30) {
+            max_rows.min(128)
+        } else if min_total_vram <= (64u64 << 30) {
+            max_rows.min(256)
+        } else {
+            max_rows
+        };
         let t0 = std::time::Instant::now();
         let n = cfg.hidden;
         let per_e = cfg.n_experts.div_ceil(w);
@@ -2074,17 +2086,13 @@ impl Glm5Backend {
             // batches (`B=32`) so automatic `Tiered` fallback never OOMs mid-batch on 24 GB GPUs.
             let kda_state_reserve = kda_seq_bytes.saturating_mul(32);
             let idx_state_reserve = if cfg.idx_dim > 0 {
-                (cfg.n_mla_layers() as u64).saturating_mul(64 * cfg.idx_dim as u64 * 4).saturating_mul(32)
+                (cfg.n_mla_layers() as u64).saturating_mul(256 * cfg.idx_dim as u64 * 4).saturating_mul(32)
             } else {
                 0
             };
             let state_reserve = kda_state_reserve.saturating_add(idx_state_reserve);
-            let effective_reserve = reserve.max(
-                tiered_reserve
-                    .saturating_add(state_reserve)
-                    .saturating_add(scratch_est_bytes)
-                    .saturating_add(512u64 << 20),
-            );
+            let effective_reserve =
+                reserve.max(state_reserve.saturating_add(scratch_est_bytes).saturating_add(1024u64 << 20));
             let mut budget = match std::env::var("TLLM_GLM5_EXPERT_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
                 Some(mb) => mb << 20,
                 None => free.saturating_sub(effective_reserve),
@@ -2205,55 +2213,93 @@ impl Glm5Backend {
                             cur_free as f64 / (1u64 << 20) as f64
                         );
                         let pool_budget = cur_free.saturating_sub(headroom);
-                        let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
+                        let rem_slot_sum: u64 = layer_i8_slot_bytes[il..].iter().sum();
                         let n_slots = match tiered_slots_override {
                             Some(ov) => ov.clamp(1, n_local),
-                            None => (per_layer_budget / slot_bytes.max(1)).clamp(1, n_local as u64) as usize,
+                            None => (pool_budget / rem_slot_sum.max(1)).clamp(1, n_local as u64) as usize,
                         };
-                        if !tiered_logged {
-                            tiered_logged = true;
-                            tracing::info!(
-                                rank = gi,
-                                first_layer = il,
-                                rem_tiered,
+                        if n_slots >= n_local && tiered_slots_override.is_none() {
+                            let u_gate = load_resident_i8_matrix(&g, &s, &can.k, &g_name, e_lo, e_hi, tmp)?;
+                            let u_up = load_resident_i8_matrix(&g, &s, &can.k, &u_name, e_lo, e_hi, tmp)?;
+                            let u_down = load_resident_i8_matrix(&g, &s, &can.k, &d_name, e_lo, e_hi, tmp)?;
+                            let tracker = SlotTracker::new(cfg.n_experts, 0, TieredSlotPolicy::default());
+                            let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                            n_res_unified += 1;
+                            MoeExperts::ResidentUnified(um)
+                        } else {
+                            if !tiered_logged {
+                                tiered_logged = true;
+                                tracing::info!(
+                                    rank = gi,
+                                    first_layer = il,
+                                    rem_tiered,
+                                    n_slots,
+                                    top_k = cfg.top_k,
+                                    slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                    free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                    headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                                    kda_reserve_mib = format_args!("{:.1}", kda_state_reserve as f64 / (1u64 << 20) as f64),
+                                    "glm5: automatic Tiered fallback (zero-copy sharded PinnedPlane + bounded VRAM slots)"
+                                );
+                            }
+                            let w4k_shared = w4k_arc.as_ref().context("missing W4MarlinKernels for tiered MoE")?;
+                            let (u_gate, gate_ty) = load_tiered_i8_matrix(
+                                &g,
+                                s.context(),
+                                &s,
+                                w4k_shared,
+                                &g_name,
+                                e_lo,
+                                e_hi,
                                 n_slots,
-                                top_k = cfg.top_k,
-                                slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
-                                free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
-                                headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
-                                kda_reserve_mib = format_args!("{:.1}", kda_state_reserve as f64 / (1u64 << 20) as f64),
-                                "glm5: automatic Tiered fallback (zero-copy sharded PinnedPlane + bounded VRAM slots)"
-                            );
-                        }
-                        let w4k_shared = w4k_arc.as_ref().context("missing W4MarlinKernels for tiered MoE")?;
-                        let (u_gate, gate_ty) =
-                            load_tiered_i8_matrix(&g, s.context(), &s, w4k_shared, &g_name, e_lo, e_hi, n_slots, tmp)?;
-                        let (u_up, up_ty) =
-                            load_tiered_i8_matrix(&g, s.context(), &s, w4k_shared, &u_name, e_lo, e_hi, n_slots, tmp)?;
-                        let (u_down, down_ty) =
-                            load_tiered_i8_matrix(&g, s.context(), &s, w4k_shared, &d_name, e_lo, e_hi, n_slots, tmp)?;
-                        let transfer_bytes =
-                            u_gate.host_transfer_bytes() + u_up.host_transfer_bytes() + u_down.host_transfer_bytes();
-                        if !native_logged && transfer_bytes < slot_bytes as usize {
-                            native_logged = true;
-                            tracing::info!(
-                                rank = gi,
-                                first_layer = il,
-                                native_mib = format_args!("{:.2}", transfer_bytes as f64 / (1u64 << 20) as f64),
-                                i8tc_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
-                                ratio = format_args!("{:.2}x", slot_bytes as f64 / transfer_bytes.max(1) as f64),
-                                "glm5: Wave 7F native-bytes PCIe H2D + on-GPU repack enabled"
-                            );
-                        }
-                        let tracker = SlotTracker::new(cfg.n_experts, n_slots, TieredSlotPolicy::default());
-                        let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
-                        n_tiered += 1;
-                        MoeExperts::Tiered {
-                            layer: Box::new(std::cell::RefCell::new(um)),
-                            expert_blob_bytes: transfer_bytes,
-                            gate_ty,
-                            up_ty,
-                            down_ty,
+                                tmp,
+                            )?;
+                            let (u_up, up_ty) = load_tiered_i8_matrix(
+                                &g,
+                                s.context(),
+                                &s,
+                                w4k_shared,
+                                &u_name,
+                                e_lo,
+                                e_hi,
+                                n_slots,
+                                tmp,
+                            )?;
+                            let (u_down, down_ty) = load_tiered_i8_matrix(
+                                &g,
+                                s.context(),
+                                &s,
+                                w4k_shared,
+                                &d_name,
+                                e_lo,
+                                e_hi,
+                                n_slots,
+                                tmp,
+                            )?;
+                            let transfer_bytes = u_gate.host_transfer_bytes()
+                                + u_up.host_transfer_bytes()
+                                + u_down.host_transfer_bytes();
+                            if !native_logged && transfer_bytes < slot_bytes as usize {
+                                native_logged = true;
+                                tracing::info!(
+                                    rank = gi,
+                                    first_layer = il,
+                                    native_mib = format_args!("{:.2}", transfer_bytes as f64 / (1u64 << 20) as f64),
+                                    i8tc_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                    ratio = format_args!("{:.2}x", slot_bytes as f64 / transfer_bytes.max(1) as f64),
+                                    "glm5: Wave 7F native-bytes PCIe H2D + on-GPU repack enabled"
+                                );
+                            }
+                            let tracker = SlotTracker::new(cfg.n_experts, n_slots, TieredSlotPolicy::default());
+                            let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                            n_tiered += 1;
+                            MoeExperts::Tiered {
+                                layer: Box::new(std::cell::RefCell::new(um)),
+                                expert_blob_bytes: transfer_bytes,
+                                gate_ty,
+                                up_ty,
+                                down_ty,
+                            }
                         }
                     }
                 } else {
@@ -2340,18 +2386,21 @@ impl Glm5Backend {
             mla_pools.push(pools);
         }
 
-        let mut scs = Vec::with_capacity(w);
-        let mut ar_ffn = Vec::with_capacity(w);
-        for d in &devs {
-            scs.push(Self::scratch(&d.s, &cfg, &d.layers, max_rows, score_cap, table_stride)?);
-            ar_ffn.push(alloc_f(&d.s, max_rows * n)?);
-        }
-        for d in &devs {
-            d.s.synchronize()?;
-        }
-        let (hybrid, bus_tuner) = if total_tiered > 0 {
+        let (hybrid_enabled, hybrid, bus_tuner) = if total_tiered > 0 {
+            let mut sum_res = 0.0f64;
+            let mut cnt_res = 0usize;
+            for d in &devs {
+                let n_local = (d.e_hi - d.e_lo).max(1) as f64;
+                for l in &d.layers {
+                    if let FfnW::Moe { experts: MoeExperts::Tiered { layer, .. }, .. } = &l.ffn {
+                        sum_res += layer.borrow().tracker.n_slots() as f64 / n_local;
+                        cnt_res += 1;
+                    }
+                }
+            }
+            let avg_residency = if cnt_res > 0 { sum_res / cnt_res as f64 } else { 1.0 };
             let link_gbs = probe_link_once(devs[0].s.context(), &devs[0].s);
-            let all_tiered_pinned = moe_hybrid_enabled()
+            let all_tiered_pinned = moe_hybrid_for_residency(avg_residency)
                 && devs.iter().all(|d| {
                     d.layers.iter().all(|l| match &l.ffn {
                         FfnW::Moe { experts: MoeExperts::Tiered { layer, .. }, .. } => !layer.borrow().is_nvme(),
@@ -2362,16 +2411,31 @@ impl Glm5Backend {
             let (fr_mg, decay) = dynamic_eviction_params(0.0, link_gbs);
             tracing::info!(
                 link_gbs = format_args!("{link_gbs:.2}"),
+                avg_residency = format_args!("{avg_residency:.2}"),
                 dyn_margin = fr_mg,
                 dyn_decay = decay,
                 hybrid_enabled = all_tiered_pinned,
                 cpu_threads = if gpu_only { 0 } else { moe_cpu_threads() },
                 "glm5: probed PCIe H2D link for tiered MoE BusShareTuner"
             );
-            (HybridShareController::new(link_gbs, 1.0, gpu_only), BusShareTuner::new(all_tiered_pinned))
+            (
+                all_tiered_pinned,
+                HybridShareController::new(link_gbs, 1.0, gpu_only),
+                BusShareTuner::new(all_tiered_pinned),
+            )
         } else {
-            (HybridShareController::default(), BusShareTuner::new(false))
+            (false, HybridShareController::default(), BusShareTuner::new(false))
         };
+
+        let mut scs = Vec::with_capacity(w);
+        let mut ar_ffn = Vec::with_capacity(w);
+        for d in &devs {
+            scs.push(Self::scratch(&d.s, &cfg, &d.layers, max_rows, score_cap, table_stride, hybrid_enabled)?);
+            ar_ffn.push(alloc_f(&d.s, max_rows * n)?);
+        }
+        for d in &devs {
+            d.s.synchronize()?;
+        }
         let scratch_cap = cfg.top_k.min(16);
         let scratch_arenas: Vec<TieredScratchArena> =
             devs.iter().map(|d| TieredScratchArena::new(d.s.context(), scratch_cap)).collect();
@@ -2431,6 +2495,7 @@ impl Glm5Backend {
         r: usize,
         score_cap: usize,
         table_stride: usize,
+        hybrid_enabled: bool,
     ) -> Result<Scratch> {
         let n = c.hidden;
         let hc = c.hc;
@@ -2481,7 +2546,7 @@ impl Glm5Backend {
             matches!(l.ffn, FfnW::Moe { experts: MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }, .. })
         });
         let has_tiered = layers.iter().any(|l| matches!(l.ffn, FfnW::Moe { experts: MoeExperts::Tiered { .. }, .. }));
-        let cpu_x_bytes = if has_tiered && moe_hybrid_enabled() { r * n * 4 } else { 0 };
+        let cpu_x_bytes = if has_tiered && hybrid_enabled { r * n * 4 } else { 0 };
         let idx_h = c.idx_heads.max(1);
         let idx_d = c.idx_dim.max(1);
         let idx_tk = c.idx_top_k.max(1);
@@ -3072,7 +3137,8 @@ impl Ctx<'_> {
         } else {
             i8m.sort_pairs(self.s(), &mut sc.order, i8_tiles, &mut sc.ntiles, &sc.ids, c.n_experts, n_pairs)?
         };
-        gate.launch(
+        let ep_world = c.n_experts.div_ceil((self.d.e_hi - self.d.e_lo).max(1)).max(1);
+        gate.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -3087,8 +3153,9 @@ impl Ctx<'_> {
             max_tiles,
             false,
             false,
+            ep_world,
         )?;
-        um.up.launch(
+        um.up.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -3103,13 +3170,14 @@ impl Ctx<'_> {
             max_tiles,
             false,
             false,
+            ep_world,
         )?;
         self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
         self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
         if !out_seeded {
             self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
         }
-        um.down.launch(
+        um.down.launch_with_world(
             i8m,
             self.s(),
             rows,
@@ -3124,6 +3192,7 @@ impl Ctx<'_> {
             max_tiles,
             true,
             true,
+            ep_world,
         )?;
         Ok(())
     }
@@ -3169,7 +3238,8 @@ impl Ctx<'_> {
         let gate = um_ref.gate.as_ref().context("glm5 tiered MoE missing gate matrix")?;
         if rows == 1 {
             if fast_unfiltered {
-                gate.launch(
+                let ep_world = c.n_experts.div_ceil((e_hi - e_lo).max(1)).max(1);
+                gate.launch_with_world(
                     i8m,
                     self.s(),
                     1,
@@ -3184,8 +3254,9 @@ impl Ctx<'_> {
                     0,
                     false,
                     false,
+                    ep_world,
                 )?;
-                um_ref.up.launch(
+                um_ref.up.launch_with_world(
                     i8m,
                     self.s(),
                     1,
@@ -3200,10 +3271,11 @@ impl Ctx<'_> {
                     0,
                     false,
                     false,
+                    ep_world,
                 )?;
                 self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
                 self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
-                um_ref.down.launch(
+                um_ref.down.launch_with_world(
                     i8m,
                     self.s(),
                     1,
@@ -3218,6 +3290,7 @@ impl Ctx<'_> {
                     0,
                     true,
                     true,
+                    ep_world,
                 )?;
                 return Ok(());
             }
@@ -4133,11 +4206,12 @@ impl Glm5Backend {
             let (gpu_budget, should_obs) = self.bus_tuner.split(rows, total_misses, cpu_cap_misses);
             um.tracker.policy.gpu_only = gpu_budget >= total_misses;
             um.tracker.decay_step();
-            if let Some(hints) = um.prefetch_experts.clone() {
+            if let Some(hints) = um.prefetch_experts.take() {
                 if !hints.is_empty() {
                     let lead = um.prefetch_lead_ticks;
                     um.tracker.protect_experts(&hints, lead);
                 }
+                um.prefetch_experts = Some(hints);
             }
             let mut plan = um.tracker.plan_step_with_budget(&ordered_unique, Some(gpu_budget), scratch_cap);
             for eid in plan.cpu_fallback.drain(..) {

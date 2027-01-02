@@ -37,9 +37,9 @@ use crate::moe_cpu_avx2::{act_quant_q8_k, cpu_moe_batch_native, BlockQ8K, CpuAct
 use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
 use crate::unified_moe::{
-    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_enabled, order_misses_for_fetch,
-    probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane, SlotTracker,
-    TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_for_residency, moe_native_h2d_enabled,
+    order_misses_for_fetch, probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane,
+    SlotTracker, TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -398,16 +398,21 @@ fn load_tiered_i8_matrix(
     ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
-    if matches!(
-        t.ty,
-        GgmlType::IQ1S
-            | GgmlType::IQ1M
-            | GgmlType::IQ2XXS
-            | GgmlType::IQ2XS
-            | GgmlType::IQ2S
-            | GgmlType::Q2K
-            | GgmlType::Q4K
-    ) {
+    if moe_native_h2d_enabled()
+        && matches!(
+            t.ty,
+            GgmlType::IQ1S
+                | GgmlType::IQ1M
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ3XXS
+                | GgmlType::IQ3S
+                | GgmlType::IQ4XS
+                | GgmlType::Q2K
+                | GgmlType::Q4K
+        )
+    {
         let (_kind, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
         let i8_per = b0 + b1 + b2;
         if per <= i8_per {
@@ -1734,6 +1739,8 @@ impl LingBackend {
                     // pool so smaller tail layers don't steal from the pool budget.
                     budget = 0;
                     let rem_tiered = layer_i8_need[idx..].iter().filter(|&&b| b > 0).count();
+                    let rem_slot_sum: u64 = layer_i8_slot_bytes[idx..].iter().sum();
+                    let max_rem_slot = layer_i8_slot_bytes[idx..].iter().copied().max().unwrap_or(0);
                     let mut rem_shared_router_bytes = 0u64;
                     for j in (il + 1)..hi {
                         let pj = format!("blk.{j}");
@@ -1751,6 +1758,7 @@ impl LingBackend {
                     }
                     let slot_bytes = layer_i8_slot_bytes[idx];
                     let ptr_table_bytes = (3 * c.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                    let scratch_arena_reserve = (2 * c.top_k.min(16)) as u64 * max_rem_slot.max(slot_bytes);
                     // `tmp` is already allocated in `repack_tmp`; reserve only one expert's `I8tcWeight`.
                     let align_slack = (rem_tiered.max(1) as u64).saturating_mul(8u64 << 20);
                     let headroom = tiered_reserve
@@ -1759,6 +1767,7 @@ impl LingBackend {
                         .saturating_add(i8_scratch_bytes)
                         .saturating_add(rem_shared_router_bytes)
                         .saturating_add(ptr_table_bytes)
+                        .saturating_add(scratch_arena_reserve)
                         .saturating_add(align_slack)
                         .saturating_add(slot_bytes);
                     let cur_free = ctx.mem_get_info()?.0 as u64;
@@ -1771,56 +1780,65 @@ impl LingBackend {
                         cur_free as f64 / (1u64 << 20) as f64
                     );
                     let pool_budget = cur_free.saturating_sub(headroom);
-                    let per_layer_budget = pool_budget / (rem_tiered.max(1) as u64);
                     let n_slots = match tiered_slots_override {
                         Some(ov) => ov.clamp(1, c.n_experts),
-                        None => ((per_layer_budget / slot_bytes.max(1)) as usize).clamp(1, c.n_experts),
+                        None => ((pool_budget / rem_slot_sum.max(slot_bytes).max(1)) as usize).clamp(1, c.n_experts),
                     };
-                    if !tiered_logged {
-                        tiered_logged = true;
-                        tracing::info!(
-                            first_layer = il,
-                            rem_tiered,
-                            n_slots,
-                            top_k = c.top_k,
-                            slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
-                            free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
-                            headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
-                            "Ling: falling back to UnifiedMoeLayer::Tiered (pinned host RAM + bounded VRAM slots)"
-                        );
-                        if n_slots < c.top_k {
-                            tracing::warn!(
+                    if n_slots >= c.n_experts && tiered_slots_override.is_none() {
+                        let (u_gate, gate_ty) = load_resident_i8_matrix(g, &s, &can.k, &g_name, tmp)?;
+                        let (u_up, up_ty) = load_resident_i8_matrix(g, &s, &can.k, &u_name, tmp)?;
+                        let (u_down, down_ty) = load_resident_i8_matrix(g, &s, &can.k, &d_name, tmp)?;
+                        let tracker = SlotTracker::new(c.n_experts, 0, TieredSlotPolicy::default());
+                        let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                        n_res_unified += 1;
+                        MoeExperts::ResidentUnified { layer: Box::new(um), gate_ty, up_ty, down_ty }
+                    } else {
+                        if !tiered_logged {
+                            tiered_logged = true;
+                            tracing::info!(
+                                first_layer = il,
+                                rem_tiered,
                                 n_slots,
                                 top_k = c.top_k,
-                                "Ling: tiered VRAM slots < top_k; single-token decode will split into multiple waves"
+                                slot_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                free_mib = format_args!("{:.1}", cur_free as f64 / (1u64 << 20) as f64),
+                                headroom_mib = format_args!("{:.1}", headroom as f64 / (1u64 << 20) as f64),
+                                "Ling: falling back to UnifiedMoeLayer::Tiered (pinned host RAM + bounded VRAM slots)"
+                            );
+                            if n_slots < c.top_k {
+                                tracing::warn!(
+                                    n_slots,
+                                    top_k = c.top_k,
+                                    "Ling: tiered VRAM slots < top_k; single-token decode will split into multiple waves"
+                                );
+                            }
+                        }
+                        let w4k_shared = w4k_arc.as_ref().context("missing W4MarlinKernels for tiered MoE")?;
+                        let (u_gate, gate_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &g_name, n_slots, tmp)?;
+                        let (u_up, up_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &u_name, n_slots, tmp)?;
+                        let (u_down, down_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &d_name, n_slots, tmp)?;
+                        let transfer_bytes =
+                            u_gate.host_transfer_bytes() + u_up.host_transfer_bytes() + u_down.host_transfer_bytes();
+                        if !native_logged && transfer_bytes < slot_bytes as usize {
+                            native_logged = true;
+                            tracing::info!(
+                                first_layer = il,
+                                native_mib = format_args!("{:.2}", transfer_bytes as f64 / (1u64 << 20) as f64),
+                                i8tc_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
+                                ratio = format_args!("{:.2}x", slot_bytes as f64 / transfer_bytes.max(1) as f64),
+                                "Ling: Wave 7F native-bytes PCIe H2D + on-GPU repack enabled"
                             );
                         }
-                    }
-                    let w4k_shared = w4k_arc.as_ref().context("missing W4MarlinKernels for tiered MoE")?;
-                    let (u_gate, gate_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &g_name, n_slots, tmp)?;
-                    let (u_up, up_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &u_name, n_slots, tmp)?;
-                    let (u_down, down_ty) = load_tiered_i8_matrix(g, &ctx, &s, w4k_shared, &d_name, n_slots, tmp)?;
-                    let transfer_bytes =
-                        u_gate.host_transfer_bytes() + u_up.host_transfer_bytes() + u_down.host_transfer_bytes();
-                    if !native_logged && transfer_bytes < slot_bytes as usize {
-                        native_logged = true;
-                        tracing::info!(
-                            first_layer = il,
-                            native_mib = format_args!("{:.2}", transfer_bytes as f64 / (1u64 << 20) as f64),
-                            i8tc_mib = format_args!("{:.2}", slot_bytes as f64 / (1u64 << 20) as f64),
-                            ratio = format_args!("{:.2}x", slot_bytes as f64 / transfer_bytes.max(1) as f64),
-                            "Ling: Wave 7F native-bytes PCIe H2D + on-GPU repack enabled"
-                        );
-                    }
-                    let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
-                    let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
-                    n_tiered += 1;
-                    MoeExperts::Tiered {
-                        layer: Box::new(std::cell::RefCell::new(um)),
-                        expert_blob_bytes: transfer_bytes,
-                        gate_ty,
-                        up_ty,
-                        down_ty,
+                        let tracker = SlotTracker::new(c.n_experts, n_slots, TieredSlotPolicy::default());
+                        let um = UnifiedMoeLayer::new(Some(u_gate), u_up, u_down, tracker);
+                        n_tiered += 1;
+                        MoeExperts::Tiered {
+                            layer: Box::new(std::cell::RefCell::new(um)),
+                            expert_blob_bytes: transfer_bytes,
+                            gate_ty,
+                            up_ty,
+                            down_ty,
+                        }
                     }
                 }
             } else {
@@ -2091,33 +2109,45 @@ impl LingBackend {
             .map(|l| matches!(&l.ffn, Ffn::Moe(w) if matches!(&w.experts, MoeExperts::Tiered { .. })))
             .collect();
         let last_active_eids = std::cell::RefCell::new(vec![Vec::new(); layers.len()]);
-        let (hybrid, bus_tuner) = if n_tiered > 0 {
+        let (hybrid, bus_tuner, hybrid_on) = if n_tiered > 0 {
             let link_gbs = probe_link_once(&ctx, &s);
-            let all_tiered_pinned = moe_hybrid_enabled()
-                && layers.iter().all(|l| match &l.ffn {
-                    Ffn::Moe(w) => match &w.experts {
-                        MoeExperts::Tiered { layer, .. } => !layer.borrow().is_nvme(),
-                        _ => true,
-                    },
-                    _ => true,
-                });
+            let mut slots_sum = 0usize;
+            let mut local_sum = 0usize;
+            let mut all_pinned = true;
+            for l in &layers {
+                if let Ffn::Moe(w) = &l.ffn {
+                    if let MoeExperts::Tiered { layer, .. } = &w.experts {
+                        let um = layer.borrow();
+                        all_pinned &= !um.is_nvme();
+                        slots_sum += um.tracker.n_slots();
+                        local_sum += cfg.n_experts;
+                    }
+                }
+            }
+            let avg_residency = if local_sum > 0 { slots_sum as f64 / local_sum as f64 } else { 1.0 };
+            let all_tiered_pinned = all_pinned && moe_hybrid_for_residency(avg_residency);
             let gpu_only = !all_tiered_pinned;
             let (fr_mg, decay) = dynamic_eviction_params(0.0, link_gbs);
             tracing::info!(
                 link_gbs = format_args!("{link_gbs:.2}"),
+                residency = format_args!("{:.2}", avg_residency),
                 dyn_margin = fr_mg,
                 dyn_decay = decay,
                 hybrid_enabled = all_tiered_pinned,
                 cpu_threads = if gpu_only { 0 } else { moe_cpu_threads() },
                 "Ling: probed PCIe H2D link for tiered MoE BusShareTuner"
             );
-            (HybridShareController::new(link_gbs, 1.0, gpu_only), BusShareTuner::new(all_tiered_pinned))
+            (
+                HybridShareController::new(link_gbs, 1.0, gpu_only),
+                BusShareTuner::new(all_tiered_pinned),
+                all_tiered_pinned,
+            )
         } else {
-            (HybridShareController::default(), BusShareTuner::new(false))
+            (HybridShareController::default(), BusShareTuner::new(false), false)
         };
         let scratch_arena = TieredScratchArena::new(&ctx, cfg.top_k.min(16));
         if n_tiered > 0 {
-            let cpu_x_bytes = if moe_hybrid_enabled() { max_rows * cfg.hidden * 4 } else { 0 };
+            let cpu_x_bytes = if hybrid_on { max_rows * cfg.hidden * 4 } else { 0 };
             sc.route_ov = Some(RouteOverlap::new(&s, max_rows * cfg.top_k, cfg.n_experts, cpu_x_bytes)?);
         }
         Ok(Self {
@@ -2972,10 +3002,12 @@ impl LingBackend {
             let (gpu_budget, should_obs) = bus_tuner.split(rows, total_misses, cpu_cap_misses);
             um.tracker.policy.gpu_only = gpu_budget >= total_misses;
             um.tracker.decay_step();
-            if let Some(hints) = um.prefetch_experts.clone() {
-                if !hints.is_empty() {
-                    let lead = um.prefetch_lead_ticks;
-                    um.tracker.protect_experts(&hints, lead);
+            {
+                let UnifiedMoeLayer { ref mut tracker, ref prefetch_experts, prefetch_lead_ticks, .. } = *um;
+                if let Some(hints) = prefetch_experts.as_deref() {
+                    if !hints.is_empty() {
+                        tracker.protect_experts(hints, prefetch_lead_ticks);
+                    }
                 }
             }
             let mut plan = um.tracker.plan_step_with_budget(&ordered_unique, Some(gpu_budget), scratch_cap);

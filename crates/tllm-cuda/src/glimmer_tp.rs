@@ -431,6 +431,44 @@ impl GlimMmvq {
         )
     }
 
+    /// Pure Split-KV calculation for `dflash_attn16_g4_hd128_f32` capped by effective KV length.
+    pub(crate) fn dflash_attn16_n_splits_for(num_sms: u32, blk: u32, n_kv_heads: u32, eff_kv: Option<u32>) -> u32 {
+        if blk == 0 || n_kv_heads == 0 {
+            return 1;
+        }
+        let q_tiles = if blk <= 16 { 1 } else { blk.div_ceil(8) };
+        let ctas = n_kv_heads * q_tiles;
+        let total_q = blk * n_kv_heads * 4;
+        let mut max_splits = (2 * num_sms).div_ceil(ctas.max(1)).clamp(1, 16);
+        while max_splits > 1 && (max_splits * total_q) as usize * Self::DF_ATTN_PART_STRIDE > Self::SK_PART_FLOATS {
+            max_splits -= 1;
+        }
+        match eff_kv {
+            Some(kv) => {
+                let cap = if kv <= 128 {
+                    1
+                } else if kv <= 256 {
+                    2
+                } else if kv <= 512 {
+                    4
+                } else if kv <= 1024 {
+                    8
+                } else {
+                    16
+                };
+                cap.min(max_splits)
+            }
+            None => max_splits,
+        }
+    }
+
+    /// Dynamic Split-KV count for `dflash_attn16_g4_hd128_f32` capped by effective KV length
+    /// (`eff_kv = kv_n.min(window)`), quantized to powers of two (`1, 2, 4, 8, 16`) so CUDA graph
+    /// capture needs at most 5 buckets and short context (`<= 128`) skips `dflash_attn16_reduce_f32`!
+    pub fn dflash_attn16_n_splits(&self, blk: u32, n_kv_heads: u32, eff_kv: Option<u32>) -> u32 {
+        Self::dflash_attn16_n_splits_for(self.num_sms, blk, n_kv_heads, eff_kv)
+    }
+
     /// Wave 11E: like [`Self::dflash_attn_opt`] with optional causal masking for draft tokens
     /// (bit 31 of `blk` passed to `dflash_attn16_g4_hd128_f32`).
     #[allow(clippy::too_many_arguments)]
@@ -448,6 +486,28 @@ impl GlimMmvq {
         scale: f32,
         causal: bool,
     ) -> Result<()> {
+        self.dflash_attn_opt_causal_kv(
+            stream, out, out_act, q, k_base_ptr, v_base_ptr, meta, blk, n_kv_heads, scale, causal, None,
+        )
+    }
+
+    /// Like [`Self::dflash_attn_opt_causal`] with dynamic `n_splits` capping by `eff_kv`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_opt_causal_kv(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: Option<&mut CudaSlice<f32>>,
+        out_act: Option<&mut CudaSlice<u8>>,
+        q: &CudaSlice<f32>,
+        k_base_ptr: &CudaSlice<u64>,
+        v_base_ptr: &CudaSlice<u64>,
+        meta: &CudaSlice<u32>,
+        blk: u32,
+        n_kv_heads: u32,
+        scale: f32,
+        causal: bool,
+        eff_kv: Option<u32>,
+    ) -> Result<()> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         if blk == 0 || n_kv_heads == 0 {
             return Ok(());
@@ -460,10 +520,7 @@ impl GlimMmvq {
             let q_tiles = if blk <= 16 { 1 } else { blk.div_ceil(8) };
             let ctas = n_kv_heads * q_tiles;
             let total_q = blk * n_kv_heads * 4;
-            let mut n_splits = (2 * self.num_sms).div_ceil(ctas.max(1)).clamp(1, 16);
-            while n_splits > 1 && (n_splits * total_q) as usize * Self::DF_ATTN_PART_STRIDE > Self::SK_PART_FLOATS {
-                n_splits -= 1;
-            }
+            let n_splits = self.dflash_attn16_n_splits(blk, n_kv_heads, eff_kv);
             let null_ptr: u64 = 0;
             let cfg = LaunchConfig { grid_dim: (ctas, n_splits, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             let mut out = out;
@@ -8048,5 +8105,21 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[test]
+    fn dflash_attn16_n_splits_caps_by_effective_kv() {
+        use super::GlimMmvq;
+        // RTX A5000 (64 SMs), 4 KV heads, blk=8: uncapped is 16 splits, capped dynamically by eff_kv.
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, None), 16);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(32)), 1);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(128)), 1);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(130)), 2);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(256)), 2);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(512)), 4);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(1024)), 8);
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(64, 8, 4, Some(2048)), 16);
+        // Respects hardware SM cap on smaller GPUs.
+        assert_eq!(GlimMmvq::dflash_attn16_n_splits_for(8, 8, 4, Some(2048)), 4);
     }
 }

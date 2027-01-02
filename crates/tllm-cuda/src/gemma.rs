@@ -34,7 +34,7 @@ const GRAPH_MAX_BT_STRIDE: usize = 8192; // 8192 * 16 = 131,072 tokens per seque
 pub struct GemmaConfig {
     pub hidden: usize,
     pub n_layers: usize,
-    pub n_ple: usize, // per-layer-input embedding dim (256)
+    pub n_ple: usize, // per-layer-input embedding dim (256 for E2B/E4B, 0 for 12B/27B/31B/26B-A4B)
     pub n_q_heads: usize,
     pub n_kv_heads: usize,
     pub head_dim_global: usize,
@@ -48,10 +48,16 @@ pub struct GemmaConfig {
     pub final_softcap: f32,
     pub own_kv_layers: usize, // layers [0, own_kv_layers) keep their own KV
     pub is_swa: Vec<bool>,    // per-layer: true = sliding, false = global
+    /// Routed MoE expert count (`0` for dense models; e.g. `128` for Gemma 4 26B-A4B).
+    pub n_experts: usize,
+    /// Top-k routed experts per token (`0` for dense models; e.g. `8` for Gemma 4 26B-A4B).
+    pub n_experts_used: usize,
+    /// Per-expert FFN intermediate dim (`0` for dense models).
+    pub expert_intermediate: usize,
 }
 
 impl GemmaConfig {
-    /// Read the E2B shape from the GGUF metadata (keys documented in docs/GEMMA4.md).
+    /// Read the Gemma 4 shape from GGUF metadata (supports E2B/E4B PLE, 12B/27B/31B dense, and 26B-A4B MoE).
     pub fn from_gguf(g: &Gguf) -> Result<GemmaConfig> {
         let u = |k: &str| g.arch_key(k).and_then(|v| v.as_u64());
         let f = |k: &str| g.arch_key(k).and_then(|v| v.as_f64());
@@ -61,10 +67,28 @@ impl GemmaConfig {
             _ => bail!("gemma4: missing sliding_window_pattern"),
         };
         let shared = u("attention.shared_kv_layers").unwrap_or(0) as usize;
+        let head_dim_global = u("attention.key_length").context("key_length")? as usize;
+        let head_dim_swa = u("attention.key_length_swa").map(|v| v as usize).unwrap_or(head_dim_global);
+        let n_experts = u("expert_count").unwrap_or(0) as usize;
+        let n_experts_used = u("expert_used_count").unwrap_or(0) as usize;
+        let expert_intermediate = g
+            .arch_key("expert_feed_forward_length")
+            .and_then(|v| match v {
+                tllm_gguf::Value::Array(a) => a.first().and_then(|x| x.as_u64()),
+                v => v.as_u64(),
+            })
+            .map(|v| v as usize)
+            .or_else(|| {
+                (n_experts > 0)
+                    .then(|| g.tensor("blk.0.ffn_down_exps.weight").ok().and_then(|t| t.dims.first().copied()))
+                    .flatten()
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(0);
         Ok(GemmaConfig {
             hidden: u("embedding_length").context("embedding_length")? as usize,
             n_layers,
-            n_ple: u("embedding_length_per_layer_input").unwrap_or(256) as usize,
+            n_ple: u("embedding_length_per_layer_input").unwrap_or(0) as usize,
             n_q_heads: u("attention.head_count").context("head_count")? as usize,
             n_kv_heads: g
                 .arch_key("attention.head_count_kv")
@@ -73,8 +97,8 @@ impl GemmaConfig {
                     v => v.as_u64(),
                 })
                 .unwrap_or(1) as usize,
-            head_dim_global: u("attention.key_length").context("key_length")? as usize,
-            head_dim_swa: u("attention.key_length_swa").context("key_length_swa")? as usize,
+            head_dim_global,
+            head_dim_swa,
             // Per-layer, from each ffn_up tensor (ne1 = n_out). E2B is MatFormer: 6144 for the
             // first 15 layers, 12288 after. The tensor shape is authoritative.
             intermediate: (0..n_layers)
@@ -96,6 +120,9 @@ impl GemmaConfig {
             final_softcap: f("final_logit_softcapping").unwrap_or(0.0) as f32,
             own_kv_layers: n_layers.saturating_sub(shared),
             is_swa,
+            n_experts,
+            n_experts_used,
+            expert_intermediate,
         })
     }
 
@@ -397,13 +424,90 @@ impl GemmaWeight {
 #[allow(clippy::large_enum_variant)]
 enum GemmaQkv {
     Fused(GemmaWeight),
-    Split { wq: GemmaWeight, wk: Option<GemmaWeight>, wv: Option<GemmaWeight> },
+    /// Fused `[q | k]` rows with optional separate `v` projection (`wv = None` means V shares K's
+    /// un-normed/un-RoPEd projection, as in Gemma 4 26B-A4B / 31B `use_alternative_attention`,
+    /// while `wv = Some(...)` fuses Q+K on mixed-quant `Q4_K_M` layers where V is `Q6_K`).
+    FusedQk {
+        wqk: GemmaWeight,
+        wv: Option<GemmaWeight>,
+    },
+    /// Separate projections (`wv = None` when `own_kv` means V shares K's projection).
+    Split {
+        wq: GemmaWeight,
+        wk: Option<GemmaWeight>,
+        wv: Option<GemmaWeight>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
 enum GemmaFfn {
     Fused(GemmaWeight),
     Split { gate: GemmaWeight, up: GemmaWeight },
+}
+
+/// Routed MoE branch for Gemma 4 MoE (`26B-A4B`), running in parallel with the dense shared FFN
+/// (`pre_ffw_norm_2` -> `UnifiedMoeLayer` -> `post_ffw_norm_2`, summed with `post_ffw_norm_1(dense)`).
+struct GemmaMoeLayer {
+    router: GemmaWeight,
+    /// `blk.{i}.ffn_gate_inp.scale` pre-scaled by `1 / sqrt(hidden)`.
+    router_scale_eff: CudaSlice<f32>,
+    pre_ffw_norm_2: CudaSlice<f32>,
+    post_ffw_norm_1: CudaSlice<f32>,
+    post_ffw_norm_2: CudaSlice<f32>,
+    /// Optional per-expert `blk.{i}.ffn_down_exps.scale` (`[n_experts]`).
+    down_exps_scale: Option<CudaSlice<f32>>,
+    down_exps_scale_host: Option<Vec<f32>>,
+    unified: std::cell::RefCell<crate::unified_moe::UnifiedMoeLayer>,
+    merged_gate_up: bool,
+    n_ff_exp: usize,
+}
+
+/// Persistent GPU scratch buffers for Gemma 4 MoE routing + `UnifiedMoeLayer` execution.
+struct GemmaMoeScratch {
+    max_rows: usize,
+    router_norm: CudaSlice<f32>,
+    router_logits: CudaSlice<f32>,
+    top_ids: CudaSlice<u32>,
+    top_weights: CudaSlice<f32>,
+    order: CudaSlice<u32>,
+    tiles: CudaSlice<u32>,
+    ntiles: CudaSlice<u32>,
+    moe_act_in: CudaSlice<u8>,
+    moe_mid: CudaSlice<f32>,
+    moe_up: CudaSlice<f32>,
+    moe_act_mid: CudaSlice<u8>,
+    moe_out: CudaSlice<f32>,
+}
+
+impl GemmaMoeScratch {
+    fn allocate(
+        s: &Arc<CudaStream>,
+        max_rows: usize,
+        hidden: usize,
+        n_experts: usize,
+        top_k: usize,
+        n_ff_exp: usize,
+        has_split_gate_up: bool,
+    ) -> Result<Self> {
+        let mr = max_rows.max(1);
+        let n_pairs = (mr * top_k).max(1);
+        let max_tiles_cap = (n_pairs + n_experts).max(16);
+        Ok(Self {
+            max_rows: mr,
+            router_norm: s.alloc_zeros::<f32>(mr * hidden)?,
+            router_logits: s.alloc_zeros::<f32>(mr * n_experts.max(1))?,
+            top_ids: s.alloc_zeros::<u32>(n_pairs)?,
+            top_weights: s.alloc_zeros::<f32>(n_pairs)?,
+            order: s.alloc_zeros::<u32>(n_pairs)?,
+            tiles: s.alloc_zeros::<u32>(max_tiles_cap * 3)?,
+            ntiles: s.alloc_zeros::<u32>(1)?,
+            moe_act_in: s.alloc_zeros::<u8>(mr * hidden.div_ceil(32).max(1) * 40)?,
+            moe_mid: s.alloc_zeros::<f32>(n_pairs * (2 * n_ff_exp).max(1))?,
+            moe_up: s.alloc_zeros::<f32>(if has_split_gate_up { n_pairs * n_ff_exp.max(1) } else { 1 })?,
+            moe_act_mid: s.alloc_zeros::<u8>(n_pairs * n_ff_exp.div_ceil(32).max(1) * 40)?,
+            moe_out: s.alloc_zeros::<f32>(mr * hidden)?,
+        })
+    }
 }
 
 struct LayerWeights {
@@ -419,11 +523,12 @@ struct LayerWeights {
     ffn: GemmaFfn,
     ffn_down: GemmaWeight,
     post_ffw_norm: CudaSlice<f32>,
-    ple_inp_gate: GemmaWeight,
-    ple_proj: GemmaWeight,
+    moe: Option<GemmaMoeLayer>,
+    ple_inp_gate: Option<GemmaWeight>,
+    ple_proj: Option<GemmaWeight>,
     ple_inp_gate_f32: Option<CudaSlice<f32>>,
     ple_proj_f32: Option<CudaSlice<f32>>,
-    ple_post_norm: CudaSlice<f32>,
+    ple_post_norm: Option<CudaSlice<f32>>,
     out_scale: f32,
 }
 
@@ -432,11 +537,14 @@ impl LayerWeights {
     fn qkv_uses_act_q8_m(&self, own_kv: bool, m: u32) -> bool {
         match &self.qkv {
             GemmaQkv::Fused(wqkv) => wqkv.uses_act_q8_m(m),
+            GemmaQkv::FusedQk { wqk, wv } => {
+                wqk.uses_act_q8_m(m) && (!own_kv || wv.as_ref().is_none_or(|w| w.uses_act_q8_m(m)))
+            }
             GemmaQkv::Split { wq, wk, wv } => {
                 wq.uses_act_q8_m(m)
                     && (!own_kv
                         || (wk.as_ref().is_some_and(|w| w.uses_act_q8_m(m))
-                            && wv.as_ref().is_some_and(|w| w.uses_act_q8_m(m))))
+                            && wv.as_ref().is_none_or(|w| w.uses_act_q8_m(m))))
             }
         }
     }
@@ -450,11 +558,14 @@ impl LayerWeights {
     fn qkv_repacked(&self, own_kv: bool) -> bool {
         match &self.qkv {
             GemmaQkv::Fused(wqkv) => wqkv.as_repacked().is_some(),
+            GemmaQkv::FusedQk { wqk, wv } => {
+                wqk.as_repacked().is_some() && (!own_kv || wv.as_ref().is_none_or(|w| w.as_repacked().is_some()))
+            }
             GemmaQkv::Split { wq, wk, wv } => {
                 wq.as_repacked().is_some()
                     && (!own_kv
                         || (wk.as_ref().is_some_and(|w| w.as_repacked().is_some())
-                            && wv.as_ref().is_some_and(|w| w.as_repacked().is_some())))
+                            && wv.as_ref().is_none_or(|w| w.as_repacked().is_some())))
             }
         }
     }
@@ -489,16 +600,32 @@ impl LayerWeights {
     ) -> Result<()> {
         let q_dim = (self.n_q_heads * hd) as u32;
         let kv_dim = (self.n_kv_heads * hd) as u32;
+        let kv_len = (m as usize) * (kv_dim as usize);
         match &self.qkv {
             GemmaQkv::Fused(wqkv) => {
                 wqkv.matmul(k, gk, qkv_tmp, normed, act_h, m)?;
                 k.split3_rows(q, kbuf, vbuf, qkv_tmp, m, q_dim, kv_dim, kv_dim)?;
             }
+            GemmaQkv::FusedQk { wqk, wv } => {
+                wqk.matmul(k, gk, qkv_tmp, normed, act_h, m)?;
+                k.split2_rows(q, kbuf, qkv_tmp, m, q_dim, kv_dim)?;
+                if own_kv {
+                    if let Some(wv) = wv {
+                        wv.matmul(k, gk, vbuf, normed, act_h, m)?;
+                    } else if kv_len > 0 {
+                        k.stream().memcpy_dtod(&kbuf.slice(0..kv_len), &mut vbuf.slice_mut(0..kv_len))?;
+                    }
+                }
+            }
             GemmaQkv::Split { wq, wk, wv } => {
                 wq.matmul(k, gk, q, normed, act_h, m)?;
                 if own_kv {
                     wk.as_ref().unwrap().matmul(k, gk, kbuf, normed, act_h, m)?;
-                    wv.as_ref().unwrap().matmul(k, gk, vbuf, normed, act_h, m)?;
+                    if let Some(wv) = wv {
+                        wv.matmul(k, gk, vbuf, normed, act_h, m)?;
+                    } else if kv_len > 0 {
+                        k.stream().memcpy_dtod(&kbuf.slice(0..kv_len), &mut vbuf.slice_mut(0..kv_len))?;
+                    }
                 }
             }
         }
@@ -519,13 +646,26 @@ impl LayerWeights {
         gate: &mut CudaSlice<f32>,
         gate_up_tmp: &mut CudaSlice<f32>,
         down: &mut CudaSlice<f32>,
-        gated_out: Option<&mut CudaSlice<u8>>,
+        mut gated_out: Option<&mut CudaSlice<u8>>,
     ) -> Result<()> {
         let iu = inter as u32;
         let i_n = m * iu;
         let act_in = has_norm_act.then_some(&*x_act);
         match &self.ffn {
             GemmaFfn::Fused(w_gu) => {
+                // Wave 12A m=1 decode (RepackedQ8 path): fused gate_up GEMV + GeGLU + ActQ8 in one launch!
+                if let (GemmaWeight::Repacked(rp), Some(g), Some(a_in), Some(out)) =
+                    (w_gu, gk, act_in, gated_out.as_deref_mut())
+                {
+                    if m == 1
+                        && inter.is_multiple_of(32)
+                        && self.ffn_down.uses_act_q8_m(1)
+                        && g.has_gemv_gated_m1()
+                        && g.gemv_repacked_gated_m1(out, rp, a_in)?
+                    {
+                        return self.ffn_down.matmul(k, gk, down, gate, Some(&*out), 1);
+                    }
+                }
                 // Prefill (raw Q8_0 path): GEMM + GeGLU + ActQ8 in one launch.
                 if let (GemmaWeight::Raw(w_raw), Some(g), Some(a_in), Some(out)) = (w_gu, gk, act_in, gated_out) {
                     if !is_canon_repacked(w_raw)
@@ -759,12 +899,15 @@ struct GemmaDecodeWorkspace {
     o: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     gate_up: CudaSlice<f32>,
+    /// Separate `m = 1` ActQ8 output buffer for fused `gemma_gemv_repacked_gated_m1` (avoids aliasing `x_act`).
+    ffn_act: CudaSlice<u8>,
     down: CudaSlice<f32>,
     pe: CudaSlice<f32>,
     pe_proj: CudaSlice<f32>,
     ple_proj_full: CudaSlice<f32>,
     ple_tok_full: CudaSlice<f32>,
     ple_layers: Vec<CudaSlice<f32>>,
+    moe_scratch: Option<GemmaMoeScratch>,
     logits_1: CudaSlice<f32>,
     logits_batch: CudaSlice<f32>,
     argmax_ids: CudaSlice<u32>,
@@ -826,14 +969,30 @@ impl GemmaDecodeWorkspace {
         imax: usize,
         max_act_dim: usize,
         has_ple_embd_gpu: bool,
+        has_split_moe_gu: bool,
     ) -> Result<Self> {
         let b = MAX_DECODE_BATCH;
         let h = cfg.hidden;
         let np = cfg.n_ple;
         let nl = cfg.n_layers;
+        let ple_dim = if np == 0 { 1 } else { b * np };
+        let ple_full = if np == 0 { 1 } else { b * nl * np };
         let half_g = (cfg.head_dim_global / 2).max(1);
         let half_s = (cfg.head_dim_swa / 2).max(1);
         let max_half = half_g.max(half_s);
+        let moe_scratch = if cfg.n_experts > 0 && cfg.n_experts_used > 0 && cfg.expert_intermediate > 0 {
+            Some(GemmaMoeScratch::allocate(
+                s,
+                b,
+                h,
+                cfg.n_experts,
+                cfg.n_experts_used,
+                cfg.expert_intermediate,
+                has_split_moe_gu,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             ids: s.alloc_zeros::<u32>(b)?,
             cos_g: s.alloc_zeros::<f32>(b * half_g)?,
@@ -856,16 +1015,18 @@ impl GemmaDecodeWorkspace {
             o: s.alloc_zeros::<f32>(b * h)?,
             gate: s.alloc_zeros::<f32>(b * imax)?,
             gate_up: s.alloc_zeros::<f32>(b * 2 * imax)?,
+            ffn_act: s.alloc_zeros::<u8>(imax.div_ceil(32).max(1) * 40)?,
             down: s.alloc_zeros::<f32>(b * h)?,
-            pe: s.alloc_zeros::<f32>(b * np)?,
+            pe: s.alloc_zeros::<f32>(ple_dim)?,
             pe_proj: s.alloc_zeros::<f32>(b * h)?,
-            ple_proj_full: s.alloc_zeros::<f32>(b * nl * np)?,
-            ple_tok_full: s.alloc_zeros::<f32>(b * nl * np)?,
-            ple_layers: if has_ple_embd_gpu {
+            ple_proj_full: s.alloc_zeros::<f32>(ple_full)?,
+            ple_tok_full: s.alloc_zeros::<f32>(ple_full)?,
+            ple_layers: if np == 0 || has_ple_embd_gpu {
                 Vec::new()
             } else {
                 (0..nl).map(|_| Ok(s.alloc_zeros::<f32>(b * np)?)).collect::<Result<Vec<_>>>()?
             },
+            moe_scratch,
             logits_1: s.alloc_zeros::<f32>(cfg.vocab)?,
             logits_batch: s.alloc_zeros::<f32>(b * cfg.vocab)?,
             argmax_ids: s.alloc_zeros::<u32>(b)?,
@@ -907,15 +1068,18 @@ pub struct GemmaBackend {
     output_norm: CudaSlice<f32>,
     token_embd_gpu: QuantWeight, // [vocab, hidden] for GPU gather & tied/untied LM head
     output_gpu: Option<QuantWeight>,
-    ple_proj_w_gpu: GemmaWeight, // per_layer_model_proj, uploaded once (repacked when Q8_0)
+    ple_proj_w_gpu: Option<GemmaWeight>, // per_layer_model_proj, uploaded once when n_ple > 0
     ple_token_embd_gpu: Option<QuantWeight>, // per_layer_token_embd on GPU for zero-stall gather
-    pn_gpu: CudaSlice<f32>,      // per_layer_proj_norm / √2 on GPU
-    ones_hd: CudaSlice<f32>,     // [1.0; hd_max] on GPU
-    rope_freqs: Option<Vec<f32>>, // cached global proportional-RoPE factors
-    inv_freqs_global: Vec<f64>,  // precomputed global NEOX RoPE inverse frequencies
-    inv_freqs_swa: Vec<f64>,     // precomputed SWA NEOX RoPE inverse frequencies
-    skip_greedy_softcap: bool,   // skip monotonic softcap before greedy argmax
+    pn_gpu: Option<CudaSlice<f32>>,      // per_layer_proj_norm / √2 on GPU when n_ple > 0
+    ones_hd: CudaSlice<f32>,             // [1.0; hd_max] on GPU
+    rope_freqs: Option<Vec<f32>>,        // cached global proportional-RoPE factors
+    inv_freqs_global: Vec<f64>,          // precomputed global NEOX RoPE inverse frequencies
+    inv_freqs_swa: Vec<f64>,             // precomputed SWA NEOX RoPE inverse frequencies
+    skip_greedy_softcap: bool,           // skip monotonic softcap before greedy argmax
     no_ple: bool,
+    has_moe: bool,
+    has_tiered_moe: bool,
+    i8moe: Option<Arc<crate::w4_marlin::I8MoeKernels>>,
     max_q_dim: usize,
     max_kv_dim: usize,
     max_act_dim: usize,
@@ -1011,9 +1175,45 @@ fn qkv_fused_decode(
             let st = q_dim + 2 * kv_dim;
             (base, base + (q_dim * 4) as u64, base + ((q_dim + kv_dim) * 4) as u64, st, st)
         }
-        GemmaQkv::Split { .. } => {
-            lw.project_qkv(k, gk, normed, act_h, m, hd, own_kv, q, kbuf, vbuf, qkv_tmp)?;
-            (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, vbuf), q_dim, kv_dim)
+        GemmaQkv::FusedQk { wqk, wv } => {
+            wqk.matmul(k, gk, qkv_tmp, normed, act_h, m)?;
+            match wv {
+                None => {
+                    // Shared K/V projection (`use_alternative_attention`): V reads un-normed K directly!
+                    let base = dev_addr(s, qkv_tmp);
+                    let st = q_dim + kv_dim;
+                    (base, base + (q_dim * 4) as u64, base + (q_dim * 4) as u64, st, st)
+                }
+                Some(wv_w) if m == 1 => {
+                    // At m == 1, token offset t == 0 so `stride_kv` is multiplied by 0: zero split copy!
+                    if own_kv {
+                        wv_w.matmul(k, gk, vbuf, normed, act_h, 1)?;
+                    }
+                    let base = dev_addr(s, qkv_tmp);
+                    (base, base + (q_dim * 4) as u64, dev_addr(s, vbuf), q_dim + kv_dim, kv_dim)
+                }
+                Some(wv_w) => {
+                    k.split2_rows(q, kbuf, qkv_tmp, m, q_dim as u32, kv_dim as u32)?;
+                    if own_kv {
+                        wv_w.matmul(k, gk, vbuf, normed, act_h, m)?;
+                    }
+                    (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, vbuf), q_dim, kv_dim)
+                }
+            }
+        }
+        GemmaQkv::Split { wq, wk, wv } => {
+            wq.matmul(k, gk, q, normed, act_h, m)?;
+            if own_kv {
+                wk.as_ref().unwrap().matmul(k, gk, kbuf, normed, act_h, m)?;
+                if let Some(wv_w) = wv {
+                    wv_w.matmul(k, gk, vbuf, normed, act_h, m)?;
+                    (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, vbuf), q_dim, kv_dim)
+                } else {
+                    (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, kbuf), q_dim, kv_dim)
+                }
+            } else {
+                (dev_addr(s, q), dev_addr(s, kbuf), dev_addr(s, vbuf), q_dim, kv_dim)
+            }
         }
     };
     let (kp, vp) = if own_kv { (dev_addr(s, &kv_pool.k_pools[il]), dev_addr(s, &kv_pool.v_pools[il])) } else { (0, 0) };
@@ -1215,6 +1415,274 @@ thread_local! {
         std::cell::RefCell::new(SecProf::labeled("gemma-prefill-prof tokens", 8));
 }
 
+/// Load one 3-D expert weight tensor `[n_in, n_out, n_experts]` into a GPU-resident
+/// [`crate::unified_moe::UnifiedI8Matrix`], repacking expert-by-expert via `tmp`.
+fn load_gemma_resident_i8_matrix(
+    g: &Gguf,
+    s: &Arc<CudaStream>,
+    w4k: &crate::w4_marlin::W4MarlinKernels,
+    name: &str,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<crate::unified_moe::UnifiedI8Matrix> {
+    let t = g.tensor(name)?;
+    anyhow::ensure!(t.dims.len() == 3, "{name}: expected 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    anyhow::ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    let mut kind = crate::w4_marlin::I8tcKind::Q8_0;
+    let mut weights = Vec::with_capacity(n_exp);
+    let mut global_indices = Vec::with_capacity(n_exp);
+    for e in 0..n_exp {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        kind = w.kind;
+        weights.push(w);
+        global_indices.push(e);
+    }
+    s.synchronize()?;
+    crate::unified_moe::UnifiedI8Matrix::from_resident(s, kind, n_in, n_out, n_exp, weights, &global_indices)
+}
+
+/// Load one 3-D expert weight tensor `[n_in, n_out, n_experts]` into a tiered
+/// [`crate::unified_moe::UnifiedI8Matrix`] backed by pinned host RAM + `n_slots` VRAM slots.
+fn load_gemma_tiered_i8_matrix(
+    g: &Gguf,
+    ctx: &Arc<CudaContext>,
+    s: &Arc<CudaStream>,
+    w4k: &Arc<crate::w4_marlin::W4MarlinKernels>,
+    name: &str,
+    n_slots: usize,
+    tmp: &mut CudaSlice<u8>,
+) -> Result<crate::unified_moe::UnifiedI8Matrix> {
+    let t = g.tensor(name)?;
+    anyhow::ensure!(t.dims.len() == 3, "{name}: expected 3-D expert tensor, got {:?}", t.dims);
+    let (n_in, n_out, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+    let per = t.ty.bytes_for((n_in * n_out) as u64);
+    let raw = g.tensor_bytes(t)?;
+    anyhow::ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
+    let (kind, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
+    if matches!(
+        t.ty,
+        GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::Q2K
+            | GgmlType::Q4K
+    ) && per <= b0 + b1 + b2
+    {
+        let mut raw_host = crate::unified_moe::PinnedPlane::zeros(n_exp * per);
+        raw_host.slice_mut(0, n_exp * per).copy_from_slice(&raw[..n_exp * per]);
+        let h2d = ctx.new_stream()?;
+        return crate::unified_moe::UnifiedI8Matrix::from_tiered_native_pinned_sharded(
+            s,
+            h2d,
+            Arc::clone(w4k),
+            t.ty,
+            n_in,
+            n_out,
+            n_exp,
+            0,
+            n_exp,
+            n_slots,
+            raw_host,
+        );
+    }
+    let mut hp0 = crate::unified_moe::PinnedPlane::zeros(n_exp * b0);
+    let mut hp1 = crate::unified_moe::PinnedPlane::zeros(n_exp * b1);
+    let mut hp2 = (b2 > 0).then(|| crate::unified_moe::PinnedPlane::zeros(n_exp * b2));
+    for e in 0..n_exp {
+        s.memcpy_htod(&raw[e * per..(e + 1) * per], &mut tmp.slice_mut(0..per))?;
+        let w = w4k.repack_i8tc(s, tmp, t.ty, n_in, n_out)?;
+        if b0 > 0 {
+            s.memcpy_dtoh(&w.p0.slice(0..b0), hp0.slice_mut(e * b0, b0))?;
+        }
+        if b1 > 0 {
+            s.memcpy_dtoh(&w.p1.slice(0..b1), hp1.slice_mut(e * b1, b1))?;
+        }
+        if let (Some(p2_dev), Some(p2_host)) = (w.p2.as_ref(), hp2.as_mut()) {
+            if b2 > 0 {
+                s.memcpy_dtoh(&p2_dev.slice(0..b2), p2_host.slice_mut(e * b2, b2))?;
+            }
+        }
+    }
+    s.synchronize()?;
+    crate::unified_moe::UnifiedI8Matrix::from_tiered_pinned_sharded(
+        ctx, s, kind, n_in, n_out, n_exp, 0, n_exp, n_slots, hp0, hp1, hp2, b0, b1, b2,
+    )
+}
+
+/// Execute the Gemma 4 MoE parallel branch (`gemma4.cpp` lines 318-378) and combine it into
+/// `dense_out` (which already holds the un-normed dense FFN output):
+///   `dense_out = rms_norm(dense_out, post_ffw_norm_1) + rms_norm(routed_moe(attn_out), post_ffw_norm_2)`
+/// Caller then applies the outer `post_ffw_norm` + residual add `x += ...` identically to dense layers.
+#[allow(clippy::too_many_arguments)]
+fn run_gemma_moe_ffn(
+    s: &Arc<CudaStream>,
+    k: &Kernels,
+    gk: Option<&gk::GemmaK>,
+    i8moe: Option<&crate::w4_marlin::I8MoeKernels>,
+    moe: &GemmaMoeLayer,
+    msc: &mut GemmaMoeScratch,
+    attn_out: &CudaSlice<f32>,
+    dense_out: &mut CudaSlice<f32>,
+    m: u32,
+    h: usize,
+    n_experts: usize,
+    top_k: usize,
+    eps: f32,
+) -> Result<()> {
+    let i8m = i8moe.context("Gemma 4 MoE requires I8MoeKernels (sm_80+)")?;
+    let rows = m as usize;
+    let hu = h as u32;
+    let n_pairs = rows * top_k;
+    if rows > msc.max_rows {
+        *msc = GemmaMoeScratch::allocate(s, rows, h, n_experts, top_k, moe.n_ff_exp, !moe.merged_gate_up)?;
+    }
+
+    // 1. Dense (shared) FFN branch post-norm (`post_ffw_norm_1`).
+    k.rms_norm_inplace(dense_out, &moe.post_ffw_norm_1, eps, m, hu)?;
+
+    // 2. Router operates on `attn_out`: `logits = ffn_gate_inp @ (rms_norm(attn_out) / sqrt(H) * ffn_gate_inp.scale)`.
+    if moe.router.uses_act_q8_m(m) && h.is_multiple_of(32) {
+        k.rms_norm_quantize_q8(&mut msc.moe_act_in, None, attn_out, &moe.router_scale_eff, eps, m, hu)?;
+        moe.router.matmul(k, gk, &mut msc.router_logits, &msc.router_norm, Some(&msc.moe_act_in), m)?;
+    } else {
+        k.rms_norm(&mut msc.router_norm, attn_out, &moe.router_scale_eff, eps, m, hu)?;
+        moe.router.matmul(k, gk, &mut msc.router_logits, &msc.router_norm, None, m)?;
+    }
+    k.moe_route_topk(
+        &mut msc.top_ids,
+        &mut msc.top_weights,
+        &msc.router_logits,
+        None,
+        m,
+        n_experts as u32,
+        top_k as u32,
+        false, // Gemma 4 uses SOFTMAX gating
+        true,  // normalized top-k weights
+        false,
+        1.0,
+    )?;
+
+    // Fold per-expert `ffn_down_exps.scale` into `top_weights` (linearly equivalent to scaling down output!).
+    if let Some(ds) = moe.down_exps_scale.as_ref() {
+        if let Some(g) = gk.filter(|g| g.has_moe_scale_weights()) {
+            g.moe_scale_weights(&mut msc.top_weights, &msc.top_ids, ds, n_pairs as u32, n_experts as u32)?;
+        } else if let Some(ds_h) = moe.down_exps_scale_host.as_deref() {
+            let ids_h = s.clone_dtoh(&msc.top_ids.slice(0..n_pairs))?;
+            let mut wts_h = s.clone_dtoh(&msc.top_weights.slice(0..n_pairs))?;
+            for (w, &eid) in wts_h.iter_mut().zip(ids_h.iter()) {
+                if let Some(&sc) = ds_h.get(eid as usize) {
+                    *w *= sc;
+                }
+            }
+            s.memcpy_htod(&wts_h, &mut msc.top_weights.slice_mut(0..n_pairs))?;
+        }
+    }
+
+    // 3. Routed expert FFN input: `pre_ffw_norm_2(attn_out)` quantized to ActQ8.
+    k.rms_norm_quantize_q8(&mut msc.moe_act_in, None, attn_out, &moe.pre_ffw_norm_2, eps, m, hu)?;
+    s.memset_zeros(&mut msc.moe_out.slice_mut(0..rows * h))?;
+
+    let mut um = moe.unified.borrow_mut();
+    let active_eids: Vec<usize> = if um.is_resident() {
+        Vec::new()
+    } else {
+        s.clone_dtoh(&msc.top_ids.slice(0..n_pairs))?.into_iter().map(|e| e as usize).collect()
+    };
+    let n_ff = moe.n_ff_exp;
+    let merged = moe.merged_gate_up;
+    um.run_waves(s, &active_eids, &[], |um_ref, _plan| {
+        let max_tiles = if rows == 1 {
+            0
+        } else {
+            i8m.sort_pairs(s, &mut msc.order, &mut msc.tiles, &mut msc.ntiles, &msc.top_ids, n_experts, n_pairs)?
+        };
+        if merged {
+            um_ref.up.launch(
+                i8m,
+                s,
+                rows,
+                &mut msc.moe_mid,
+                &msc.moe_act_in,
+                &msc.top_ids,
+                &msc.tiles,
+                &msc.ntiles,
+                &msc.order,
+                None,
+                top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            k.gated_mlp_split_quant_q8(&mut msc.moe_act_mid, None, &msc.moe_mid, n_pairs as u32, n_ff as u32, 1, 0.0)?;
+        } else {
+            let gate = um_ref.gate.as_ref().context("Gemma 4 split MoE missing gate matrix")?;
+            gate.launch(
+                i8m,
+                s,
+                rows,
+                &mut msc.moe_mid,
+                &msc.moe_act_in,
+                &msc.top_ids,
+                &msc.tiles,
+                &msc.ntiles,
+                &msc.order,
+                None,
+                top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            um_ref.up.launch(
+                i8m,
+                s,
+                rows,
+                &mut msc.moe_up,
+                &msc.moe_act_in,
+                &msc.top_ids,
+                &msc.tiles,
+                &msc.ntiles,
+                &msc.order,
+                None,
+                top_k,
+                max_tiles,
+                false,
+                false,
+            )?;
+            let tot = (n_pairs * n_ff) as u32;
+            k.gelu_tanh_inplace(&mut msc.moe_mid, tot)?;
+            k.mul_assign(&mut msc.moe_mid, &msc.moe_up, tot)?;
+            k.quantize_act_q8(&mut msc.moe_act_mid, &msc.moe_mid, (n_pairs * (n_ff / 32)) as u32)?;
+        }
+        um_ref.down.launch(
+            i8m,
+            s,
+            rows,
+            &mut msc.moe_out,
+            &msc.moe_act_mid,
+            &msc.top_ids,
+            &msc.tiles,
+            &msc.ntiles,
+            &msc.order,
+            Some(&msc.top_weights),
+            top_k,
+            max_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    })?;
+
+    // 4. Routed MoE branch post-norm (`post_ffw_norm_2`) + sum with dense branch.
+    k.rms_norm_inplace(&mut msc.moe_out, &moe.post_ffw_norm_2, eps, m, hu)?;
+    k.add_assign(dense_out, &msc.moe_out, m * hu)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ple_layer_impl(
     k: &Kernels,
@@ -1233,6 +1701,11 @@ fn run_ple_layer_impl(
     defer_add: bool,
     skip_post_norm: bool,
 ) -> Result<()> {
+    let (Some(ple_inp_gate), Some(ple_proj), Some(ple_post_norm)) =
+        (lw.ple_inp_gate.as_ref(), lw.ple_proj.as_ref(), lw.ple_post_norm.as_ref())
+    else {
+        return Ok(());
+    };
     let hu = h as u32;
     let npu = n_ple as u32;
     if m == 1 {
@@ -1240,24 +1713,40 @@ fn run_ple_layer_impl(
             k.ple_gate(pe, ig_f, x, ple_tok, hu, npu)?;
             k.gemv_f32(pe_proj, pr_f, pe, npu, hu)?;
             if !defer_add {
-                k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+                k.rms_norm_add(x, pe_proj, ple_post_norm, eps, hu)?;
             }
             return Ok(());
         }
-        if let Some(act) = x_act.as_deref_mut() {
-            if lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
+        // Wave 12A fast path: 128-CTA fused `ple_gate_mul_m1` + SMEM-quantizing 2-row/warp `ple_proj_m1`!
+        if let (Some(ig_rp), Some(pr_rp), Some(g), Some(act)) =
+            (ple_inp_gate.as_repacked(), ple_proj.as_repacked(), gk, x_act.as_deref_mut())
+        {
+            if h.is_multiple_of(32) && n_ple.is_multiple_of(32) && n_ple <= 1024 && g.has_ple_m1() {
                 if !x_pre_quant {
                     k.quantize_act_q8(act, x, (h / 32) as u32)?;
                 }
-                lw.ple_inp_gate.matmul(k, gk, pe, x, Some(act), 1)?;
+                g.ple_gate_mul_m1(pe, ig_rp, act, ple_tok)?;
+                g.ple_proj_m1(pe_proj, pr_rp, pe)?;
+                if !defer_add {
+                    k.rms_norm_add(x, pe_proj, ple_post_norm, eps, hu)?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(act) = x_act.as_deref_mut() {
+            if ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
+                if !x_pre_quant {
+                    k.quantize_act_q8(act, x, (h / 32) as u32)?;
+                }
+                ple_inp_gate.matmul(k, gk, pe, x, Some(act), 1)?;
             } else {
-                lw.ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
+                ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
             }
         } else {
-            lw.ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
+            ple_inp_gate.matmul(k, gk, pe, x, None, 1)?;
         }
         if let Some(act) = x_act {
-            if lw.ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
+            if ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
                 if let Some(g) = gk.filter(|g| g.gelu_mul_quant_q8_ok()) {
                     g.gelu_mul_quant_q8(act, pe, ple_tok, (n_ple / 32) as u32)?;
                 } else {
@@ -1265,37 +1754,37 @@ fn run_ple_layer_impl(
                     k.mul_assign(pe, ple_tok, npu)?;
                     k.quantize_act_q8(act, pe, (n_ple / 32) as u32)?;
                 }
-                lw.ple_proj.matmul(k, gk, pe_proj, pe, Some(act), 1)?;
+                ple_proj.matmul(k, gk, pe_proj, pe, Some(act), 1)?;
             } else {
                 k.gelu_tanh_inplace(pe, npu)?;
                 k.mul_assign(pe, ple_tok, npu)?;
-                lw.ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
+                ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
             }
         } else {
             k.gelu_tanh_inplace(pe, npu)?;
             k.mul_assign(pe, ple_tok, npu)?;
-            lw.ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
+            ple_proj.matmul(k, gk, pe_proj, pe, None, 1)?;
         }
         if !defer_add {
-            k.rms_norm_add(x, pe_proj, &lw.ple_post_norm, eps, hu)?;
+            k.rms_norm_add(x, pe_proj, ple_post_norm, eps, hu)?;
         }
         return Ok(());
     }
     let t_n = m as usize;
     if let Some(act) = x_act.as_deref_mut() {
-        if lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
+        if ple_inp_gate.uses_dp4a() && h.is_multiple_of(32) {
             if !x_pre_quant {
                 k.quantize_act_q8(act, x, m * (hu / 32))?;
             }
-            lw.ple_inp_gate.matmul(k, gk, pe, x, Some(&*act), m)?;
+            ple_inp_gate.matmul(k, gk, pe, x, Some(&*act), m)?;
         } else {
-            lw.ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
+            ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
         }
     } else {
-        lw.ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
+        ple_inp_gate.matmul(k, gk, pe, x, None, m)?;
     }
     if let Some(act) = x_act {
-        if lw.ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
+        if ple_proj.uses_dp4a() && n_ple.is_multiple_of(32) {
             if let Some(g) = gk.filter(|g| g.gelu_mul_quant_q8_ok()) {
                 g.gelu_mul_quant_q8(act, pe, ple_tok, m * (npu / 32))?;
             } else {
@@ -1303,19 +1792,19 @@ fn run_ple_layer_impl(
                 k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
                 k.quantize_act_q8(act, pe, m * (npu / 32))?;
             }
-            lw.ple_proj.matmul(k, gk, pe_proj, pe, Some(&*act), m)?;
+            ple_proj.matmul(k, gk, pe_proj, pe, Some(&*act), m)?;
         } else {
             k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
             k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
-            lw.ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
+            ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
         }
     } else {
         k.gelu_tanh_inplace(pe, (t_n * n_ple) as u32)?;
         k.mul_assign(pe, ple_tok, (t_n * n_ple) as u32)?;
-        lw.ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
+        ple_proj.matmul(k, gk, pe_proj, pe, None, m)?;
     }
     if !skip_post_norm {
-        k.rms_norm_inplace(pe_proj, &lw.ple_post_norm, eps, m, hu)?;
+        k.rms_norm_inplace(pe_proj, ple_post_norm, eps, m, hu)?;
     }
     if !defer_add {
         k.add_assign(x, pe_proj, (t_n * h) as u32)?;
@@ -1453,8 +1942,8 @@ fn run_ple_layer_repacked_from_src(
     let len = (m as usize) * n_ple;
     let hu = h as u32;
     let npu = n_ple as u32;
-    let ig_rp = lw.ple_inp_gate.as_repacked().context("ple_inp_gate not repacked")?;
-    let pr_rp = lw.ple_proj.as_repacked().context("ple_proj not repacked")?;
+    let ig_rp = lw.ple_inp_gate.as_ref().and_then(GemmaWeight::as_repacked).context("ple_inp_gate not repacked")?;
+    let pr_rp = lw.ple_proj.as_ref().and_then(GemmaWeight::as_repacked).context("ple_proj not repacked")?;
     g.mm_repacked(pe, ig_rp, a_qs, a_scales, m)?;
     match ple_src {
         PleSource::Proj => with_device_subslice(s, ple_proj_full, il * n_ple, n_ple, |ple_tok| {
@@ -1467,7 +1956,7 @@ fn run_ple_layer_repacked_from_src(
     }
     g.mm_repacked(pe_proj, pr_rp, a_qs, a_scales, m)?;
     if !skip_post_norm {
-        k.rms_norm_inplace(pe_proj, &lw.ple_post_norm, eps, m, hu)?;
+        k.rms_norm_inplace(pe_proj, lw.ple_post_norm.as_ref().context("ple_post_norm missing")?, eps, m, hu)?;
         k.add_assign(x, pe_proj, (m as usize * h) as u32)?;
     }
     Ok(())
@@ -1661,10 +2150,38 @@ impl GemmaBackend {
         };
         let f32t = |name: &str| -> Result<(CudaSlice<f32>, Vec<f32>)> { load_f32_vec(&g, &s, name) };
 
+        let has_ple_model = cfg.n_ple > 0 && g.has_tensor("per_layer_model_proj.weight");
+        let i8moe = if cfg.n_experts > 0 { crate::w4_marlin::I8MoeKernels::load(&ctx)?.map(Arc::new) } else { None };
+        let w4k_arc = canon.as_ref().map(|c| Arc::new(c.k.clone()));
+        // Pre-allocate a single-expert staging buffer if any MoE layer exists.
+        let mut moe_repack_tmp: Option<CudaSlice<u8>> = None;
+        if cfg.n_experts > 0 {
+            let mut max_exp_bytes = 0usize;
+            for i in 0..cfg.n_layers {
+                for suffix in
+                    ["ffn_gate_up_exps.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+                {
+                    if let Ok(t) = g.tensor(&format!("blk.{i}.{suffix}")) {
+                        if t.dims.len() == 3 {
+                            let per = t.ty.bytes_for(t.dims[0] * t.dims[1]);
+                            max_exp_bytes = max_exp_bytes.max(per);
+                        }
+                    }
+                }
+            }
+            if max_exp_bytes > 0 {
+                moe_repack_tmp = Some(s.alloc_zeros::<u8>(max_exp_bytes)?);
+            }
+        }
+
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut n_fused_qkv = 0usize;
+        let mut n_fused_qk = 0usize;
         let mut n_fused_ffn = 0usize;
         let mut n_repacked = 0usize;
+        let mut n_moe_res = 0usize;
+        let mut n_moe_tiered = 0usize;
+        let mut has_split_moe_gu = false;
         for i in 0..cfg.n_layers {
             let p = format!("blk.{i}");
             let hd = cfg.head_dim(i);
@@ -1677,22 +2194,41 @@ impl GemmaBackend {
             let (qkv, k_norm, n_kv_heads) = if i < cfg.own_kv_layers {
                 let k_name = format!("{p}.attn_k.weight");
                 let v_name = format!("{p}.attn_v.weight");
+                let has_v = g.has_tensor(&v_name);
                 let k_t = g.tensor(&k_name)?;
                 let nkv = ((k_t.dims[1] as usize) / hd.max(1)).max(1);
                 let kn = f32t(&format!("{p}.attn_k_norm.weight"))?.0;
-                if let Some(wqkv) = QuantWeight::try_concat_2d(&g, &s, &[&q_name, &k_name, &v_name], isq)? {
-                    n_fused_qkv += 1;
-                    let w = GemmaWeight::from_quant(wqkv, gk.as_ref())?;
+                if has_v {
+                    if let Some(wqkv) = QuantWeight::try_concat_2d(&g, &s, &[&q_name, &k_name, &v_name], isq)? {
+                        n_fused_qkv += 1;
+                        let w = GemmaWeight::from_quant(wqkv, gk.as_ref())?;
+                        if w.as_repacked().is_some() {
+                            n_repacked += 1;
+                        }
+                        (GemmaQkv::Fused(w), Some(kn), nkv)
+                    } else if let Some(wqk) = QuantWeight::try_concat_2d(&g, &s, &[&q_name, &k_name], isq)? {
+                        n_fused_qk += 1;
+                        let w = GemmaWeight::from_quant(wqk, gk.as_ref())?;
+                        if w.as_repacked().is_some() {
+                            n_repacked += 1;
+                        }
+                        (GemmaQkv::FusedQk { wqk: w, wv: Some(gw(&v_name)?) }, Some(kn), nkv)
+                    } else {
+                        (
+                            GemmaQkv::Split { wq: gw(&q_name)?, wk: Some(gw(&k_name)?), wv: Some(gw(&v_name)?) },
+                            Some(kn),
+                            nkv,
+                        )
+                    }
+                } else if let Some(wqk) = QuantWeight::try_concat_2d(&g, &s, &[&q_name, &k_name], isq)? {
+                    n_fused_qk += 1;
+                    let w = GemmaWeight::from_quant(wqk, gk.as_ref())?;
                     if w.as_repacked().is_some() {
                         n_repacked += 1;
                     }
-                    (GemmaQkv::Fused(w), Some(kn), nkv)
+                    (GemmaQkv::FusedQk { wqk: w, wv: None }, Some(kn), nkv)
                 } else {
-                    (
-                        GemmaQkv::Split { wq: gw(&q_name)?, wk: Some(gw(&k_name)?), wv: Some(gw(&v_name)?) },
-                        Some(kn),
-                        nkv,
-                    )
+                    (GemmaQkv::Split { wq: gw(&q_name)?, wk: Some(gw(&k_name)?), wv: None }, Some(kn), nkv)
                 }
             } else {
                 (GemmaQkv::Split { wq: gw(&q_name)?, wk: None, wv: None }, None, 0)
@@ -1709,17 +2245,124 @@ impl GemmaBackend {
             } else {
                 GemmaFfn::Split { gate: gw(&gate_name)?, up: gw(&up_name)? }
             };
-            let ig_name = format!("{p}.inp_gate.weight");
-            let pr_name = format!("{p}.proj.weight");
-            let ple_inp_gate = gw_ple(&ig_name)?;
-            let ple_proj = gw_ple(&pr_name)?;
-            let keep_ple_f32 = ple_isq == IsqMode::None;
-            let ple_inp_gate_f32 = (keep_ple_f32 && g.tensor(&ig_name)?.ty == GgmlType::F32)
-                .then(|| f32t(&ig_name).map(|x| x.0))
-                .transpose()?;
-            let ple_proj_f32 = (keep_ple_f32 && g.tensor(&pr_name)?.ty == GgmlType::F32)
-                .then(|| f32t(&pr_name).map(|x| x.0))
-                .transpose()?;
+            let (ple_inp_gate, ple_proj, ple_inp_gate_f32, ple_proj_f32, ple_post_norm) = if has_ple_model {
+                let ig_name = format!("{p}.inp_gate.weight");
+                let pr_name = format!("{p}.proj.weight");
+                let ig = gw_ple(&ig_name)?;
+                let pr = gw_ple(&pr_name)?;
+                let keep_ple_f32 = ple_isq == IsqMode::None;
+                let ig_f32 = (keep_ple_f32 && g.tensor(&ig_name)?.ty == GgmlType::F32)
+                    .then(|| f32t(&ig_name).map(|x| x.0))
+                    .transpose()?;
+                let pr_f32 = (keep_ple_f32 && g.tensor(&pr_name)?.ty == GgmlType::F32)
+                    .then(|| f32t(&pr_name).map(|x| x.0))
+                    .transpose()?;
+                let pn = f32t(&format!("{p}.per_layer_post_norm.weight"))
+                    .or_else(|_| f32t(&format!("{p}.post_norm.weight")))?
+                    .0;
+                (Some(ig), Some(pr), ig_f32, pr_f32, Some(pn))
+            } else {
+                (None, None, None, None, None)
+            };
+
+            // Optional Gemma 4 MoE branch (`26B-A4B`): parallel routed experts via `UnifiedMoeLayer`.
+            let router_name = format!("{p}.ffn_gate_inp.weight");
+            let moe = if g.has_tensor(&router_name) {
+                let w4k = w4k_arc.as_ref().context("Gemma 4 MoE requires CanonicalLinear (sm_80+)")?;
+                let tmp = moe_repack_tmp.as_mut().context("Gemma 4 MoE missing staging buffer")?;
+                let router = gw(&router_name)?;
+                let (_, mut rs_vec) = f32t(&format!("{p}.ffn_gate_inp.scale"))?;
+                let inv_sqrt_h = 1.0f32 / (cfg.hidden as f32).sqrt();
+                for v in &mut rs_vec {
+                    *v *= inv_sqrt_h;
+                }
+                let router_scale_eff = s.clone_htod(&rs_vec)?;
+                let pre_ffw_norm_2 = f32t(&format!("{p}.pre_ffw_norm_2.weight"))?.0;
+                let post_ffw_norm_1 = f32t(&format!("{p}.post_ffw_norm_1.weight"))?.0;
+                let post_ffw_norm_2 = f32t(&format!("{p}.post_ffw_norm_2.weight"))?.0;
+                let down_s_name = format!("{p}.ffn_down_exps.scale");
+                let (down_exps_scale, down_exps_scale_host) = if g.has_tensor(&down_s_name) {
+                    let (dev, host) = f32t(&down_s_name)?;
+                    (Some(dev), Some(host))
+                } else {
+                    (None, None)
+                };
+                let gu_name = format!("{p}.ffn_gate_up_exps.weight");
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let merged_gate_up = g.has_tensor(&gu_name);
+                if !merged_gate_up {
+                    has_split_moe_gu = true;
+                }
+                let d_t = g.tensor(&d_name)?;
+                let n_ff_exp = d_t.dims[0] as usize;
+                let n_exp = d_t.dims[2] as usize;
+                let need_bytes = {
+                    let mut tot = 0u64;
+                    let names: &[&str] =
+                        if merged_gate_up { &[&gu_name, &d_name] } else { &[&g_name, &u_name, &d_name] };
+                    for &nm in names {
+                        let t = g.tensor(nm)?;
+                        let (_, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(
+                            t.ty,
+                            t.dims[0] as usize,
+                            t.dims[1] as usize,
+                        )?;
+                        tot = tot.saturating_add(((b0 + b1 + b2) * n_exp) as u64);
+                    }
+                    tot
+                };
+                let free_vram = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                let resident = free_vram > need_bytes.saturating_add(2560u64 << 20);
+                let um = if resident {
+                    let (u_gate, u_up) = if merged_gate_up {
+                        (None, load_gemma_resident_i8_matrix(&g, &s, w4k, &gu_name, tmp)?)
+                    } else {
+                        (
+                            Some(load_gemma_resident_i8_matrix(&g, &s, w4k, &g_name, tmp)?),
+                            load_gemma_resident_i8_matrix(&g, &s, w4k, &u_name, tmp)?,
+                        )
+                    };
+                    let u_down = load_gemma_resident_i8_matrix(&g, &s, w4k, &d_name, tmp)?;
+                    let tracker =
+                        crate::unified_moe::SlotTracker::new(n_exp, 0, crate::unified_moe::TieredSlotPolicy::default());
+                    n_moe_res += 1;
+                    crate::unified_moe::UnifiedMoeLayer::new(u_gate, u_up, u_down, tracker)
+                } else {
+                    let n_slots = cfg.n_experts_used.saturating_mul(2).clamp(8, n_exp);
+                    let (u_gate, u_up) = if merged_gate_up {
+                        (None, load_gemma_tiered_i8_matrix(&g, &ctx, &s, w4k, &gu_name, n_slots, tmp)?)
+                    } else {
+                        (
+                            Some(load_gemma_tiered_i8_matrix(&g, &ctx, &s, w4k, &g_name, n_slots, tmp)?),
+                            load_gemma_tiered_i8_matrix(&g, &ctx, &s, w4k, &u_name, n_slots, tmp)?,
+                        )
+                    };
+                    let u_down = load_gemma_tiered_i8_matrix(&g, &ctx, &s, w4k, &d_name, n_slots, tmp)?;
+                    let tracker = crate::unified_moe::SlotTracker::new(
+                        n_exp,
+                        n_slots,
+                        crate::unified_moe::TieredSlotPolicy { gpu_only: true, ..Default::default() },
+                    );
+                    n_moe_tiered += 1;
+                    crate::unified_moe::UnifiedMoeLayer::new(u_gate, u_up, u_down, tracker)
+                };
+                Some(GemmaMoeLayer {
+                    router,
+                    router_scale_eff,
+                    pre_ffw_norm_2,
+                    post_ffw_norm_1,
+                    post_ffw_norm_2,
+                    down_exps_scale,
+                    down_exps_scale_host,
+                    unified: std::cell::RefCell::new(um),
+                    merged_gate_up,
+                    n_ff_exp,
+                })
+            } else {
+                None
+            };
 
             let wo = gw(&format!("{p}.attn_output.weight"))?;
             let ffn_down = gw(&format!("{p}.ffn_down.weight"))?;
@@ -1736,20 +2379,24 @@ impl GemmaBackend {
                 ffn,
                 ffn_down,
                 post_ffw_norm: f32t(&format!("{p}.post_ffw_norm.weight"))?.0,
+                moe,
                 ple_inp_gate,
                 ple_proj,
                 ple_inp_gate_f32,
                 ple_proj_f32,
-                ple_post_norm: f32t(&format!("{p}.per_layer_post_norm.weight"))
-                    .or_else(|_| f32t(&format!("{p}.post_norm.weight")))?
-                    .0,
+                ple_post_norm,
                 out_scale,
             });
         }
+        drop(moe_repack_tmp);
+        let has_moe = n_moe_res + n_moe_tiered > 0;
+        let has_tiered_moe = n_moe_tiered > 0;
         tracing::info!(
-            "Gemma 4 fused projections: {n_fused_qkv}/{} QKV, {n_fused_ffn}/{} Gate+Up, repacked={n_repacked}",
+            "Gemma 4 fused projections: {n_fused_qkv}/{} QKV, {n_fused_qk}/{} QK, {n_fused_ffn}/{} Gate+Up, repacked={n_repacked}, moe_res={n_moe_res}, moe_tiered={n_moe_tiered}, ple={}",
             cfg.own_kv_layers,
-            cfg.n_layers
+            cfg.own_kv_layers,
+            cfg.n_layers,
+            has_ple_model
         );
         if n_repacked > 0 {
             // Drain stream-ordered frees of raw Q8_0 weights and trim the default mempool so
@@ -1775,30 +2422,42 @@ impl GemmaBackend {
         let output_norm = f32t("output_norm.weight")?.0;
         let mut token_embd_gpu = QuantWeight::load_2d(&g, &s, "token_embd.weight", IsqMode::None)?;
         let mut output_gpu = g.has_tensor("output.weight").then(|| qw("output.weight")).transpose()?;
-        let per_layer_proj_norm = f32t("per_layer_proj_norm.weight")?.1;
-        let pn_scaled: Vec<f32> = per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
-        let pn_gpu = s.clone_htod(&pn_scaled)?;
+        let (per_layer_proj_norm, pn_gpu, mut ple_proj_w_gpu, ple_token_embd_gpu) = if has_ple_model {
+            let pn_vec = f32t("per_layer_proj_norm.weight")?.1;
+            let pn_scaled: Vec<f32> = pn_vec.iter().map(|w| w / 2f32.sqrt()).collect();
+            let pn_dev = s.clone_htod(&pn_scaled)?;
+            let proj_w = gw_ple("per_layer_model_proj.weight")?;
+            let ple_tok_t = g.tensor("per_layer_token_embd.weight")?;
+            let tok_embd =
+                if ctx.mem_get_info().map(|(free, _)| free > ple_tok_t.n_bytes() + (1536 << 20)).unwrap_or(false) {
+                    Some(QuantWeight::load_2d(&g, &s, "per_layer_token_embd.weight", IsqMode::None)?)
+                } else {
+                    None
+                };
+            (pn_vec, Some(pn_dev), Some(proj_w), tok_embd)
+        } else {
+            (Vec::new(), None, None, None)
+        };
         let hd_max = cfg.head_dim_global.max(cfg.head_dim_swa);
         let ones_hd = s.clone_htod(&vec![1.0f32; hd_max])?;
-        let mut ple_proj_w_gpu = gw_ple("per_layer_model_proj.weight")?;
-
-        let ple_tok_t = g.tensor("per_layer_token_embd.weight")?;
-        let ple_token_embd_gpu =
-            if ctx.mem_get_info().map(|(free, _)| free > ple_tok_t.n_bytes() + (1536 << 20)).unwrap_or(false) {
-                Some(QuantWeight::load_2d(&g, &s, "per_layer_token_embd.weight", IsqMode::None)?)
-            } else {
-                None
-            };
 
         // Repack dense `GemmaWeight::Raw` weights and untied `output_gpu` into canonical
         // `TLLM-INT8`/`W4`/`Compact-U8`/`W8` (keeping `GemmaWeight::Repacked` Q8_0 layers untouched
         // so fused GeGLU + Split-ActQ8 + zero-SMEM GEMV stay active, and skipping embeddings).
         if let (Some(c), Some(_)) = (&canon, &gk) {
             let mut extra = output_gpu.as_ref().map_or(0u64, |w| w.w4_extra_bytes() as u64);
-            extra = extra.saturating_add(gemma_weight_extra(&ple_proj_w_gpu));
+            if let Some(w) = ple_proj_w_gpu.as_ref() {
+                extra = extra.saturating_add(gemma_weight_extra(w));
+            }
             for lw in &layers {
                 match &lw.qkv {
                     GemmaQkv::Fused(w) => extra = extra.saturating_add(gemma_weight_extra(w)),
+                    GemmaQkv::FusedQk { wqk, wv } => {
+                        extra = extra.saturating_add(gemma_weight_extra(wqk));
+                        if let Some(w) = wv {
+                            extra = extra.saturating_add(gemma_weight_extra(w));
+                        }
+                    }
                     GemmaQkv::Split { wq, wk, wv } => {
                         extra = extra.saturating_add(gemma_weight_extra(wq));
                         if let Some(w) = wk {
@@ -1815,8 +2474,17 @@ impl GemmaBackend {
                         extra = extra.saturating_add(gemma_weight_extra(gate)).saturating_add(gemma_weight_extra(up));
                     }
                 }
-                for w in [&lw.wo, &lw.ffn_down, &lw.ple_inp_gate, &lw.ple_proj] {
+                for w in [&lw.wo, &lw.ffn_down] {
                     extra = extra.saturating_add(gemma_weight_extra(w));
+                }
+                if let Some(w) = lw.ple_inp_gate.as_ref() {
+                    extra = extra.saturating_add(gemma_weight_extra(w));
+                }
+                if let Some(w) = lw.ple_proj.as_ref() {
+                    extra = extra.saturating_add(gemma_weight_extra(w));
+                }
+                if let Some(m) = lw.moe.as_ref() {
+                    extra = extra.saturating_add(gemma_weight_extra(&m.router));
                 }
             }
             let free = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
@@ -1828,14 +2496,26 @@ impl GemmaBackend {
                         n_rep += 1;
                     }
                 }
-                if gemma_weight_repack(c, &s, &mut ple_proj_w_gpu)? {
-                    n_rep += 1;
+                if let Some(w) = ple_proj_w_gpu.as_mut() {
+                    if gemma_weight_repack(c, &s, w)? {
+                        n_rep += 1;
+                    }
                 }
                 for lw in &mut layers {
                     match &mut lw.qkv {
                         GemmaQkv::Fused(w) => {
                             if gemma_weight_repack(c, &s, w)? {
                                 n_rep += 1;
+                            }
+                        }
+                        GemmaQkv::FusedQk { wqk, wv } => {
+                            if gemma_weight_repack(c, &s, wqk)? {
+                                n_rep += 1;
+                            }
+                            if let Some(w) = wv {
+                                if gemma_weight_repack(c, &s, w)? {
+                                    n_rep += 1;
+                                }
                             }
                         }
                         GemmaQkv::Split { wq, wk, wv } => {
@@ -1869,8 +2549,23 @@ impl GemmaBackend {
                             }
                         }
                     }
-                    for w in [&mut lw.wo, &mut lw.ffn_down, &mut lw.ple_inp_gate, &mut lw.ple_proj] {
+                    for w in [&mut lw.wo, &mut lw.ffn_down] {
                         if gemma_weight_repack(c, &s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                    if let Some(w) = lw.ple_inp_gate.as_mut() {
+                        if gemma_weight_repack(c, &s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                    if let Some(w) = lw.ple_proj.as_mut() {
+                        if gemma_weight_repack(c, &s, w)? {
+                            n_rep += 1;
+                        }
+                    }
+                    if let Some(m) = lw.moe.as_mut() {
+                        if gemma_weight_repack(c, &s, &mut m.router)? {
                             n_rep += 1;
                         }
                     }
@@ -2002,10 +2697,11 @@ impl GemmaBackend {
             imax,
             max_act_dim,
             ple_token_embd_gpu.is_some(),
+            has_split_moe_gu,
         )?;
 
         let max_context = g.arch_key("context_length").and_then(|v| v.as_u64()).unwrap_or(8192) as usize;
-        let no_ple = std::env::var_os("TLLM_NO_PLE").is_some();
+        let no_ple = !has_ple_model || std::env::var_os("TLLM_NO_PLE").is_some();
         let graphs_env = !std::env::var("TLLM_GEMMA_GRAPH").is_ok_and(|v| v == "0");
 
         Ok(GemmaBackend {
@@ -2030,6 +2726,9 @@ impl GemmaBackend {
             inv_freqs_swa,
             skip_greedy_softcap,
             no_ple,
+            has_moe,
+            has_tiered_moe,
+            i8moe,
             max_q_dim,
             max_kv_dim,
             max_act_dim,
@@ -2084,16 +2783,17 @@ impl GemmaBackend {
 
         // Pre-allocate persistent prefill workspace BEFORE sizing the KV pool so zero runtime
         // `cuMemAlloc` / `cuMemFree` calls ever happen during chunked prefill!
-        let use_repack = self.gk.as_ref().is_some_and(|g| g.has_repack())
+        let use_repack = !self.has_moe
+            && self.gk.as_ref().is_some_and(|g| g.has_repack())
             && self.layers.iter().enumerate().all(|(il, lw)| {
                 lw.qkv_repacked(il < self.cfg.own_kv_layers)
                     && lw.wo.as_repacked().is_some()
                     && matches!(&lw.ffn, GemmaFfn::Fused(w) if w.as_repacked().is_some())
                     && lw.ffn_down.as_repacked().is_some()
                     && (self.no_ple
-                        || (lw.ple_inp_gate.as_repacked().is_some()
-                            && lw.ple_proj.as_repacked().is_some()
-                            && self.ple_proj_w_gpu.as_repacked().is_some()))
+                        || (lw.ple_inp_gate.as_ref().and_then(GemmaWeight::as_repacked).is_some()
+                            && lw.ple_proj.as_ref().and_then(GemmaWeight::as_repacked).is_some()
+                            && self.ple_proj_w_gpu.as_ref().and_then(GemmaWeight::as_repacked).is_some()))
             });
         let free_before = self.ctx.mem_get_info().map(|(f, _)| f as u64).unwrap_or(4 << 30);
         if self.prefill_ws.is_none() && free_before > (3 << 30) {
@@ -2234,7 +2934,7 @@ impl GemmaBackend {
         let ids_dev = s.clone_htod(tokens)?;
 
         // --- 0. Per-Layer Embeddings precompute → one [t_n, n_ple] buffer per layer ---
-        let ple_layers = self.build_ple(tokens, &ids_dev, &x)?;
+        let ple_layers = if !self.no_ple { self.build_ple(tokens, &ids_dev, &x)? } else { Vec::new() };
 
         // --- RoPE tables per layer type ---
         let (cos_g, sin_g) = rope_neox_tables(t_n, c.head_dim_global, c.rope_base_global, self.rope_freqs.as_deref());
@@ -2254,8 +2954,21 @@ impl GemmaBackend {
         let mut gate = s.alloc_zeros::<f32>(t_n * imax)?;
         let mut gate_up = s.alloc_zeros::<f32>(t_n * 2 * imax)?;
         let mut down = s.alloc_zeros::<f32>(t_n * h)?;
-        let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
+        let mut pe = s.alloc_zeros::<f32>((t_n * c.n_ple).max(1))?;
         let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut moe_sc = if self.has_moe {
+            Some(GemmaMoeScratch::allocate(
+                s,
+                t_n,
+                h,
+                c.n_experts,
+                c.n_experts_used,
+                c.expert_intermediate,
+                self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| !m.merged_gate_up)),
+            )?)
+        } else {
+            None
+        };
 
         let (src_swa, src_global) = c.shared_kv_sources();
         let mut saved_kv: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>> = (0..c.n_layers).map(|_| None).collect();
@@ -2310,11 +3023,28 @@ impl GemmaBackend {
             k.rms_norm_inplace(&mut o, &lw.post_attn_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &o, (t_n * h) as u32)?;
 
-            // --- FFN (GeGLU, tanh gelu) — per-layer intermediate (MatFormer) ---
+            // --- FFN (GeGLU, tanh gelu) — per-layer intermediate (MatFormer) + optional parallel MoE ---
             let inter = c.intermediate[il];
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             lw.project_ffn_gate_up(k, self.gk.as_ref(), &normed, None, m, h, inter, &mut gate, &mut gate_up)?;
             lw.ffn_down.matmul(k, self.gk.as_ref(), &mut down, &gate, None, m)?;
+            if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), moe_sc.as_mut()) {
+                run_gemma_moe_ffn(
+                    s,
+                    k,
+                    self.gk.as_ref(),
+                    self.i8moe.as_deref(),
+                    moe,
+                    msc,
+                    &x,
+                    &mut down,
+                    m,
+                    h,
+                    c.n_experts,
+                    c.n_experts_used,
+                    c.eps,
+                )?;
+            }
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (t_n * h) as u32)?;
 
@@ -2362,6 +3092,12 @@ impl GemmaBackend {
     /// Build the per-layer-input embeddings, one `[t_n, n_ple]` device buffer per layer,
     /// gathering `per_layer_token_embd` directly on the GPU when resident.
     fn build_ple(&self, tokens: &[u32], ids_dev: &CudaSlice<u32>, x: &CudaSlice<f32>) -> Result<Vec<CudaSlice<f32>>> {
+        if self.no_ple {
+            return Ok(Vec::new());
+        }
+        let (Some(ple_proj_w), Some(pn_gpu)) = (self.ple_proj_w_gpu.as_ref(), self.pn_gpu.as_ref()) else {
+            return Ok(Vec::new());
+        };
         let c = &self.cfg;
         let (np, nl) = (c.n_ple, c.n_layers);
         let t_n = tokens.len();
@@ -2375,9 +3111,9 @@ impl GemmaBackend {
             &self.k,
             self.gk.as_ref(),
             s,
-            &self.ple_proj_w_gpu,
+            ple_proj_w,
             self.ple_token_embd_gpu.as_ref(),
-            &self.pn_gpu,
+            pn_gpu,
             &self.g,
             tokens,
             ids_dev,
@@ -2500,8 +3236,21 @@ impl GemmaBackend {
         let mut gate = s.alloc_zeros::<f32>(t_n * imax)?;
         let mut gate_up = s.alloc_zeros::<f32>(t_n * 2 * imax)?;
         let mut down = s.alloc_zeros::<f32>(t_n * h)?;
-        let mut pe = s.alloc_zeros::<f32>(t_n * c.n_ple)?;
+        let mut pe = s.alloc_zeros::<f32>((t_n * c.n_ple).max(1))?;
         let mut pe_proj = s.alloc_zeros::<f32>(t_n * h)?;
+        let mut moe_sc = if self.has_moe {
+            Some(GemmaMoeScratch::allocate(
+                s,
+                t_n,
+                h,
+                c.n_experts,
+                c.n_experts_used,
+                c.expert_intermediate,
+                self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| !m.merged_gate_up)),
+            )?)
+        } else {
+            None
+        };
 
         let (src_swa, src_global) = c.shared_kv_sources();
         let n_kv_tokens = total as u32;
@@ -2653,6 +3402,23 @@ impl GemmaBackend {
             } else {
                 lw.project_ffn_gate_up(k, self.gk.as_ref(), &normed, None, m, h, inter, &mut gate, &mut gate_up)?;
                 lw.ffn_down.matmul(k, self.gk.as_ref(), &mut down, &gate, None, m)?;
+            }
+            if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), moe_sc.as_mut()) {
+                run_gemma_moe_ffn(
+                    s,
+                    k,
+                    self.gk.as_ref(),
+                    self.i8moe.as_deref(),
+                    moe,
+                    msc,
+                    &x,
+                    &mut down,
+                    m,
+                    h,
+                    c.n_experts,
+                    c.n_experts_used,
+                    c.eps,
+                )?;
             }
             if m == 1 {
                 k.rms_norm_add(&mut x, &down, &lw.post_ffw_norm, c.eps, hu)?;
@@ -2838,8 +3604,21 @@ impl GemmaBackend {
         let mut gate = s.alloc_zeros::<f32>(b * imax)?;
         let mut gate_up = s.alloc_zeros::<f32>(b * 2 * imax)?;
         let mut down = s.alloc_zeros::<f32>(b * h)?;
-        let mut pe = s.alloc_zeros::<f32>(b * c.n_ple)?;
+        let mut pe = s.alloc_zeros::<f32>((b * c.n_ple).max(1))?;
         let mut pe_proj = s.alloc_zeros::<f32>(b * h)?;
+        let mut moe_sc = if self.has_moe {
+            Some(GemmaMoeScratch::allocate(
+                s,
+                b,
+                h,
+                c.n_experts,
+                c.n_experts_used,
+                c.expert_intermediate,
+                self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| !m.merged_gate_up)),
+            )?)
+        } else {
+            None
+        };
 
         let mut kptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
         let mut vptr_dev: Vec<CudaSlice<u64>> = Vec::with_capacity(c.own_kv_layers);
@@ -2922,6 +3701,23 @@ impl GemmaBackend {
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             lw.project_ffn_gate_up(k, self.gk.as_ref(), &normed, None, m, h, inter, &mut gate, &mut gate_up)?;
             lw.ffn_down.matmul(k, self.gk.as_ref(), &mut down, &gate, None, m)?;
+            if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), moe_sc.as_mut()) {
+                run_gemma_moe_ffn(
+                    s,
+                    k,
+                    self.gk.as_ref(),
+                    self.i8moe.as_deref(),
+                    moe,
+                    msc,
+                    &x,
+                    &mut down,
+                    m,
+                    h,
+                    c.n_experts,
+                    c.n_experts_used,
+                    c.eps,
+                )?;
+            }
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (b * h) as u32)?;
 
@@ -3068,6 +3864,7 @@ impl GemmaBackend {
         let bt_cap_cand = max_blks.next_power_of_two().max(8);
         let prof_on = std::env::var("TLLM_GEMMA_PROF").is_ok_and(|v| v == "1" || v == "2");
         let can_graph = !prof_on
+            && !self.has_tiered_moe
             && self.cuda_graphs
             && self.is_capturable
             && b_cap_cand <= self.cuda_graph_max_bs
@@ -3091,6 +3888,7 @@ impl GemmaBackend {
             inv_freqs_swa,
             skip_greedy_softcap,
             no_ple,
+            i8moe,
             ws,
             g,
             paged_kv,
@@ -3173,9 +3971,9 @@ impl GemmaBackend {
                     k,
                     gk.as_ref(),
                     s,
-                    ple_proj_w_gpu,
+                    ple_proj_w_gpu.as_ref().context("missing ple_proj_w_gpu")?,
                     ple_token_embd_gpu.as_ref(),
-                    pn_gpu,
+                    pn_gpu.as_ref().context("missing pn_gpu")?,
                     g,
                     &ws.tokens_pad_h[..b_run],
                     &ws.ids,
@@ -3364,8 +4162,25 @@ impl GemmaBackend {
                     &mut ws.gate,
                     &mut ws.gate_up,
                     &mut ws.down,
-                    None,
+                    (m == 1).then_some(&mut ws.ffn_act),
                 )?;
+                if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), ws.moe_scratch.as_mut()) {
+                    run_gemma_moe_ffn(
+                        s,
+                        k,
+                        gk.as_ref(),
+                        i8moe.as_deref(),
+                        moe,
+                        msc,
+                        &ws.x,
+                        &mut ws.down,
+                        m,
+                        h,
+                        c.n_experts,
+                        c.n_experts_used,
+                        c.eps,
+                    )?;
+                }
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 // Wave 11C: `gemma_post_add_norm_quant_q8` fuses `lw.out_scale`, unlocking
                 // inter-layer fusion on all 42 layers of Gemma 4 E4B (previously gated out by `unit_scale`).
@@ -3382,7 +4197,9 @@ impl GemmaBackend {
                 };
                 if !*no_ple {
                     let ple_f32_m1 = m == 1 && lw.ple_inp_gate_f32.is_some() && lw.ple_proj_f32.is_some();
-                    let ple_in_q8 = !ple_f32_m1 && lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32);
+                    let ple_in_q8 = !ple_f32_m1
+                        && lw.ple_inp_gate.as_ref().is_some_and(GemmaWeight::uses_dp4a)
+                        && h.is_multiple_of(32);
                     let x_pre_quant = if ple_in_q8 {
                         if let Some(g) = g_paq {
                             g.post_add_quant_q8(&mut ws.x_act, &mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
@@ -3433,7 +4250,7 @@ impl GemmaBackend {
                                 None,
                                 &mut ws.x,
                                 &ws.pe_proj,
-                                &lw.ple_post_norm,
+                                lw.ple_post_norm.as_ref().context("missing ple_post_norm")?,
                                 nw,
                                 c.eps,
                                 lw.out_scale,
@@ -3716,6 +4533,7 @@ impl GemmaBackend {
                 inv_freqs_swa,
                 skip_greedy_softcap,
                 no_ple,
+                i8moe,
                 ws,
                 g,
                 paged_kv,
@@ -3751,9 +4569,9 @@ impl GemmaBackend {
                     k,
                     gk.as_ref(),
                     s,
-                    ple_proj_w_gpu,
+                    ple_proj_w_gpu.as_ref().context("missing ple_proj_w_gpu")?,
                     ple_token_embd_gpu.as_ref(),
-                    pn_gpu,
+                    pn_gpu.as_ref().context("missing pn_gpu")?,
                     g,
                     new_tokens,
                     &ws.ids,
@@ -3985,8 +4803,25 @@ impl GemmaBackend {
                     &mut ws.gate,
                     &mut ws.gate_up,
                     &mut ws.down,
-                    None,
+                    (m == 1).then_some(&mut ws.ffn_act),
                 )?;
+                if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), ws.moe_scratch.as_mut()) {
+                    run_gemma_moe_ffn(
+                        s,
+                        k,
+                        gk.as_ref(),
+                        i8moe.as_deref(),
+                        moe,
+                        msc,
+                        &ws.x,
+                        &mut ws.down,
+                        m,
+                        h,
+                        c.n_experts,
+                        c.n_experts_used,
+                        c.eps,
+                    )?;
+                }
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if h.is_multiple_of(32)
                     && il + 1 < c.n_layers
@@ -3998,7 +4833,9 @@ impl GemmaBackend {
                 };
                 if !*no_ple {
                     let ple_f32_m1 = m == 1 && lw.ple_inp_gate_f32.is_some() && lw.ple_proj_f32.is_some();
-                    let ple_in_q8 = !ple_f32_m1 && lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32);
+                    let ple_in_q8 = !ple_f32_m1
+                        && lw.ple_inp_gate.as_ref().is_some_and(GemmaWeight::uses_dp4a)
+                        && h.is_multiple_of(32);
                     let x_pre_quant = if ple_in_q8 {
                         if let Some(g) = g_paq {
                             g.post_add_quant_q8(&mut ws.x_act, &mut ws.x, &ws.down, &lw.post_ffw_norm, c.eps, m, hu)?;
@@ -4048,7 +4885,7 @@ impl GemmaBackend {
                                 None,
                                 &mut ws.x,
                                 &ws.pe_proj,
-                                &lw.ple_post_norm,
+                                lw.ple_post_norm.as_ref().context("missing ple_post_norm")?,
                                 nw,
                                 c.eps,
                                 lw.out_scale,
@@ -4160,6 +4997,7 @@ impl GemmaBackend {
                 inv_freqs_swa,
                 skip_greedy_softcap,
                 no_ple,
+                i8moe,
                 ws,
                 prefill_ws,
                 g,
@@ -4224,9 +5062,9 @@ impl GemmaBackend {
                     k,
                     gk.as_ref(),
                     s,
-                    ple_proj_w_gpu,
+                    ple_proj_w_gpu.as_ref().context("missing ple_proj_w_gpu")?,
                     ple_token_embd_gpu.as_ref(),
-                    pn_gpu,
+                    pn_gpu.as_ref().context("missing pn_gpu")?,
                     g,
                     new_tokens,
                     &pws.ids,
@@ -4288,6 +5126,33 @@ impl GemmaBackend {
                             let st = q_dim_l + 2 * kv_dim_l;
                             (base, base + (q_dim_l * 4) as u64, base + ((q_dim_l + kv_dim_l) * 4) as u64, st, st)
                         }
+                        GemmaQkv::FusedQk { wqk, wv } => {
+                            g_k.mm_repacked(&mut pws.qkv_tmp, wqk.as_repacked().unwrap(), &pws.a_qs, &pws.a_scales, m)?;
+                            if let Some(wv_w) = wv {
+                                k.split2_rows(
+                                    &mut pws.q,
+                                    &mut pws.kbuf,
+                                    &pws.qkv_tmp,
+                                    m,
+                                    q_dim_l as u32,
+                                    kv_dim_l as u32,
+                                )?;
+                                if own_kv {
+                                    g_k.mm_repacked(
+                                        &mut pws.vbuf,
+                                        wv_w.as_repacked().unwrap(),
+                                        &pws.a_qs,
+                                        &pws.a_scales,
+                                        m,
+                                    )?;
+                                }
+                                (dev_addr(s, &pws.q), dev_addr(s, &pws.kbuf), dev_addr(s, &pws.vbuf), q_dim_l, kv_dim_l)
+                            } else {
+                                let base = dev_addr(s, &pws.qkv_tmp);
+                                let st = q_dim_l + kv_dim_l;
+                                (base, base + (q_dim_l * 4) as u64, base + (q_dim_l * 4) as u64, st, st)
+                            }
+                        }
                         GemmaQkv::Split { wq, wk, wv } => {
                             g_k.mm_repacked(&mut pws.q, wq.as_repacked().unwrap(), &pws.a_qs, &pws.a_scales, m)?;
                             if own_kv {
@@ -4298,15 +5163,33 @@ impl GemmaBackend {
                                     &pws.a_scales,
                                     m,
                                 )?;
-                                g_k.mm_repacked(
-                                    &mut pws.vbuf,
-                                    wv.as_ref().unwrap().as_repacked().unwrap(),
-                                    &pws.a_qs,
-                                    &pws.a_scales,
-                                    m,
-                                )?;
+                                if let Some(wv_w) = wv {
+                                    g_k.mm_repacked(
+                                        &mut pws.vbuf,
+                                        wv_w.as_repacked().unwrap(),
+                                        &pws.a_qs,
+                                        &pws.a_scales,
+                                        m,
+                                    )?;
+                                    (
+                                        dev_addr(s, &pws.q),
+                                        dev_addr(s, &pws.kbuf),
+                                        dev_addr(s, &pws.vbuf),
+                                        q_dim_l,
+                                        kv_dim_l,
+                                    )
+                                } else {
+                                    (
+                                        dev_addr(s, &pws.q),
+                                        dev_addr(s, &pws.kbuf),
+                                        dev_addr(s, &pws.kbuf),
+                                        q_dim_l,
+                                        kv_dim_l,
+                                    )
+                                }
+                            } else {
+                                (dev_addr(s, &pws.q), dev_addr(s, &pws.kbuf), dev_addr(s, &pws.vbuf), q_dim_l, kv_dim_l)
                             }
-                            (dev_addr(s, &pws.q), dev_addr(s, &pws.kbuf), dev_addr(s, &pws.vbuf), q_dim_l, kv_dim_l)
                         }
                     };
                     if prof.detail {
@@ -4488,7 +5371,7 @@ impl GemmaBackend {
                                 &mut pws.a_scales,
                                 &mut pws.x,
                                 &pws.o,
-                                &lw.ple_post_norm,
+                                lw.ple_post_norm.as_ref().context("missing ple_post_norm")?,
                                 nw,
                                 c.eps,
                                 m,
@@ -4545,7 +5428,7 @@ impl GemmaBackend {
                                 let st = q_dim_l + 2 * kv_dim_l;
                                 (base, base + (q_dim_l * 4) as u64, base + ((q_dim_l + kv_dim_l) * 4) as u64, st, st)
                             }
-                            GemmaQkv::Split { .. } => {
+                            GemmaQkv::FusedQk { .. } | GemmaQkv::Split { .. } => {
                                 lw.project_qkv(
                                     k,
                                     gk.as_ref(),
@@ -4753,6 +5636,23 @@ impl GemmaBackend {
                         Some(&mut pws.ffn_act),
                     )?;
                 }
+                if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), ws.moe_scratch.as_mut()) {
+                    run_gemma_moe_ffn(
+                        s,
+                        k,
+                        gk.as_ref(),
+                        i8moe.as_deref(),
+                        moe,
+                        msc,
+                        &pws.x,
+                        &mut pws.o,
+                        m,
+                        h,
+                        c.n_experts,
+                        c.n_experts_used,
+                        c.eps,
+                    )?;
+                }
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
                 let next_norm_q8 = if unit_scale && h.is_multiple_of(32) {
                     if il + 1 < c.n_layers {
@@ -4904,7 +5804,20 @@ impl GemmaBackend {
         let imax = *c.intermediate.iter().max().unwrap();
         let mut gate = self.s.alloc_zeros::<f32>(t_n * imax)?;
         let mut gate_up = self.s.alloc_zeros::<f32>(t_n * 2 * imax)?;
-        let mut pe = self.s.alloc_zeros::<f32>(t_n * c.n_ple)?;
+        let mut pe = self.s.alloc_zeros::<f32>((t_n * c.n_ple).max(1))?;
+        let mut moe_sc = if self.has_moe {
+            Some(GemmaMoeScratch::allocate(
+                &self.s,
+                t_n,
+                h,
+                c.n_experts,
+                c.n_experts_used,
+                c.expert_intermediate,
+                self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| !m.merged_gate_up)),
+            )?)
+        } else {
+            None
+        };
 
         let (src_swa, src_global) = c.shared_kv_sources();
         let kv_pool = self.paged_kv.as_mut().unwrap();
@@ -4975,6 +5888,23 @@ impl GemmaBackend {
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             lw.project_ffn_gate_up(k, self.gk.as_ref(), &normed, None, m, h, inter, &mut gate, &mut gate_up)?;
             lw.ffn_down.matmul(k, self.gk.as_ref(), &mut o, &gate, None, m)?;
+            if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), moe_sc.as_mut()) {
+                run_gemma_moe_ffn(
+                    &self.s,
+                    k,
+                    self.gk.as_ref(),
+                    self.i8moe.as_deref(),
+                    moe,
+                    msc,
+                    &x,
+                    &mut o,
+                    m,
+                    h,
+                    c.n_experts,
+                    c.n_experts_used,
+                    c.eps,
+                )?;
+            }
             k.rms_norm_inplace(&mut o, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &o, (t_n * h) as u32)?;
 
@@ -5167,8 +6097,21 @@ impl GemmaBackend {
         let mut gate = self.s.alloc_zeros::<f32>(b * imax)?;
         let mut gate_up = self.s.alloc_zeros::<f32>(b * 2 * imax)?;
         let mut down = self.s.alloc_zeros::<f32>(b * h)?;
-        let mut pe = self.s.alloc_zeros::<f32>(b * c.n_ple)?;
+        let mut pe = self.s.alloc_zeros::<f32>((b * c.n_ple).max(1))?;
         let mut pe_proj = self.s.alloc_zeros::<f32>(b * h)?;
+        let mut moe_sc = if self.has_moe {
+            Some(GemmaMoeScratch::allocate(
+                &self.s,
+                b,
+                h,
+                c.n_experts,
+                c.n_experts_used,
+                c.expert_intermediate,
+                self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| !m.merged_gate_up)),
+            )?)
+        } else {
+            None
+        };
 
         let (src_swa, src_global) = c.shared_kv_sources();
         let kv_pool = self.paged_kv.as_mut().unwrap();
@@ -5240,6 +6183,23 @@ impl GemmaBackend {
             k.rms_norm(&mut normed, &x, &lw.ffn_norm, c.eps, m, hu)?;
             lw.project_ffn_gate_up(k, self.gk.as_ref(), &normed, None, m, h, inter, &mut gate, &mut gate_up)?;
             lw.ffn_down.matmul(k, self.gk.as_ref(), &mut down, &gate, None, m)?;
+            if let (Some(moe), Some(msc)) = (lw.moe.as_ref(), moe_sc.as_mut()) {
+                run_gemma_moe_ffn(
+                    &self.s,
+                    k,
+                    self.gk.as_ref(),
+                    self.i8moe.as_deref(),
+                    moe,
+                    msc,
+                    &x,
+                    &mut down,
+                    m,
+                    h,
+                    c.n_experts,
+                    c.n_experts_used,
+                    c.eps,
+                )?;
+            }
             k.rms_norm_inplace(&mut down, &lw.post_ffw_norm, c.eps, m, hu)?;
             k.add_assign(&mut x, &down, (b * h) as u32)?;
 
@@ -5363,7 +6323,12 @@ impl GemmaBackend {
             g_k.set_canon(self.canon.clone());
         }
         let z = |n: usize| stream.alloc_zeros::<f32>(n);
-        let pn_host: Vec<f32> = self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect();
+        let pn_host: Vec<f32> = if self.per_layer_proj_norm.is_empty() {
+            vec![1.0f32]
+        } else {
+            self.per_layer_proj_norm.iter().map(|w| w / 2f32.sqrt()).collect()
+        };
+        let np_alloc = np.max(1);
         let mut gd = GemmaGraphDecode {
             gemma_k,
             tok_id: stream.alloc_zeros::<u32>(1)?,
@@ -5379,17 +6344,17 @@ impl GemmaBackend {
             gate: z(imax)?,
             gate_up: z(2 * imax)?,
             down: z(h)?,
-            pe: z(np)?,
+            pe: z(np_alloc)?,
             pe_proj: z(h)?,
-            proj_tmp: z(np * nl)?,
-            tok_ple_tmp: z(np * nl)?,
+            proj_tmp: z(np_alloc * nl)?,
+            tok_ple_tmp: z(np_alloc * nl)?,
             logits: z(c.vocab)?,
             cos_g: z(hd_max)?,
             sin_g: z(hd_max)?,
             cos_s: z(c.head_dim_swa)?,
             sin_s: z(c.head_dim_swa)?,
             ones: stream.clone_htod(&vec![1f32; hd_max])?,
-            ple_layers: (0..nl).map(|_| z(np)).collect::<Result<_, _>>()?,
+            ple_layers: (0..nl).map(|_| z(np_alloc)).collect::<Result<_, _>>()?,
             pn: stream.clone_htod(&pn_host)?,
             meta: stream.clone_htod(&[0u32, 0u32])?,
             kcache: cache.k,
@@ -5463,12 +6428,18 @@ impl GemmaBackend {
 
     /// Compute the per-layer PLE embeddings for `token` into `gd.ple_layers`.
     fn gk_build_ple(&self, gd: &mut GemmaGraphDecode, token: u32) -> Result<()> {
+        if self.no_ple {
+            return Ok(());
+        }
+        let Some(ple_proj_w) = self.ple_proj_w_gpu.as_ref() else {
+            return Ok(());
+        };
         compute_ple_into(
             &self.cfg,
             &gd.gk,
             gd.gemma_k.as_ref(),
             &gd.stream,
-            &self.ple_proj_w_gpu,
+            ple_proj_w,
             self.ple_token_embd_gpu.as_ref(),
             &gd.pn,
             &self.g,
@@ -5964,6 +6935,13 @@ pub mod gk {
     const PAN_Q8_NAME: &str = "gemma_post_add_norm_quant_q8";
     const PAQ_Q8_NAME: &str = "gemma_post_add_quant_q8";
     const GMQ_Q8_NAME: &str = "gemma_gelu_mul_quant_q8";
+    /// Wave 12A optional fused decode & MoE kernels (`TLLM_G4_NO_FUSE=1` disables the decode fusions).
+    const GEMV_M1_R2_NAME: &str = "gemma_gemv_repacked_m1_r2";
+    const GEMV_GATED_M1_NAME: &str = "gemma_gemv_repacked_gated_m1";
+    const PLE_GATE_MUL_M1_NAME: &str = "gemma_ple_gate_mul_m1";
+    const PLE_PROJ_M1_NAME: &str = "gemma_ple_proj_m1";
+    const MOE_SCALE_W_NAME: &str = "gemma_moe_scale_weights";
+    const ATTN_PIPE_Q8_NAMES: [&str; 2] = ["gemma_decode_attn_pipe_q8_d256", "gemma_decode_attn_pipe_q8_d512"];
 
     /// Repacked `Q8_0` weight (`[n_out, n_in] i8` + `[n_in/64, n_out_al, 2] f16`).
     pub struct RepackedQ8 {
@@ -6061,6 +7039,13 @@ pub mod gk {
         post_add_norm_quant_q8: Option<CudaFunction>,
         post_add_quant_q8: Option<CudaFunction>,
         gelu_mul_quant_q8: Option<CudaFunction>,
+        /// Optional Wave 12A fused decode + MoE kernels.
+        gemv_m1_r2: Option<CudaFunction>,
+        gemv_gated_m1: Option<CudaFunction>,
+        ple_gate_mul_m1: Option<CudaFunction>,
+        ple_proj_m1: Option<CudaFunction>,
+        decode_attn_pipe_q8: Option<[CudaFunction; 2]>,
+        moe_scale_weights: Option<CudaFunction>,
         num_sms: u32,
         /// `cp.async` multi-stage attention variant loaded (sm_80+).
         pub pipelined: bool,
@@ -6158,6 +7143,44 @@ pub mod gk {
             let has_gmq_q8 = !generic_only && !no_g4_fuse && extract_entries(src, &[GMQ_Q8_NAME]).is_some();
             if has_gmq_q8 {
                 names.push(GMQ_Q8_NAME);
+            }
+            let has_m1_r2 = major >= 8
+                && has_repack
+                && !no_g4_fuse
+                && env_is("TLLM_GEMMA_R2", "1")
+                && extract_entries(src, &[GEMV_M1_R2_NAME]).is_some();
+            if has_m1_r2 {
+                names.push(GEMV_M1_R2_NAME);
+            }
+            let has_gated_m1 = major >= 8
+                && has_repack
+                && !no_g4_fuse
+                && !env_is("TLLM_GEMMA_GATED_M1", "0")
+                && extract_entries(src, &[GEMV_GATED_M1_NAME]).is_some();
+            if has_gated_m1 {
+                names.push(GEMV_GATED_M1_NAME);
+            }
+            let has_ple_m1 = major >= 8
+                && has_repack
+                && !no_g4_fuse
+                && !env_is("TLLM_GEMMA_PLE_M1", "0")
+                && extract_entries(src, &[PLE_GATE_MUL_M1_NAME, PLE_PROJ_M1_NAME]).is_some();
+            if has_ple_m1 {
+                names.push(PLE_GATE_MUL_M1_NAME);
+                names.push(PLE_PROJ_M1_NAME);
+            }
+            let has_attn_pipe_q8 = major >= 8
+                && has_attn
+                && !generic_only
+                && !no_g4_fuse
+                && env_is("TLLM_GEMMA_ATTN_Q8", "1")
+                && extract_entries(src, &ATTN_PIPE_Q8_NAMES).is_some();
+            if has_attn_pipe_q8 {
+                names.extend(ATTN_PIPE_Q8_NAMES);
+            }
+            let has_moe_scale_w = major >= 8 && !generic_only && extract_entries(src, &[MOE_SCALE_W_NAME]).is_some();
+            if has_moe_scale_w {
+                names.push(MOE_SCALE_W_NAME);
             }
             if names.is_empty() {
                 tracing::warn!("gemma_k kernels missing from the embedded PTX (or disabled); using shared kernels");
@@ -6283,6 +7306,13 @@ pub mod gk {
             let post_add_norm_quant_q8 = if has_pan_q8 { m.load_function(PAN_Q8_NAME).ok() } else { None };
             let post_add_quant_q8 = if has_paq_q8 { m.load_function(PAQ_Q8_NAME).ok() } else { None };
             let gelu_mul_quant_q8 = if has_gmq_q8 { m.load_function(GMQ_Q8_NAME).ok() } else { None };
+            let gemv_m1_r2 = if has_m1_r2 { m.load_function(GEMV_M1_R2_NAME).ok() } else { None };
+            let gemv_gated_m1 = if has_gated_m1 { m.load_function(GEMV_GATED_M1_NAME).ok() } else { None };
+            let ple_gate_mul_m1 = if has_ple_m1 { m.load_function(PLE_GATE_MUL_M1_NAME).ok() } else { None };
+            let ple_proj_m1 = if has_ple_m1 { m.load_function(PLE_PROJ_M1_NAME).ok() } else { None };
+            let decode_attn_pipe_q8 =
+                if has_attn_pipe_q8 { Some([f(ATTN_PIPE_Q8_NAMES[0])?, f(ATTN_PIPE_Q8_NAMES[1])?]) } else { None };
+            let moe_scale_weights = if has_moe_scale_w { m.load_function(MOE_SCALE_W_NAME).ok() } else { None };
             Ok(Some(Self {
                 stream: stream.clone(),
                 qkv_post,
@@ -6293,6 +7323,12 @@ pub mod gk {
                 post_add_norm_quant_q8,
                 post_add_quant_q8,
                 gelu_mul_quant_q8,
+                gemv_m1_r2,
+                gemv_gated_m1,
+                ple_gate_mul_m1,
+                ple_proj_m1,
+                decode_attn_pipe_q8,
+                moe_scale_weights,
                 decode_attn,
                 attn_d128,
                 partials: stream.alloc_zeros::<f32>(if has_attn { PARTIALS_FLOATS } else { 1 })?,
@@ -6333,6 +7369,23 @@ pub mod gk {
             m: u32,
         ) -> Result<()> {
             let rk = self.repack.as_ref().context("repack not loaded")?;
+            let n_in = w.n_in as u32;
+            let n_out = w.n_out as u32;
+            let n_out_al = w.n_out_al as u32;
+            if m <= 1 && n_out >= 1024 {
+                if let Some(f_r2) = self.gemv_m1_r2.as_ref() {
+                    let cfg = LaunchConfig {
+                        grid_dim: (n_out.div_ceil(16), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut lb = self.stream.launch_builder(f_r2);
+                    lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&n_in).arg(&n_out).arg(&n_out_al);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(());
+                }
+            }
             let vi = if m <= 1 {
                 0
             } else if m <= 2 {
@@ -6342,12 +7395,100 @@ pub mod gk {
             } else {
                 3
             };
+            let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(&rk.gemv[vi]);
+            lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_out_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        #[inline]
+        pub fn has_gemv_gated_m1(&self) -> bool {
+            self.gemv_gated_m1.is_some()
+        }
+
+        /// Fused `m = 1` GeGLU + 40-byte `ActQ8` `gate_up` GEMV on `RepackedQ8`.
+        pub fn gemv_repacked_gated_m1(
+            &self,
+            out_act: &mut CudaSlice<u8>,
+            w: &RepackedQ8,
+            x_act: &CudaSlice<u8>,
+        ) -> Result<bool> {
+            let Some(fun) = self.gemv_gated_m1.as_ref() else { return Ok(false) };
+            let inter = w.n_out / 2;
+            if !inter.is_multiple_of(32) || !w.n_in.is_multiple_of(32) {
+                return Ok(false);
+            }
+            let n_in = w.n_in as u32;
+            let inter_u = inter as u32;
+            let n_out_al = w.n_out_al as u32;
+            let cfg = LaunchConfig { grid_dim: (inter_u / 32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(out_act).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&n_in).arg(&inter_u).arg(&n_out_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(true)
+        }
+
+        #[inline]
+        pub fn has_ple_m1(&self) -> bool {
+            self.ple_gate_mul_m1.is_some() && self.ple_proj_m1.is_some()
+        }
+
+        /// Fused `m = 1` PLE `inp_gate` GEMV + `gelu_tanh` + `* ple_tok` (`block = 64`, 2 rows/CTA).
+        pub fn ple_gate_mul_m1(
+            &self,
+            pe: &mut CudaSlice<f32>,
+            w: &RepackedQ8,
+            x_act: &CudaSlice<u8>,
+            ple_tok: &CudaSlice<f32>,
+        ) -> Result<()> {
+            let fun = self.ple_gate_mul_m1.as_ref().context("gemma_ple_gate_mul_m1 not loaded")?;
+            let n_in = w.n_in as u32;
+            let n_out = w.n_out as u32;
+            let n_out_al = w.n_out_al as u32;
+            let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(2), 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(pe).arg(&w.qs).arg(&w.scales).arg(x_act).arg(ple_tok).arg(&n_in).arg(&n_out).arg(&n_out_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        /// Fused `m = 1` PLE SMEM quantization of `pe` + 1-row/warp `ple_proj` GEMV.
+        pub fn ple_proj_m1(&self, y: &mut CudaSlice<f32>, w: &RepackedQ8, pe: &CudaSlice<f32>) -> Result<()> {
+            let fun = self.ple_proj_m1.as_ref().context("gemma_ple_proj_m1 not loaded")?;
             let n_in = w.n_in as u32;
             let n_out = w.n_out as u32;
             let n_out_al = w.n_out_al as u32;
             let cfg = LaunchConfig { grid_dim: (n_out.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            let mut lb = self.stream.launch_builder(&rk.gemv[vi]);
-            lb.arg(y).arg(&w.qs).arg(&w.scales).arg(x_act).arg(&m).arg(&n_in).arg(&n_out).arg(&n_out_al);
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(y).arg(&w.qs).arg(&w.scales).arg(pe).arg(&n_in).arg(&n_out).arg(&n_out_al);
+            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+            unsafe { lb.launch(cfg) }?;
+            Ok(())
+        }
+
+        #[inline]
+        pub fn has_moe_scale_weights(&self) -> bool {
+            self.moe_scale_weights.is_some()
+        }
+
+        /// In-place `top_weights[i] *= down_scales[top_ids[i]]` for Gemma 4 MoE `ffn_down_exps.scale`.
+        pub fn moe_scale_weights(
+            &self,
+            top_weights: &mut CudaSlice<f32>,
+            top_ids: &CudaSlice<u32>,
+            down_scales: &CudaSlice<f32>,
+            n_pairs: u32,
+            n_experts: u32,
+        ) -> Result<()> {
+            let fun = self.moe_scale_weights.as_ref().context("gemma_moe_scale_weights not loaded")?;
+            let cfg =
+                LaunchConfig { grid_dim: (n_pairs.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut lb = self.stream.launch_builder(fun);
+            lb.arg(top_weights).arg(top_ids).arg(down_scales).arg(&n_pairs).arg(&n_experts);
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())
@@ -7061,12 +8202,26 @@ pub mod gk {
             let n_sub = (n_q_heads / n_kv_heads).div_ceil(GH).max(1);
             let ctas = (batch * n_kv_heads * n_sub).max(1);
             let eff = if window > 0 { max_seq_len.min(window) } else { max_seq_len };
-            // Keys per CTA floor: one ring's worth per warp (pipelined: 2 x (S * KC) per warp).
-            let min_keys = match (self.pipelined && head_dim != 128, head_dim == 512) {
-                (true, false) => 64,
-                (true, true) => 32,
-                (false, false) => 32,
-                (false, true) => 16,
+            // Keys per CTA floor: tunable via `TLLM_GEMMA_ATTN_MIN_KEYS`.
+            // Wave 12A: `32` (hd=256) / `16` (hd=512) doubles SM occupancy on short/medium B=1
+            // contexts (where fused `decode_reduce_act_q8` outputs ActQ8 directly) while keeping
+            // large-batch `n_splits` naturally bounded by `(3 * num_sms) / ctas`.
+            static MIN_KEYS_ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            let env_mk = *MIN_KEYS_ENV
+                .get_or_init(|| std::env::var("TLLM_GEMMA_ATTN_MIN_KEYS").ok().and_then(|v| v.parse().ok()));
+            let min_keys = if let Some(mk) = env_mk {
+                if head_dim == 512 {
+                    (mk / 2).max(8)
+                } else {
+                    mk.max(8)
+                }
+            } else {
+                match (self.pipelined && head_dim != 128, head_dim == 512) {
+                    (true, false) => 32,
+                    (true, true) => 16,
+                    (false, false) => 32,
+                    (false, true) => 16,
+                }
             };
             let mut n = (3 * self.num_sms).div_ceil(ctas).min(eff.div_ceil(min_keys)).clamp(1, 64);
             let per_split = (batch * n_q_heads) as usize * (2 + head_dim as usize);
@@ -7127,7 +8282,7 @@ pub mod gk {
         pub fn decode_attn_maybe_act(
             &self,
             out: &mut CudaSlice<f32>,
-            out_act: Option<&mut CudaSlice<u8>>,
+            mut out_act: Option<&mut CudaSlice<u8>>,
             q: &CudaSlice<f32>,
             k_pool: &CudaSlice<u8>,
             v_pool: &CudaSlice<u8>,
@@ -7159,6 +8314,36 @@ pub mod gk {
                 window,
             );
             let n_sub = (n_q_heads / n_kv_heads).div_ceil(GH).max(1);
+            // Wave 12A: when `n_splits == 1` and `out_act` is requested, run fused `ActQ8`-output
+            // pipelined decode attention (eliminates FP32 `attn` write/read + `quantize_act_q8` launch!).
+            if n_splits == 1 && (head_dim == 256 || head_dim == 512) {
+                if let (Some(act), Some(q8_fs)) = (out_act.as_deref_mut(), self.decode_attn_pipe_q8.as_ref()) {
+                    let fun = if head_dim == 512 { &q8_fs[1] } else { &q8_fs[0] };
+                    let cfg = LaunchConfig {
+                        grid_dim: (batch * n_kv_heads * n_sub, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut lb = self.stream.launch_builder(fun);
+                    lb.arg(act)
+                        .arg(q)
+                        .arg(k_pool)
+                        .arg(v_pool)
+                        .arg(block_tables)
+                        .arg(seq_lens)
+                        .arg(&max_blocks_per_seq)
+                        .arg(&block_size)
+                        .arg(&n_q_heads)
+                        .arg(&n_kv_heads)
+                        .arg(&scale)
+                        .arg(&window)
+                        .arg(&softcap)
+                        .arg(&kv_dtype);
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
+                    unsafe { lb.launch(cfg) }?;
+                    return Ok(true);
+                }
+            }
             let f = match (head_dim, &self.attn_d128) {
                 (128, Some(f128)) => f128,
                 (512, _) => &attn_fs[1],
@@ -7940,6 +9125,262 @@ mod tests {
         for i in 0..positions.len() * half {
             assert!((c2[i] - ref_c2[i]).abs() < 1e-6, "at cos mismatch at {i}: {} vs {}", c2[i], ref_c2[i]);
             assert!((s2[i] - ref_s2[i]).abs() < 1e-6, "at sin mismatch at {i}: {} vs {}", s2[i], ref_s2[i]);
+        }
+    }
+
+    /// Build a minimal synthetic Gemma 4 GGUF in memory to verify `GemmaConfig::from_gguf` for
+    /// non-PLE dense (`12B`/`27B`/`31B`) and MoE (`26B-A4B`) metadata shapes.
+    fn write_synthetic_gemma4_gguf(
+        n_layers: u32,
+        hidden: u32,
+        n_ff: u32,
+        n_ple: Option<u32>,
+        n_experts: Option<(u32, u32, u32)>,
+        shared_kv: u32,
+    ) -> std::path::PathBuf {
+        use std::io::Write;
+        fn put_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn put_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+            put_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+            put_str(buf, v);
+        }
+        fn put_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+            put_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+            put_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_kv_bool_arr(buf: &mut Vec<u8>, k: &str, vals: &[bool]) {
+            put_str(buf, k);
+            buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+            buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &b in vals {
+                buf.push(u8::from(b));
+            }
+        }
+        let mut kvs: Vec<u8> = Vec::new();
+        let mut n_kv = 0u64;
+        put_kv_str(&mut kvs, "general.architecture", "gemma4");
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.block_count", n_layers);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.embedding_length", hidden);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.attention.head_count", 16);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.attention.head_count_kv", 4);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.attention.key_length", 512);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.attention.key_length_swa", 256);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.vocab_size", 262144);
+        n_kv += 1;
+        put_kv_u32(&mut kvs, "gemma4.attention.sliding_window", 1024);
+        n_kv += 1;
+        put_kv_f32(&mut kvs, "gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+        n_kv += 1;
+        put_kv_f32(&mut kvs, "gemma4.final_logit_softcapping", 30.0);
+        n_kv += 1;
+        if shared_kv > 0 {
+            put_kv_u32(&mut kvs, "gemma4.attention.shared_kv_layers", shared_kv);
+            n_kv += 1;
+        }
+        if let Some(np) = n_ple {
+            put_kv_u32(&mut kvs, "gemma4.embedding_length_per_layer_input", np);
+            n_kv += 1;
+        }
+        if let Some((ne, neu, nffe)) = n_experts {
+            put_kv_u32(&mut kvs, "gemma4.expert_count", ne);
+            put_kv_u32(&mut kvs, "gemma4.expert_used_count", neu);
+            put_kv_u32(&mut kvs, "gemma4.expert_feed_forward_length", nffe);
+            n_kv += 3;
+        }
+        let swa: Vec<bool> = (0..n_layers).map(|i| (i + 1) % 6 != 0).collect();
+        put_kv_bool_arr(&mut kvs, "gemma4.attention.sliding_window_pattern", &swa);
+        n_kv += 1;
+
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&(n_layers as u64).to_le_bytes()); // n_tensors
+        buf.extend_from_slice(&n_kv.to_le_bytes());
+        buf.extend_from_slice(&kvs);
+        for i in 0..n_layers {
+            put_str(&mut buf, &format!("blk.{i}.ffn_up.weight"));
+            buf.extend_from_slice(&2u32.to_le_bytes()); // 2-D
+            buf.extend_from_slice(&(hidden as u64).to_le_bytes());
+            buf.extend_from_slice(&(n_ff as u64).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        }
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + 64, 0);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("tllm_gemma4_cfg_{}_{id}.gguf", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        path
+    }
+
+    #[test]
+    fn gemma4_non_ple_dense_and_moe_config_parsing() {
+        // 1. Non-PLE dense (Gemma 4 31B shape: 60 layers, hidden=5376, no PLE key -> n_ple == 0!).
+        let p_dense = write_synthetic_gemma4_gguf(60, 5376, 21504, None, None, 0);
+        let g_dense = Gguf::open(&p_dense).unwrap();
+        let cfg_dense = GemmaConfig::from_gguf(&g_dense).unwrap();
+        let _ = std::fs::remove_file(&p_dense);
+        assert_eq!(cfg_dense.n_layers, 60);
+        assert_eq!(cfg_dense.hidden, 5376);
+        assert_eq!(cfg_dense.n_ple, 0, "missing embedding_length_per_layer_input must default to 0");
+        assert_eq!(cfg_dense.n_experts, 0);
+        assert_eq!(cfg_dense.n_experts_used, 0);
+        assert_eq!(cfg_dense.expert_intermediate, 0);
+        assert_eq!(cfg_dense.own_kv_layers, 60);
+        assert_eq!(cfg_dense.intermediate[0], 21504);
+
+        // 2. Gemma 4 MoE (26B-A4B shape: 30 layers, hidden=2816, 128 experts, top_k=8, exp_ff=704, no PLE).
+        let p_moe = write_synthetic_gemma4_gguf(30, 2816, 2112, None, Some((128, 8, 704)), 0);
+        let g_moe = Gguf::open(&p_moe).unwrap();
+        let cfg_moe = GemmaConfig::from_gguf(&g_moe).unwrap();
+        let _ = std::fs::remove_file(&p_moe);
+        assert_eq!(cfg_moe.n_layers, 30);
+        assert_eq!(cfg_moe.hidden, 2816);
+        assert_eq!(cfg_moe.n_ple, 0);
+        assert_eq!(cfg_moe.n_experts, 128);
+        assert_eq!(cfg_moe.n_experts_used, 8);
+        assert_eq!(cfg_moe.expert_intermediate, 704);
+        assert_eq!(cfg_moe.intermediate.len(), 30);
+        assert_eq!(cfg_moe.intermediate[29], 2112);
+
+        // 3. Explicit PLE model (E4B shape: 42 layers, n_ple=256, 18 shared KV layers).
+        let p_ple = write_synthetic_gemma4_gguf(42, 2560, 10240, Some(256), None, 18);
+        let g_ple = Gguf::open(&p_ple).unwrap();
+        let cfg_ple = GemmaConfig::from_gguf(&g_ple).unwrap();
+        let _ = std::fs::remove_file(&p_ple);
+        assert_eq!(cfg_ple.n_ple, 256);
+        assert_eq!(cfg_ple.own_kv_layers, 24);
+        let (src_swa, src_glob) = cfg_ple.shared_kv_sources();
+        assert!(cfg_ple.is_swa[src_swa]);
+        assert!(!cfg_ple.is_swa[src_glob]);
+    }
+
+    #[test]
+    fn gemma4_moe_parallel_dense_and_routed_math_parity() {
+        // Golden parity check for Gemma 4 26B-A4B parallel dense + routed MoE math (`gemma4.cpp`):
+        // Verifies that:
+        //   (a) folding `1 / sqrt(hidden)` into `ffn_gate_inp.scale` matches unweighted `rms_norm * (1/sqrt(H)) * scale`,
+        //   (b) folding per-expert `ffn_down_exps.scale[e]` into normalized softmax top-k weights matches
+        //       scaling each expert's down projection output before weighted accumulation, and
+        //   (c) `x_out = (x + rms_norm(rms_norm(dense, post_1) + rms_norm(moe, post_2), post_ffw)) * out_scale`.
+        fn rms_norm(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
+            let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / (x.len() as f32);
+            let inv = 1.0 / (ss + eps).sqrt();
+            (0..x.len()).map(|i| x[i] * inv * w.map_or(1.0, |ww| ww[i])).collect()
+        }
+        fn gelu_tanh(v: f32) -> f32 {
+            let k = (2.0f32 / std::f32::consts::PI).sqrt();
+            0.5 * v * (1.0 + (k * (v + 0.044715 * v * v * v)).tanh())
+        }
+        fn matvec(w: &[f32], x: &[f32], n_out: usize) -> Vec<f32> {
+            let n_in = x.len();
+            (0..n_out).map(|r| (0..n_in).map(|c| w[r * n_in + c] * x[c]).sum()).collect()
+        }
+
+        let mut rng = Lcg(0x6E44_A4B0);
+        let (h, inter_d, n_exp, top_k, inter_e) = (16usize, 8usize, 6usize, 2usize, 6usize);
+        let eps = 1e-6f32;
+        let out_scale = 0.87f32;
+        let x: Vec<f32> = (0..h).map(|_| rng.f()).collect();
+        let ffn_norm: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let pre_norm_2: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let post_norm_1: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let post_norm_2: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let post_ffw_norm: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let gate_inp_s: Vec<f32> = (0..h).map(|_| 0.5 + 0.5 * rng.f()).collect();
+        let gate_inp_w: Vec<f32> = (0..n_exp * h).map(|_| rng.f()).collect();
+        let down_exps_s: Vec<f32> = (0..n_exp).map(|_| 0.25 + 1.5 * rng.f().abs()).collect();
+
+        let w_dg: Vec<f32> = (0..inter_d * h).map(|_| rng.f()).collect();
+        let w_du: Vec<f32> = (0..inter_d * h).map(|_| rng.f()).collect();
+        let w_dd: Vec<f32> = (0..h * inter_d).map(|_| rng.f()).collect();
+        let w_eg: Vec<Vec<f32>> = (0..n_exp).map(|_| (0..inter_e * h).map(|_| rng.f()).collect()).collect();
+        let w_eu: Vec<Vec<f32>> = (0..n_exp).map(|_| (0..inter_e * h).map(|_| rng.f()).collect()).collect();
+        let w_ed: Vec<Vec<f32>> = (0..n_exp).map(|_| (0..h * inter_e).map(|_| rng.f()).collect()).collect();
+
+        // --- Reference (`gemma4.cpp` literal op-by-op) ---
+        let h_d = rms_norm(&x, Some(&ffn_norm), eps);
+        let dg = matvec(&w_dg, &h_d, inter_d);
+        let du = matvec(&w_du, &h_d, inter_d);
+        let d_act: Vec<f32> = dg.iter().zip(&du).map(|(&g, &u)| gelu_tanh(g) * u).collect();
+        let cur_mlp_ref = rms_norm(&matvec(&w_dd, &d_act, h), Some(&post_norm_1), eps);
+
+        let r_unw = rms_norm(&x, None, eps);
+        let r_in_ref: Vec<f32> = r_unw.iter().zip(&gate_inp_s).map(|(&v, &s)| v / (h as f32).sqrt() * s).collect();
+        let logits_ref = matvec(&gate_inp_w, &r_in_ref, n_exp);
+        let mx = logits_ref.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits_ref.iter().map(|&v| (v - mx).exp()).collect();
+        let esum: f32 = exps.iter().sum();
+        let probs: Vec<f32> = exps.iter().map(|&v| v / esum).collect();
+        let mut order: Vec<usize> = (0..n_exp).collect();
+        order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+        let top_ids = &order[..top_k];
+        let wsum: f32 = top_ids.iter().map(|&e| probs[e]).sum();
+        let top_w_ref: Vec<f32> = top_ids.iter().map(|&e| probs[e] / wsum).collect();
+
+        let h_m = rms_norm(&x, Some(&pre_norm_2), eps);
+        let mut moe_acc_ref = vec![0.0f32; h];
+        for (slot, &e) in top_ids.iter().enumerate() {
+            let eg = matvec(&w_eg[e], &h_m, inter_e);
+            let eu = matvec(&w_eu[e], &h_m, inter_e);
+            let ea: Vec<f32> = eg.iter().zip(&eu).map(|(&g, &u)| gelu_tanh(g) * u).collect();
+            let ed = matvec(&w_ed[e], &ea, h);
+            // Reference applies `ffn_down_exps.scale[e]` to `ed`, then multiplies by router weight.
+            for j in 0..h {
+                moe_acc_ref[j] += (ed[j] * down_exps_s[e]) * top_w_ref[slot];
+            }
+        }
+        let cur_moe_ref = rms_norm(&moe_acc_ref, Some(&post_norm_2), eps);
+        let comb_ref: Vec<f32> = cur_mlp_ref.iter().zip(&cur_moe_ref).map(|(&a, &b)| a + b).collect();
+        let post_ref = rms_norm(&comb_ref, Some(&post_ffw_norm), eps);
+        let out_ref: Vec<f32> = x.iter().zip(&post_ref).map(|(&a, &b)| (a + b) * out_scale).collect();
+
+        // --- Implementation path (pre-folded router_scale_eff + folded top_weights * down_exps_s) ---
+        let router_scale_eff: Vec<f32> = gate_inp_s.iter().map(|&s| s / (h as f32).sqrt()).collect();
+        let r_in_imp = rms_norm(&x, Some(&router_scale_eff), eps);
+        let logits_imp = matvec(&gate_inp_w, &r_in_imp, n_exp);
+        let top_w_imp: Vec<f32> = top_ids.iter().zip(&top_w_ref).map(|(&e, &w)| w * down_exps_s[e]).collect();
+        for (a, b) in logits_ref.iter().zip(&logits_imp) {
+            assert!((a - b).abs() < 1e-6, "router logit mismatch: {a} vs {b}");
+        }
+        let mut moe_acc_imp = vec![0.0f32; h];
+        for (slot, &e) in top_ids.iter().enumerate() {
+            let eg = matvec(&w_eg[e], &h_m, inter_e);
+            let eu = matvec(&w_eu[e], &h_m, inter_e);
+            let ea: Vec<f32> = eg.iter().zip(&eu).map(|(&g, &u)| gelu_tanh(g) * u).collect();
+            let ed = matvec(&w_ed[e], &ea, h);
+            for j in 0..h {
+                moe_acc_imp[j] += ed[j] * top_w_imp[slot];
+            }
+        }
+        let cur_moe_imp = rms_norm(&moe_acc_imp, Some(&post_norm_2), eps);
+        let comb_imp: Vec<f32> = cur_mlp_ref.iter().zip(&cur_moe_imp).map(|(&a, &b)| a + b).collect();
+        let post_imp = rms_norm(&comb_imp, Some(&post_ffw_norm), eps);
+        let out_imp: Vec<f32> = x.iter().zip(&post_imp).map(|(&a, &b)| (a + b) * out_scale).collect();
+        for (i, (&a, &b)) in out_ref.iter().zip(&out_imp).enumerate() {
+            assert!((a - b).abs() < 1e-5, "parallel dense+MoE output mismatch at {i}: {a} vs {b}");
         }
     }
 }
