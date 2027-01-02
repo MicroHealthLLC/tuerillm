@@ -1617,7 +1617,9 @@ impl Dflash2Draft {
         let (h, hd, nq, nkv) = (c.hidden, c.head_dim, c.n_q_heads, c.n_kv_heads);
         let q_dim = nq * hd;
         let (m, hu) = (blk as u32, h as u32);
-        let use_dflash_attn = !c.causal
+        let causal_attn16 = std::env::var("TLLM_DFLASH_CAUSAL_ATTN16").is_ok_and(|v| v == "1");
+        let use_dflash_attn = (!c.causal
+            || (causal_attn16 && self.mmvq.as_ref().is_some_and(|mv| mv.has_dflash_attn16())))
             && self.mmvq.as_ref().is_some_and(|mv| mv.has_dflash_attn())
             && nq == nkv * 4
             && hd == 128
@@ -1884,7 +1886,7 @@ impl Dflash2Draft {
                     per as u32,
                 )?;
                 let act_attn = if use_attn16_q8 {
-                    mv.expect("checked").dflash_attn_opt(
+                    mv.expect("checked").dflash_attn_opt_causal(
                         kk.stream(),
                         None,
                         Some(&mut ws.x_act),
@@ -1895,13 +1897,15 @@ impl Dflash2Draft {
                         m,
                         nkv as u32,
                         scale,
+                        c.causal,
                     )?;
                     Some(&ws.x_act)
                 } else {
                     if use_dflash_attn {
-                        mv.expect("checked").dflash_attn(
+                        mv.expect("checked").dflash_attn_opt_causal(
                             kk.stream(),
-                            &mut ws.attn,
+                            Some(&mut ws.attn),
+                            None,
                             &ws.q,
                             &ws.k_write_ptrs[il],
                             &ws.v_write_ptrs[il],
@@ -1909,6 +1913,7 @@ impl Dflash2Draft {
                             m,
                             nkv as u32,
                             scale,
+                            c.causal,
                         )?;
                     } else {
                         kk.attn_decode_batched(

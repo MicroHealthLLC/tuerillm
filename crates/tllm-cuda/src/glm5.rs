@@ -39,13 +39,14 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::dflash::PinnedHostD2h;
 use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
+use crate::moe_cpu_avx2::{act_quant_q8_k, cpu_moe_batch_native, BlockQ8K, CpuActivation, CpuMoeNativeJob, QK_K};
 use crate::ptx::{Kernels, KERNELS_PTX, KERNELS_PTX_SM80};
 use crate::quant::{load_f32_vec, upload_padded, IsqMode, QuantWeight};
 use crate::tp::TpGroup;
 use crate::unified_moe::{
-    cpu_fallback_enabled, cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, order_misses_for_fetch,
-    probe_link_once, HybridShareController, MissFetchCandidate, PinnedPlane, SlotPlan, SlotTracker, TieredSlotPolicy,
-    UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_enabled, order_misses_for_fetch,
+    probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane, SlotPlan, SlotTracker,
+    TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -613,10 +614,19 @@ fn load_tiered_i8_matrix(
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
     let n_local = hi - lo;
-    if matches!(t.ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S) {
+    if matches!(
+        t.ty,
+        GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::Q2K
+            | GgmlType::Q4K
+    ) {
         let (_kind, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
         let i8_per = b0 + b1 + b2;
-        if per < i8_per {
+        if per <= i8_per {
             let mut raw_host = PinnedPlane::zeros(n_local * per);
             raw_host.slice_mut(0, n_local * per).copy_from_slice(&raw[lo * per..hi * per]);
             let h2d = ctx.new_stream()?;
@@ -1029,8 +1039,8 @@ struct RouteOverlap {
     /// so they never alias `wave_ids_pin`/`wave_wts_pin` on the same layer before `self.s()` reads them.
     ids_h2d_pin: PinnedPlane,
     wts_h2d_pin: PinnedPlane,
-    wave_ids_pin: PinnedPlane,
-    wave_wts_pin: PinnedPlane,
+    wave_ids_pin: [PinnedPlane; 2],
+    wave_wts_pin: [PinnedPlane; 2],
     wave_ids_dev: CudaSlice<u32>,
     wave_wts_dev: CudaSlice<f32>,
     wave_seen: Vec<u32>,
@@ -1046,23 +1056,13 @@ struct RouteOverlap {
     cpu_partial_pin: PinnedPlane,
     cpu_ev: Option<CudaEvent>,
     cpu_d2h_done_ev: Option<CudaEvent>,
-    cpu_gate_host: Vec<f32>,
-    cpu_up_host: Vec<f32>,
-    cpu_down_host: Vec<f32>,
     cpu_partial_host: Vec<f32>,
     cpu_fallback_eids: Vec<usize>,
     cpu_row_wt_tmp: Vec<(usize, f32)>,
 }
 
 impl RouteOverlap {
-    fn new(
-        s: &Arc<CudaStream>,
-        max_rows: usize,
-        top_k: usize,
-        n_experts: usize,
-        cpu_x_bytes: usize,
-        max_n_ff: usize,
-    ) -> Result<Self> {
+    fn new(s: &Arc<CudaStream>, max_rows: usize, top_k: usize, n_experts: usize, cpu_x_bytes: usize) -> Result<Self> {
         let ctx = s.context();
         let d2h_stream = ctx.new_stream()?;
         let ev_flags = Some(cu::CUevent_flags::CU_EVENT_DISABLE_TIMING);
@@ -1083,8 +1083,8 @@ impl RouteOverlap {
             wts_pin: PinnedHostD2h::new(ctx, pair_bytes),
             ids_h2d_pin: PinnedPlane::zeros(pair_bytes),
             wts_h2d_pin: PinnedPlane::zeros(pair_bytes),
-            wave_ids_pin: PinnedPlane::zeros(pair_bytes),
-            wave_wts_pin: PinnedPlane::zeros(pair_bytes),
+            wave_ids_pin: [PinnedPlane::zeros(pair_bytes), PinnedPlane::zeros(pair_bytes)],
+            wave_wts_pin: [PinnedPlane::zeros(pair_bytes), PinnedPlane::zeros(pair_bytes)],
             wave_ids_dev: alloc_u(s, max_pairs)?,
             wave_wts_dev: alloc_f(s, max_pairs)?,
             wave_seen: vec![0u32; n_experts.max(1)],
@@ -1099,9 +1099,6 @@ impl RouteOverlap {
             cpu_partial_pin: PinnedPlane::zeros(cpu_x_bytes),
             cpu_ev,
             cpu_d2h_done_ev,
-            cpu_gate_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
-            cpu_up_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
-            cpu_down_host: Vec::with_capacity(if has_cpu_buf { hidden } else { 0 }),
             cpu_partial_host: Vec::with_capacity(hidden),
             cpu_fallback_eids: Vec::with_capacity(max_pairs),
             cpu_row_wt_tmp: Vec::with_capacity(max_pairs),
@@ -1400,7 +1397,10 @@ pub struct Glm5Backend {
     /// Per-rank, per-layer flag: true when the previous step overflowed `n_slots` (suppresses
     /// speculative `il+1` prefetch to avoid PCIe ping-pong thrashing).
     last_overflow: Vec<Vec<bool>>,
+    #[allow(dead_code)]
     hybrid: HybridShareController,
+    bus_tuner: BusShareTuner,
+    scratch_arenas: Vec<TieredScratchArena>,
     alloc: BlockAllocator,
     seqs: HashMap<SeqId, SeqState>,
     idx_freqs: Vec<f64>,
@@ -2188,10 +2188,12 @@ impl Glm5Backend {
                             as u64;
                         let ptr_table_bytes =
                             (3 * cfg.n_experts * std::mem::size_of::<u64>() * rem_tiered.max(1)) as u64;
+                        let scratch_arena_reserve = (2 * cfg.top_k.min(16)) as u64 * slot_bytes;
                         let headroom = tiered_reserve
                             .saturating_add(state_reserve)
                             .saturating_add(scratch_est_bytes)
                             .saturating_add(ptr_table_bytes)
+                            .saturating_add(scratch_arena_reserve)
                             .saturating_add(slot_bytes);
                         let cur_free = s.context().mem_get_info()?.0 as u64;
                         ensure!(
@@ -2347,9 +2349,9 @@ impl Glm5Backend {
         for d in &devs {
             d.s.synchronize()?;
         }
-        let hybrid = if total_tiered > 0 {
+        let (hybrid, bus_tuner) = if total_tiered > 0 {
             let link_gbs = probe_link_once(devs[0].s.context(), &devs[0].s);
-            let all_tiered_pinned = cpu_fallback_enabled()
+            let all_tiered_pinned = moe_hybrid_enabled()
                 && devs.iter().all(|d| {
                     d.layers.iter().all(|l| match &l.ffn {
                         FfnW::Moe { experts: MoeExperts::Tiered { layer, .. }, .. } => !layer.borrow().is_nvme(),
@@ -2362,14 +2364,17 @@ impl Glm5Backend {
                 link_gbs = format_args!("{link_gbs:.2}"),
                 dyn_margin = fr_mg,
                 dyn_decay = decay,
-                gpu_only,
+                hybrid_enabled = all_tiered_pinned,
                 cpu_threads = if gpu_only { 0 } else { moe_cpu_threads() },
-                "glm5: probed PCIe H2D link for tiered MoE HybridShareController"
+                "glm5: probed PCIe H2D link for tiered MoE BusShareTuner"
             );
-            HybridShareController::new(link_gbs, 1.0, gpu_only)
+            (HybridShareController::new(link_gbs, 1.0, gpu_only), BusShareTuner::new(all_tiered_pinned))
         } else {
-            HybridShareController::default()
+            (HybridShareController::default(), BusShareTuner::new(false))
         };
+        let scratch_cap = cfg.top_k.min(16);
+        let scratch_arenas: Vec<TieredScratchArena> =
+            devs.iter().map(|d| TieredScratchArena::new(d.s.context(), scratch_cap)).collect();
 
         tracing::info!(
             "glm5: loaded on {w} GPU(s) in {:.1}s ({}L [{} KDA + {} DSA MLA], {} dense + {} MoE, {} experts top-{}+{}; \
@@ -2403,6 +2408,8 @@ impl Glm5Backend {
             last_active_eids,
             last_overflow,
             hybrid,
+            bus_tuner,
+            scratch_arenas,
             alloc: BlockAllocator::new(n_kv_blocks),
             seqs: HashMap::new(),
             idx_freqs,
@@ -2474,7 +2481,7 @@ impl Glm5Backend {
             matches!(l.ffn, FfnW::Moe { experts: MoeExperts::ResidentUnified(_) | MoeExperts::Tiered { .. }, .. })
         });
         let has_tiered = layers.iter().any(|l| matches!(l.ffn, FfnW::Moe { experts: MoeExperts::Tiered { .. }, .. }));
-        let cpu_x_bytes = if has_tiered && cpu_fallback_enabled() { r * n * 4 } else { 0 };
+        let cpu_x_bytes = if has_tiered && moe_hybrid_enabled() { r * n * 4 } else { 0 };
         let idx_h = c.idx_heads.max(1);
         let idx_d = c.idx_dim.max(1);
         let idx_tk = c.idx_top_k.max(1);
@@ -2543,7 +2550,7 @@ impl Glm5Backend {
             ntiles: u(1)?,
             i8_tiles: if has_i8_moe { Some(u((c.n_experts + (r * tk).div_ceil(16) + 1) * 4)?) } else { None },
             i8_up: if has_i8_moe { Some(f(r * tk * max_n_ff)?) } else { None },
-            route_ov: RouteOverlap::new(s, r, tk, c.n_experts, cpu_x_bytes, max_n_ff)?,
+            route_ov: RouteOverlap::new(s, r, tk, c.n_experts, cpu_x_bytes)?,
             a_xn: act(r * n)?,
             a_di: act(r * di.max(mla.n_heads * mla.v_dim))?,
             a_kda_lora: act(r * max_kda_rank)?,
@@ -3139,9 +3146,348 @@ impl Ctx<'_> {
         self.mm(&sh.down, out, &sc.dense_m, &sc.a_dense, ok_sm, rows)
     }
 
-    /// Execute a tiered [`UnifiedMoeLayer`] using already-synced `sc.route_ov.ids_host_tmp`,
-    /// reusable `wave_ids_dev`/`wave_wts_dev`, exact `BM=16` tile counts, and Wave 6A/6E
-    /// hybrid CPU+GPU cold-expert overlap.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_tiered_wave_subset(
+        &self,
+        sc: &mut Scratch,
+        n_ff: usize,
+        um_ref: &UnifiedMoeLayer,
+        out: &mut CudaSlice<f32>,
+        limit: f32,
+        wave_eids: &[usize],
+        pin_slot: usize,
+        fast_unfiltered: bool,
+        wts_loaded: &mut bool,
+    ) -> Result<()> {
+        let c = self.c;
+        let rows = self.rows;
+        let i8m = self.d.i8moe.as_ref().context("glm5 tiered MoE requires I8MoeKernels")?;
+        let n_pairs = rows * c.top_k;
+        let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
+        let i8_tiles = sc.i8_tiles.as_mut().context("glm5 tiered MoE missing i8_tiles scratch")?;
+        let i8_up = sc.i8_up.as_mut().context("glm5 tiered MoE missing i8_up scratch")?;
+        let gate = um_ref.gate.as_ref().context("glm5 tiered MoE missing gate matrix")?;
+        if rows == 1 {
+            if fast_unfiltered {
+                gate.launch(
+                    i8m,
+                    self.s(),
+                    1,
+                    &mut sc.mid,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    0,
+                    false,
+                    false,
+                )?;
+                um_ref.up.launch(
+                    i8m,
+                    self.s(),
+                    1,
+                    i8_up,
+                    &sc.a_xn,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    None,
+                    c.top_k,
+                    0,
+                    false,
+                    false,
+                )?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
+                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
+                um_ref.down.launch(
+                    i8m,
+                    self.s(),
+                    1,
+                    out,
+                    &sc.a_mid,
+                    &sc.ids,
+                    i8_tiles,
+                    &sc.ntiles,
+                    &sc.order,
+                    Some(&sc.wts),
+                    c.top_k,
+                    0,
+                    true,
+                    true,
+                )?;
+                return Ok(());
+            }
+            if !*wts_loaded {
+                sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                *wts_loaded = true;
+            }
+            let gen = sc.route_ov.next_gen();
+            for &e in wave_eids {
+                if e < sc.route_ov.wave_seen.len() {
+                    sc.route_ov.wave_seen[e] = gen;
+                }
+            }
+            sc.route_ov.wave_ids_host.clear();
+            sc.route_ov.wave_wts_host.clear();
+            for (p, &eid) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                let e = eid as usize;
+                if (e_lo..e_hi).contains(&e) && e < sc.route_ov.wave_seen.len() && sc.route_ov.wave_seen[e] == gen {
+                    sc.route_ov.wave_ids_host.push(eid);
+                    sc.route_ov.wave_wts_host.push(sc.route_ov.wts_host_tmp[p]);
+                }
+            }
+            if sc.route_ov.wave_ids_host.is_empty() {
+                return Ok(());
+            }
+            let wave_k = sc.route_ov.wave_ids_host.len();
+            h2d_copy_async_slice(
+                self.s(),
+                &sc.route_ov.wave_ids_host,
+                &mut sc.route_ov.wave_ids_pin[pin_slot],
+                &mut sc.route_ov.wave_ids_dev,
+            )?;
+            h2d_copy_async_slice(
+                self.s(),
+                &sc.route_ov.wave_wts_host,
+                &mut sc.route_ov.wave_wts_pin[pin_slot],
+                &mut sc.route_ov.wave_wts_dev,
+            )?;
+            gate.launch(
+                i8m,
+                self.s(),
+                1,
+                &mut sc.mid,
+                &sc.a_xn,
+                &sc.route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                None,
+                wave_k,
+                0,
+                false,
+                false,
+            )?;
+            um_ref.up.launch(
+                i8m,
+                self.s(),
+                1,
+                i8_up,
+                &sc.a_xn,
+                &sc.route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                None,
+                wave_k,
+                0,
+                false,
+                false,
+            )?;
+            self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
+            self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (wave_k * n_ff / 32) as u32)?;
+            um_ref.down.launch(
+                i8m,
+                self.s(),
+                1,
+                out,
+                &sc.a_mid,
+                &sc.route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                Some(&sc.route_ov.wave_wts_dev),
+                wave_k,
+                0,
+                true,
+                true,
+            )?;
+            return Ok(());
+        }
+
+        let gen = sc.route_ov.next_gen();
+        for &e in wave_eids {
+            if e < sc.route_ov.wave_seen.len() {
+                sc.route_ov.wave_seen[e] = gen;
+                sc.route_ov.wave_counts[e] = 0;
+            }
+        }
+        sc.route_ov.wave_ids_host.clear();
+        let mut max_pair = 0usize;
+        let mut any_pair = false;
+        for (p, &eid) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+            let e = eid as usize;
+            if (e_lo..e_hi).contains(&e) && e < sc.route_ov.wave_seen.len() && sc.route_ov.wave_seen[e] == gen {
+                sc.route_ov.wave_ids_host.push(eid);
+                sc.route_ov.wave_counts[e] += 1;
+                max_pair = p;
+                any_pair = true;
+            } else {
+                sc.route_ov.wave_ids_host.push(u32::MAX);
+            }
+        }
+        let mut exact_tiles = 0usize;
+        for &e in wave_eids {
+            if e < sc.route_ov.wave_counts.len() {
+                let cnt = sc.route_ov.wave_counts[e];
+                if cnt > 0 {
+                    exact_tiles += cnt.div_ceil(16);
+                    sc.route_ov.wave_counts[e] = 0;
+                }
+            }
+        }
+        if !any_pair || exact_tiles == 0 {
+            return Ok(());
+        }
+        let active_span = (max_pair + 1) * n_ff;
+        h2d_copy_async_slice(
+            self.s(),
+            &sc.route_ov.wave_ids_host,
+            &mut sc.route_ov.wave_ids_pin[pin_slot],
+            &mut sc.route_ov.wave_ids_dev,
+        )?;
+        let _ = i8m.sort_pairs(
+            self.s(),
+            &mut sc.order,
+            i8_tiles,
+            &mut sc.ntiles,
+            &sc.route_ov.wave_ids_dev,
+            c.n_experts,
+            n_pairs,
+        )?;
+        gate.launch(
+            i8m,
+            self.s(),
+            rows,
+            &mut sc.mid,
+            &sc.a_xn,
+            &sc.route_ov.wave_ids_dev,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            exact_tiles,
+            false,
+            false,
+        )?;
+        um_ref.up.launch(
+            i8m,
+            self.s(),
+            rows,
+            i8_up,
+            &sc.a_xn,
+            &sc.route_ov.wave_ids_dev,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            None,
+            c.top_k,
+            exact_tiles,
+            false,
+            false,
+        )?;
+        self.swiglu_inplace(&mut sc.mid, i8_up, active_span, limit)?;
+        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (active_span / 32) as u32)?;
+        um_ref.down.launch(
+            i8m,
+            self.s(),
+            rows,
+            out,
+            &sc.a_mid,
+            &sc.route_ov.wave_ids_dev,
+            i8_tiles,
+            &sc.ntiles,
+            &sc.order,
+            Some(&sc.wts),
+            c.top_k,
+            exact_tiles,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Phase A of tiered MoE for GLM-5 (per rank, NO host sync): router + async D2H of `ids/wts`
+    /// (for `gating_func == 4`) or `logits_r` (for `gating_func != 4`) + quantize `a_xn` + shared expert.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_tiered_moe_phase_a(
+        &self,
+        sc: &mut Scratch,
+        ffn: &FfnW,
+        il: usize,
+        out: &mut CudaSlice<f32>,
+        rank0: bool,
+        ok_xn: bool,
+    ) -> Result<(bool, bool, bool)> {
+        let c = self.c;
+        let rows = self.rows;
+        let FfnW::Moe { router, bias, shared, n_ff_shared, .. } = ffn else {
+            bail!("glm5: launch_tiered_moe_phase_a called on dense layer {il}");
+        };
+        let (tk, ne) = (c.top_k as u32, c.n_experts as u32);
+        let sh_opt = if rank0 { shared.as_ref() } else { None };
+        let sh_lim = c.clamp_shared.get(il).copied().unwrap_or(0.0);
+        let n_pairs = rows * c.top_k;
+        router.matmul(self.k, &mut sc.logits_r, &sc.curn, None, rows as u32)?;
+
+        let mut a_xn_ready = ok_xn;
+        let (overlapped, want_wts_async) = if c.gating_func == 4 {
+            let (norm, e_lo, e_hi) = (c.norm_weights as u32, self.d.e_lo as u32, self.d.e_hi as u32);
+            let mut lb = self.s().launch_builder(&self.d.gk.route_sqrt_sp);
+            lb.arg(&mut sc.ids).arg(&mut sc.wts).arg(&sc.logits_r).arg(bias).arg(&ne).arg(&tk).arg(&norm);
+            lb.arg(&c.weights_scale).arg(&e_lo).arg(&e_hi);
+            // SAFETY: one warp per row; `ids` / `wts` hold `rows * top_k`.
+            unsafe { lb.launch(cfg1((rows as u32, 1), 32)) }?;
+            let want_wts = sc.route_ov.wts_pin.is_available();
+            let ov = if sc.route_ov.can_overlap() {
+                let route_ev = sc.route_ov.route_done_ev.as_ref().unwrap();
+                let d2h_ev = sc.route_ov.d2h_done_ev.as_ref().unwrap();
+                route_ev.record(self.s())?;
+                sc.route_ov.d2h_stream.wait(route_ev)?;
+                sc.route_ov.d2h_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.ids, 0, n_pairs, 0)?;
+                if want_wts {
+                    sc.route_ov.wts_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
+                }
+                d2h_ev.record(&sc.route_ov.d2h_stream)?;
+                true
+            } else {
+                false
+            };
+            (ov, want_wts && ov)
+        } else {
+            let n_lg = rows * c.n_experts;
+            let ov = if sc.route_ov.can_overlap() {
+                let route_ev = sc.route_ov.route_done_ev.as_ref().unwrap();
+                let d2h_ev = sc.route_ov.d2h_done_ev.as_ref().unwrap();
+                route_ev.record(self.s())?;
+                sc.route_ov.d2h_stream.wait(route_ev)?;
+                sc.route_ov.d2h_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.logits_r, 0, n_lg, 0)?;
+                d2h_ev.record(&sc.route_ov.d2h_stream)?;
+                true
+            } else {
+                false
+            };
+            (ov, false)
+        };
+
+        if !a_xn_ready && c.hidden.is_multiple_of(32) {
+            self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
+            a_xn_ready = true;
+        }
+        if let Some(sh) = sh_opt {
+            self.run_shared_into(sc, sh, out, *n_ff_shared, sh_lim, ok_xn)?;
+        } else {
+            self.s().memset_zeros(&mut out.slice_mut(0..rows * c.hidden))?;
+        }
+        Ok((overlapped, want_wts_async, a_xn_ready))
+    }
+
+    /// Single-rank fallback tiered MoE execution.
     #[allow(clippy::too_many_arguments)]
     fn run_unified_tiered_moe(
         &self,
@@ -3149,7 +3495,7 @@ impl Ctx<'_> {
         n_ff: usize,
         unified: &std::cell::RefCell<UnifiedMoeLayer>,
         expert_blob_bytes: usize,
-        hybrid: &mut HybridShareController,
+        _hybrid: &mut HybridShareController,
         out: &mut CudaSlice<f32>,
         limit: f32,
         a_xn_ready: bool,
@@ -3159,7 +3505,6 @@ impl Ctx<'_> {
     ) -> Result<()> {
         let c = self.c;
         let rows = self.rows;
-        let i8m = self.d.i8moe.as_ref().context("glm5 tiered MoE requires I8MoeKernels")?;
         let n_pairs = rows * c.top_k;
         let (e_lo, e_hi) = (self.d.e_lo, self.d.e_hi);
         let mut active_eids = Vec::with_capacity(n_pairs);
@@ -3177,19 +3522,10 @@ impl Ctx<'_> {
         if !a_xn_ready {
             self.k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * c.hidden / 32) as u32)?;
         }
-
         let mut wts_loaded = wts_loaded_init;
         let mut um = unified.borrow_mut();
-        let layer_cpu_ok = !hybrid.gpu_only && cpu_fallback_enabled() && !um.is_nvme();
-        if layer_cpu_ok {
-            hybrid.apply_to_policy(&mut um.tracker.policy);
-            um.tracker.policy.gpu_only = false;
-        } else {
-            um.tracker.policy.gpu_only = true;
-        }
+        um.tracker.policy.gpu_only = true;
         let n_slots = um.tracker.n_slots();
-        // Order cold misses by (token_count desc, previous-step promotion earner desc, blob_bytes asc)
-        // before planning/queuing H2D fetches, and reuse `wave_counts` cleanly (zeroed on return).
         let ordered_unique = order_active_eids_for_fetch(
             &active_eids,
             last_eids,
@@ -3200,484 +3536,34 @@ impl Ctx<'_> {
         *last_overflow = ordered_unique.len() > n_slots;
         *last_eids =
             if *last_overflow { Vec::new() } else { cap_local_prefetch_eids(&ordered_unique, e_lo, e_hi, n_slots) };
-
-        let mut first_wave = true;
-        let run_wave = |sc: &mut Scratch,
-                        out: &mut CudaSlice<f32>,
-                        first_wave: &mut bool,
-                        wts_loaded: &mut bool,
-                        um_ref: &UnifiedMoeLayer,
-                        plan: &SlotPlan,
-                        has_cpu_fb: bool|
-         -> Result<()> {
-            let filter_gpu_pairs = !*first_wave || !plan.deferred_wave.is_empty() || has_cpu_fb;
-            let sync_after_wave = !plan.deferred_wave.is_empty();
-            *first_wave = false;
-            let i8_tiles = sc.i8_tiles.as_mut().context("glm5 tiered MoE missing i8_tiles scratch")?;
-            let i8_up = sc.i8_up.as_mut().context("glm5 tiered MoE missing i8_up scratch")?;
-            let gate = um_ref.gate.as_ref().context("glm5 tiered MoE missing gate matrix")?;
-            if rows == 1 {
-                if !filter_gpu_pairs {
-                    gate.launch(
-                        i8m,
-                        self.s(),
-                        1,
-                        &mut sc.mid,
-                        &sc.a_xn,
-                        &sc.ids,
-                        i8_tiles,
-                        &sc.ntiles,
-                        &sc.order,
-                        None,
-                        c.top_k,
-                        0,
-                        false,
-                        false,
-                    )?;
-                    um_ref.up.launch(
-                        i8m,
-                        self.s(),
-                        1,
-                        i8_up,
-                        &sc.a_xn,
-                        &sc.ids,
-                        i8_tiles,
-                        &sc.ntiles,
-                        &sc.order,
-                        None,
-                        c.top_k,
-                        0,
-                        false,
-                        false,
-                    )?;
-                    self.swiglu_inplace(&mut sc.mid, i8_up, n_pairs * n_ff, limit)?;
-                    self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (n_pairs * n_ff / 32) as u32)?;
-                    um_ref.down.launch(
-                        i8m,
-                        self.s(),
-                        1,
-                        out,
-                        &sc.a_mid,
-                        &sc.ids,
-                        i8_tiles,
-                        &sc.ntiles,
-                        &sc.order,
-                        Some(&sc.wts),
-                        c.top_k,
-                        0,
-                        true,
-                        true,
-                    )?;
-                } else {
-                    if !*wts_loaded {
-                        sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
-                        *wts_loaded = true;
-                    }
-                    let gen = sc.route_ov.next_gen();
-                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                        if e < sc.route_ov.wave_seen.len() {
-                            sc.route_ov.wave_seen[e] = gen;
-                        }
-                    }
-                    sc.route_ov.wave_ids_host.clear();
-                    sc.route_ov.wave_wts_host.clear();
-                    for (p, &eid) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
-                        let e = eid as usize;
-                        if (e_lo..e_hi).contains(&e)
-                            && e < sc.route_ov.wave_seen.len()
-                            && sc.route_ov.wave_seen[e] == gen
-                        {
-                            sc.route_ov.wave_ids_host.push(eid);
-                            sc.route_ov.wave_wts_host.push(sc.route_ov.wts_host_tmp[p]);
-                        }
-                    }
-                    if !sc.route_ov.wave_ids_host.is_empty() {
-                        let wave_k = sc.route_ov.wave_ids_host.len();
-                        h2d_copy_async_slice(
-                            self.s(),
-                            &sc.route_ov.wave_ids_host,
-                            &mut sc.route_ov.wave_ids_pin,
-                            &mut sc.route_ov.wave_ids_dev,
-                        )?;
-                        h2d_copy_async_slice(
-                            self.s(),
-                            &sc.route_ov.wave_wts_host,
-                            &mut sc.route_ov.wave_wts_pin,
-                            &mut sc.route_ov.wave_wts_dev,
-                        )?;
-                        gate.launch(
-                            i8m,
-                            self.s(),
-                            1,
-                            &mut sc.mid,
-                            &sc.a_xn,
-                            &sc.route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            None,
-                            wave_k,
-                            0,
-                            false,
-                            false,
-                        )?;
-                        um_ref.up.launch(
-                            i8m,
-                            self.s(),
-                            1,
-                            i8_up,
-                            &sc.a_xn,
-                            &sc.route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            None,
-                            wave_k,
-                            0,
-                            false,
-                            false,
-                        )?;
-                        self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
-                        self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (wave_k * n_ff / 32) as u32)?;
-                        um_ref.down.launch(
-                            i8m,
-                            self.s(),
-                            1,
-                            out,
-                            &sc.a_mid,
-                            &sc.route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            Some(&sc.route_ov.wave_wts_dev),
-                            wave_k,
-                            0,
-                            true,
-                            true,
-                        )?;
-                    }
-                }
-            } else {
-                // Filter foreign (and out-of-wave / CPU-fallback) experts to `u32::MAX` using reusable
-                // pinned/device buffers and compute exact `BM=16` tile counts to eliminate ~75-95% of empty CTAs.
-                let gen = sc.route_ov.next_gen();
-                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                    if e < sc.route_ov.wave_seen.len() {
-                        sc.route_ov.wave_seen[e] = gen;
-                        sc.route_ov.wave_counts[e] = 0;
-                    }
-                }
-                sc.route_ov.wave_ids_host.clear();
-                let mut max_pair = 0usize;
-                let mut any_pair = false;
-                for (p, &eid) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
-                    let e = eid as usize;
-                    if (e_lo..e_hi).contains(&e) && e < sc.route_ov.wave_seen.len() && sc.route_ov.wave_seen[e] == gen {
-                        sc.route_ov.wave_ids_host.push(eid);
-                        sc.route_ov.wave_counts[e] += 1;
-                        max_pair = p;
-                        any_pair = true;
-                    } else {
-                        sc.route_ov.wave_ids_host.push(u32::MAX);
-                    }
-                }
-                let mut exact_tiles = 0usize;
-                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                    if e < sc.route_ov.wave_counts.len() {
-                        let cnt = sc.route_ov.wave_counts[e];
-                        if cnt > 0 {
-                            exact_tiles += cnt.div_ceil(16);
-                            sc.route_ov.wave_counts[e] = 0;
-                        }
-                    }
-                }
-                if !any_pair || exact_tiles == 0 {
-                    return Ok(());
-                }
-                let active_span = (max_pair + 1) * n_ff;
-                h2d_copy_async_slice(
-                    self.s(),
-                    &sc.route_ov.wave_ids_host,
-                    &mut sc.route_ov.wave_ids_pin,
-                    &mut sc.route_ov.wave_ids_dev,
-                )?;
-                let _ = i8m.sort_pairs(
-                    self.s(),
-                    &mut sc.order,
-                    i8_tiles,
-                    &mut sc.ntiles,
-                    &sc.route_ov.wave_ids_dev,
-                    c.n_experts,
-                    n_pairs,
-                )?;
-                gate.launch(
-                    i8m,
-                    self.s(),
-                    rows,
-                    &mut sc.mid,
-                    &sc.a_xn,
-                    &sc.route_ov.wave_ids_dev,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    None,
-                    c.top_k,
-                    exact_tiles,
-                    false,
-                    false,
-                )?;
-                um_ref.up.launch(
-                    i8m,
-                    self.s(),
-                    rows,
-                    i8_up,
-                    &sc.a_xn,
-                    &sc.route_ov.wave_ids_dev,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    None,
-                    c.top_k,
-                    exact_tiles,
-                    false,
-                    false,
-                )?;
-                self.swiglu_inplace(&mut sc.mid, i8_up, active_span, limit)?;
-                self.k.quantize_act_q8(&mut sc.a_mid, &sc.mid, (active_span / 32) as u32)?;
-                um_ref.down.launch(
-                    i8m,
-                    self.s(),
-                    rows,
-                    out,
-                    &sc.a_mid,
-                    &sc.route_ov.wave_ids_dev,
-                    i8_tiles,
-                    &sc.ntiles,
-                    &sc.order,
-                    Some(&sc.wts),
-                    c.top_k,
-                    exact_tiles,
-                    true,
-                    true,
-                )?;
-            }
-            // Wait for this wave's kernels before any next wave's async H2D overwrites VRAM slots.
-            // Do NOT sync when only overlapping CPU fallback with this single GPU wave.
-            if sync_after_wave {
-                self.s().synchronize()?;
-            }
-            Ok(())
-        };
-
-        if um.is_resident() {
-            let empty = SlotPlan::empty();
-            run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &empty, false)?;
-        } else {
-            // Drive planning through `plan_step_with_share` so stochastic admission rounding
-            // replaces any `floor(share * misses)` truncation automatically when hybrid CPU
-            // fallback is active (`gpu_only: false`).
-            um.tracker.decay_step();
-            if let Some(hints) = um.prefetch_experts.clone() {
-                if !hints.is_empty() {
-                    let lead = um.prefetch_lead_ticks;
-                    um.tracker.protect_experts(&hints, lead);
-                }
-            }
-            let mut plan = um.tracker.plan_step_with_share(&ordered_unique, hybrid.share);
-
-            // Verify every `plan.cpu_fallback` expert has pinned host planes across all 3 matrices
-            // (gate/up/down). Any expert lacking host planes (e.g. NVMe-backed) is safely routed
-            // back through GPU deferred waves.
-            sc.route_ov.cpu_fallback_eids.clear();
-            if !plan.cpu_fallback.is_empty() {
-                let matrices_ok = matches!(
-                    (um.gate.as_ref(), &um.up, &um.down),
-                    (Some(UnifiedI8Matrix::Tiered(_)), UnifiedI8Matrix::Tiered(_), UnifiedI8Matrix::Tiered(_))
-                );
-                if layer_cpu_ok && matrices_ok {
-                    let g = match um.gate.as_ref() {
-                        Some(UnifiedI8Matrix::Tiered(m)) => m,
-                        _ => unreachable!(),
-                    };
-                    let u = match &um.up {
-                        UnifiedI8Matrix::Tiered(m) => m,
-                        _ => unreachable!(),
-                    };
-                    let d = match &um.down {
-                        UnifiedI8Matrix::Tiered(m) => m,
-                        _ => unreachable!(),
-                    };
-                    for eid in plan.cpu_fallback.drain(..) {
-                        if g.host_expert_planes(eid).is_some()
-                            && u.host_expert_planes(eid).is_some()
-                            && d.host_expert_planes(eid).is_some()
-                        {
-                            sc.route_ov.cpu_fallback_eids.push(eid);
-                        } else {
-                            plan.deferred_wave.push(eid);
-                        }
-                    }
-                } else {
-                    plan.deferred_wave.append(&mut plan.cpu_fallback);
-                }
-            }
-            let has_cpu_fb = !sc.route_ov.cpu_fallback_eids.is_empty();
-
-            // Queue async H2D staging for GPU-admitted misses first.
-            if !plan.load.is_empty() {
-                let _ = um.stage_loads_async(self.s(), &plan.load)?;
-            }
-
-            // Overlapped async D2H of `sc.curn` (+ `sc.wts` if not yet on host) ONLY when
-            // `plan.cpu_fallback` is non-empty, so 100%-hit steps pay zero extra traffic.
-            let x_elems = rows * c.hidden;
-            let cpu_x_async = if has_cpu_fb && sc.route_ov.cpu_x_pin.is_available() {
-                if let (Some(cpu_ev), Some(done_ev)) =
-                    (sc.route_ov.cpu_ev.as_ref(), sc.route_ov.cpu_d2h_done_ev.as_ref())
-                {
-                    cpu_ev.record(self.s())?;
-                    sc.route_ov.d2h_stream.wait(cpu_ev)?;
-                    sc.route_ov.cpu_x_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.curn, 0, x_elems, 0)?;
-                    if !wts_loaded && sc.route_ov.wts_pin.is_available() {
-                        sc.route_ov.wts_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
-                    }
-                    done_ev.record(&sc.route_ov.d2h_stream)?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
+        um.tracker.decay_step();
+        let mut plan = um.tracker.plan_step(&ordered_unique);
+        // Fence any prior lookahead prefetch before resident wave reads those slots.
+        um.wait_loads(self.s())?;
+        if !plan.load.is_empty() {
+            let _ = um.stage_step_async(&plan.load, &[], None)?;
+        }
+        if !plan.active_resident.is_empty() {
+            let res_eids: Vec<usize> = plan.active_resident.iter().map(|&(e, _)| e).collect();
+            let fast = plan.load.is_empty() && plan.deferred_wave.is_empty();
+            self.launch_tiered_wave_subset(sc, n_ff, &um, out, limit, &res_eids, 0, fast, &mut wts_loaded)?;
+        }
+        if !plan.load.is_empty() {
             um.wait_loads(self.s())?;
-            // Launch GPU wave asynchronously BEFORE running CPU cold-expert SwiGLU so both run
-            // simultaneously (`active_resident + plan.load` on GPU || `cpu_fallback` on AVX2 cores).
-            run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &plan, has_cpu_fb)?;
-
-            if has_cpu_fb {
-                let cpu_x_fallback_vec;
-                let cpu_x_slice: &[f32] = if cpu_x_async {
-                    sc.route_ov.cpu_d2h_done_ev.as_ref().unwrap().synchronize()?;
-                    if !wts_loaded && sc.route_ov.wts_pin.is_available() {
-                        sc.route_ov.wts_host_tmp.clear();
-                        // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `wts_pin`.
-                        let wsrc = unsafe { sc.route_ov.wts_pin.slice::<f32>(0, n_pairs) };
-                        sc.route_ov.wts_host_tmp.extend_from_slice(wsrc);
-                        wts_loaded = true;
-                    }
-                    // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `cpu_x_pin`.
-                    unsafe { sc.route_ov.cpu_x_pin.slice::<f32>(0, x_elems) }
-                } else {
-                    cpu_x_fallback_vec = self.s().clone_dtoh(&sc.curn.slice(0..x_elems))?;
-                    &cpu_x_fallback_vec
-                };
-                if !wts_loaded {
-                    sc.route_ov.wts_host_tmp = self.s().clone_dtoh(&sc.wts.slice(0..n_pairs))?;
-                }
-
-                let (
-                    Some(UnifiedI8Matrix::Tiered(g_mat)),
-                    UnifiedI8Matrix::Tiered(u_mat),
-                    UnifiedI8Matrix::Tiered(d_mat),
-                ) = (um.gate.as_ref(), &um.up, &um.down)
-                else {
-                    unreachable!("validated tiered matrices above")
-                };
-
-                let hidden = c.hidden;
-                sc.route_ov.cpu_partial_host.clear();
-                sc.route_ov.cpu_partial_host.resize(x_elems, 0.0);
-                sc.route_ov.cpu_gate_host.resize(n_ff, 0.0);
-                sc.route_ov.cpu_up_host.resize(n_ff, 0.0);
-                sc.route_ov.cpu_down_host.resize(hidden, 0.0);
-
-                let t_cpu = std::time::Instant::now();
-                let mut cpu_bytes = 0usize;
-                let exp_bytes = g_mat.expert_bytes() + u_mat.expert_bytes() + d_mat.expert_bytes();
-                for &eid in &sc.route_ov.cpu_fallback_eids {
-                    sc.route_ov.cpu_row_wt_tmp.clear();
-                    for (p, &id_u32) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
-                        if id_u32 as usize == eid {
-                            let row = p / c.top_k;
-                            let wt = sc.route_ov.wts_host_tmp[p];
-                            sc.route_ov.cpu_row_wt_tmp.push((row, wt));
-                        }
-                    }
-                    if sc.route_ov.cpu_row_wt_tmp.is_empty() {
-                        continue;
-                    }
-                    cpu_bytes += exp_bytes;
-                    if sc.route_ov.cpu_row_wt_tmp.len() == 1 {
-                        let (row, wt) = sc.route_ov.cpu_row_wt_tmp[0];
-                        let x_row = &cpu_x_slice[row * hidden..(row + 1) * hidden];
-                        g_mat.cpu_matvec_expert(eid, x_row, &mut sc.route_ov.cpu_gate_host)?;
-                        u_mat.cpu_matvec_expert(eid, x_row, &mut sc.route_ov.cpu_up_host)?;
-                        glm5_cpu_swiglu_inplace(&mut sc.route_ov.cpu_gate_host, &sc.route_ov.cpu_up_host, limit);
-                        d_mat.cpu_matvec_expert(eid, &sc.route_ov.cpu_gate_host, &mut sc.route_ov.cpu_down_host)?;
-                        let dst = &mut sc.route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
-                        for (o, &dv) in dst.iter_mut().zip(sc.route_ov.cpu_down_host.iter()) {
-                            *o += wt * dv;
-                        }
-                    } else {
-                        let r_cnt = sc.route_ov.cpu_row_wt_tmp.len();
-                        let xs: Vec<&[f32]> = sc
-                            .route_ov
-                            .cpu_row_wt_tmp
-                            .iter()
-                            .map(|&(row, _)| &cpu_x_slice[row * hidden..(row + 1) * hidden])
-                            .collect();
-                        let mut g_bufs = vec![0.0f32; r_cnt * n_ff];
-                        let mut u_bufs = vec![0.0f32; r_cnt * n_ff];
-                        {
-                            let mut gs: Vec<&mut [f32]> = g_bufs.chunks_exact_mut(n_ff).collect();
-                            g_mat.cpu_matvec_expert_batch(eid, &xs, &mut gs)?;
-                        }
-                        {
-                            let mut us: Vec<&mut [f32]> = u_bufs.chunks_exact_mut(n_ff).collect();
-                            u_mat.cpu_matvec_expert_batch(eid, &xs, &mut us)?;
-                        }
-                        glm5_cpu_swiglu_inplace(&mut g_bufs, &u_bufs, limit);
-                        let g_refs: Vec<&[f32]> = g_bufs.chunks_exact(n_ff).collect();
-                        let mut d_bufs = vec![0.0f32; r_cnt * hidden];
-                        {
-                            let mut ds: Vec<&mut [f32]> = d_bufs.chunks_exact_mut(hidden).collect();
-                            d_mat.cpu_matvec_expert_batch(eid, &g_refs, &mut ds)?;
-                        }
-                        for (ri, &(row, wt)) in sc.route_ov.cpu_row_wt_tmp.iter().enumerate() {
-                            let dst = &mut sc.route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
-                            let src = &d_bufs[ri * hidden..(ri + 1) * hidden];
-                            for (o, &dv) in dst.iter_mut().zip(src.iter()) {
-                                *o += wt * dv;
-                            }
-                        }
-                    }
-                }
-                let cpu_secs = t_cpu.elapsed().as_secs_f64();
-                if cpu_secs > 0.0 && cpu_bytes > 0 {
-                    hybrid.observe_cpu_bw((cpu_bytes as f64) / cpu_secs / 1e9);
-                }
+            um.set_staged_ptrs_active(true);
+            let miss_eids: Vec<usize> = plan.load.iter().map(|&(e, _)| e).collect();
+            self.launch_tiered_wave_subset(sc, n_ff, &um, out, limit, &miss_eids, 1, false, &mut wts_loaded)?;
+            um.finish_miss_wave(self.s(), None, 0, false)?;
+        }
+        while !plan.deferred_wave.is_empty() {
+            self.s().synchronize()?;
+            let next = std::mem::take(&mut plan.deferred_wave);
+            plan = um.stage_deferred_wave(self.s(), &next)?;
+            let eids: Vec<usize> = plan.active_resident.iter().chain(&plan.load).map(|&(e, _)| e).collect();
+            if eids.is_empty() {
+                break;
             }
-
-            while !plan.deferred_wave.is_empty() {
-                ensure!(um.tracker.n_slots() > 0, "glm5: deferred tiered experts remain with n_slots == 0");
-                let next = std::mem::take(&mut plan.deferred_wave);
-                plan = um.stage_deferred_wave(self.s(), &next)?;
-                if plan.load.is_empty() && plan.active_resident.is_empty() {
-                    break;
-                }
-                run_wave(sc, out, &mut first_wave, &mut wts_loaded, &um, &plan, false)?;
-            }
-
-            if has_cpu_fb {
-                h2d_copy_async_slice(
-                    self.s(),
-                    &sc.route_ov.cpu_partial_host[..x_elems],
-                    &mut sc.route_ov.cpu_partial_pin,
-                    &mut sc.mix_out,
-                )?;
-                self.k.add_assign(out, &sc.mix_out, x_elems as u32)?;
-            }
+            self.launch_tiered_wave_subset(sc, n_ff, &um, out, limit, &eids, 0, false, &mut wts_loaded)?;
         }
         Ok(())
     }
@@ -4100,6 +3986,484 @@ impl Glm5Backend {
         Ok(())
     }
 
+    /// Phase B of multi-GPU tiered MoE across ALL `w` ranks for GLM-5 (handles both `gating_func == 4`
+    /// and host group-limited sigmoid routing, with `BusShareTuner`, `TieredScratchArena`, resident-GPU ||
+    /// H2D overlap, and ONE merged 32-core AVX2 CPU batch using `CpuActivation::LingSilu`).
+    fn run_tiered_moe_phase_b_all_ranks(
+        &mut self,
+        il: usize,
+        start: usize,
+        rows: usize,
+        phase_a: &[(bool, bool, bool)],
+    ) -> Result<()> {
+        struct RankPlanState {
+            plan: SlotPlan,
+            wts_loaded: bool,
+            h2d_queued: bool,
+            scratch_bank: usize,
+            cpu_x_async: bool,
+            has_cpu_fb: bool,
+            should_observe: bool,
+        }
+
+        let c = &self.cfg;
+        let w = self.devs.len();
+        let hidden = c.hidden;
+        let n_pairs = rows * c.top_k;
+        let x_elems = rows * hidden;
+        let limit = c.clamp_exp.get(il).copied().unwrap_or(0.0);
+        let act_kind = CpuActivation::LingSilu { limit };
+
+        let mut states: Vec<RankPlanState> = Vec::with_capacity(w);
+        let mut any_cpu_fb = false;
+        let mut any_observe = false;
+
+        for gi in 0..w {
+            let _ = self.devs[gi].s.context().bind_to_thread();
+            let (overlapped, mut wts_loaded, a_xn_ready) = phase_a[gi];
+            let d = &self.devs[gi];
+            let k = &self.tp.kernels[gi];
+            let sc = &mut self.scs[gi];
+            let (e_lo, e_hi) = (d.e_lo, d.e_hi);
+            let ctx = Ctx { c, d, k, start, rows, table_stride: self.table_stride, score_cap: self.score_cap };
+            let FfnW::Moe { bias_host, experts, n_ff, .. } = &d.layers[il].ffn else {
+                bail!("glm5: run_tiered_moe_phase_b_all_ranks called on dense layer {il}");
+            };
+
+            if c.gating_func == 4 {
+                if overlapped {
+                    sc.route_ov.d2h_done_ev.as_ref().unwrap().synchronize()?;
+                    sc.route_ov.ids_host_tmp.clear();
+                    let src = unsafe { sc.route_ov.d2h_pin.slice::<u32>(0, n_pairs) };
+                    sc.route_ov.ids_host_tmp.extend_from_slice(src);
+                    if wts_loaded {
+                        sc.route_ov.wts_host_tmp.clear();
+                        let wsrc = unsafe { sc.route_ov.wts_pin.slice::<f32>(0, n_pairs) };
+                        sc.route_ov.wts_host_tmp.extend_from_slice(wsrc);
+                    }
+                } else {
+                    sc.route_ov.ids_host_tmp = d.s.clone_dtoh(&sc.ids.slice(0..n_pairs))?;
+                }
+            } else {
+                let n_lg = rows * c.n_experts;
+                if overlapped {
+                    sc.route_ov.d2h_done_ev.as_ref().unwrap().synchronize()?;
+                    sc.route_ov.logits_host_tmp.clear();
+                    let lg_src = unsafe { sc.route_ov.d2h_pin.slice::<f32>(0, n_lg) };
+                    sc.route_ov.logits_host_tmp.extend_from_slice(lg_src);
+                } else {
+                    sc.route_ov.logits_host_tmp = d.s.clone_dtoh(&sc.logits_r.slice(0..n_lg))?;
+                }
+                route_sigmoid_host(
+                    &sc.route_ov.logits_host_tmp,
+                    bias_host,
+                    rows,
+                    c.n_experts,
+                    c.top_k,
+                    c.n_groups,
+                    c.groups_used,
+                    c.norm_weights,
+                    c.weights_scale,
+                    e_lo,
+                    e_hi,
+                    &mut sc.route_ov.ids_host_tmp,
+                    &mut sc.route_ov.wts_host_tmp,
+                );
+                wts_loaded = true;
+                h2d_copy_async_slice(&d.s, &sc.route_ov.ids_host_tmp, &mut sc.route_ov.ids_h2d_pin, &mut sc.ids)?;
+                h2d_copy_async_slice(&d.s, &sc.route_ov.wts_host_tmp, &mut sc.route_ov.wts_h2d_pin, &mut sc.wts)?;
+            }
+
+            let mut active_eids = Vec::with_capacity(n_pairs);
+            for &eid in &sc.route_ov.ids_host_tmp[..n_pairs] {
+                let e = eid as usize;
+                if (e_lo..e_hi).contains(&e) {
+                    active_eids.push(e);
+                }
+            }
+            sc.route_ov.cpu_fallback_eids.clear();
+            if active_eids.is_empty() {
+                self.last_active_eids[gi][il].clear();
+                self.last_overflow[gi][il] = false;
+                states.push(RankPlanState {
+                    plan: SlotPlan::empty(),
+                    wts_loaded,
+                    h2d_queued: false,
+                    scratch_bank: 0,
+                    cpu_x_async: false,
+                    has_cpu_fb: false,
+                    should_observe: false,
+                });
+                continue;
+            }
+            if !a_xn_ready {
+                k.quantize_act_q8(&mut sc.a_xn, &sc.curn, (rows * hidden / 32) as u32)?;
+            }
+
+            let MoeExperts::Tiered { layer: unified, expert_blob_bytes, .. } = experts else {
+                bail!("glm5: run_tiered_moe_phase_b_all_ranks called on non-tiered layer {il}");
+            };
+            let mut um = unified.borrow_mut();
+            let n_slots = um.tracker.n_slots();
+            let scratch_cap = self.scratch_arenas[gi].cap();
+            let ordered_unique = order_active_eids_for_fetch(
+                &active_eids,
+                &self.last_active_eids[gi][il],
+                *expert_blob_bytes,
+                |e| um.tracker.resident_slot(e).is_some(),
+                &mut sc.route_ov.wave_counts,
+            );
+            self.last_overflow[gi][il] = ordered_unique.len() > n_slots + scratch_cap;
+            self.last_active_eids[gi][il] = if self.last_overflow[gi][il] {
+                Vec::new()
+            } else {
+                cap_local_prefetch_eids(&ordered_unique, e_lo, e_hi, n_slots)
+            };
+
+            let mut total_misses = 0usize;
+            let mut cpu_cap_misses = 0usize;
+            for &e in &ordered_unique {
+                if um.tracker.resident_slot(e).is_none() {
+                    total_misses += 1;
+                    if !um.is_nvme() && um.can_cpu_execute(e) {
+                        cpu_cap_misses += 1;
+                    }
+                }
+            }
+            let (gpu_budget, should_obs) = self.bus_tuner.split(rows, total_misses, cpu_cap_misses);
+            um.tracker.policy.gpu_only = gpu_budget >= total_misses;
+            um.tracker.decay_step();
+            if let Some(hints) = um.prefetch_experts.clone() {
+                if !hints.is_empty() {
+                    let lead = um.prefetch_lead_ticks;
+                    um.tracker.protect_experts(&hints, lead);
+                }
+            }
+            let mut plan = um.tracker.plan_step_with_budget(&ordered_unique, Some(gpu_budget), scratch_cap);
+            for eid in plan.cpu_fallback.drain(..) {
+                if !um.is_nvme() && um.can_cpu_execute(eid) {
+                    sc.route_ov.cpu_fallback_eids.push(eid);
+                } else {
+                    plan.deferred_wave.push(eid);
+                }
+            }
+            let has_cpu_fb = !sc.route_ov.cpu_fallback_eids.is_empty();
+            any_cpu_fb |= has_cpu_fb;
+            any_observe |= should_obs && has_cpu_fb && plan.has_gpu_misses();
+
+            // Fence any prior lookahead prefetch on `h2d` BEFORE overwriting `last_h2d_ev_idx`
+            // and BEFORE launching the resident wave on `d.s` (which reads prefetched slots!).
+            um.wait_loads(&d.s)?;
+            let (h2d_queued, scratch_bank) = if plan.has_gpu_misses() {
+                um.stage_step_async(&plan.load, &plan.scratch_load, Some(&mut self.scratch_arenas[gi]))?
+            } else {
+                (false, 0)
+            };
+
+            let cpu_x_async = if has_cpu_fb && sc.route_ov.cpu_x_pin.is_available() {
+                if let (Some(cpu_ev), Some(done_ev)) =
+                    (sc.route_ov.cpu_ev.as_ref(), sc.route_ov.cpu_d2h_done_ev.as_ref())
+                {
+                    cpu_ev.record(&d.s)?;
+                    sc.route_ov.d2h_stream.wait(cpu_ev)?;
+                    sc.route_ov.cpu_x_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.curn, 0, x_elems, 0)?;
+                    if !wts_loaded && sc.route_ov.wts_pin.is_available() {
+                        sc.route_ov.wts_pin.copy_from_slice_async(&sc.route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
+                    }
+                    done_ev.record(&sc.route_ov.d2h_stream)?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !plan.active_resident.is_empty() {
+                let res_eids: Vec<usize> = plan.active_resident.iter().map(|&(e, _)| e).collect();
+                let fast_unfiltered = !h2d_queued && !has_cpu_fb && plan.deferred_wave.is_empty();
+                ctx.launch_tiered_wave_subset(
+                    sc,
+                    *n_ff,
+                    &um,
+                    &mut self.ar_ffn[gi],
+                    limit,
+                    &res_eids,
+                    0,
+                    fast_unfiltered,
+                    &mut wts_loaded,
+                )?;
+            }
+
+            states.push(RankPlanState {
+                plan,
+                wts_loaded,
+                h2d_queued,
+                scratch_bank,
+                cpu_x_async,
+                has_cpu_fb,
+                should_observe: should_obs,
+            });
+        }
+
+        // Phase B2: ONE merged 32-core AVX2 CPU batch across all ranks.
+        if any_cpu_fb {
+            let n_sb_x = hidden / QK_K;
+            let mut rank_q8_acts: Vec<Vec<BlockQ8K>> = vec![Vec::new(); w];
+            let mut rank_x_f32_fallback: Vec<Vec<f32>> = vec![Vec::new(); w];
+
+            for gi in 0..w {
+                if !states[gi].has_cpu_fb {
+                    continue;
+                }
+                let _ = self.devs[gi].s.context().bind_to_thread();
+                let sc = &mut self.scs[gi];
+                if states[gi].cpu_x_async {
+                    sc.route_ov.cpu_d2h_done_ev.as_ref().unwrap().synchronize()?;
+                    if !states[gi].wts_loaded && sc.route_ov.wts_pin.is_available() {
+                        sc.route_ov.wts_host_tmp.clear();
+                        let wsrc = unsafe { sc.route_ov.wts_pin.slice::<f32>(0, n_pairs) };
+                        sc.route_ov.wts_host_tmp.extend_from_slice(wsrc);
+                        states[gi].wts_loaded = true;
+                    }
+                    let x_slice = unsafe { sc.route_ov.cpu_x_pin.slice::<f32>(0, x_elems) };
+                    if hidden.is_multiple_of(QK_K) {
+                        rank_q8_acts[gi].resize(rows * n_sb_x, BlockQ8K::default());
+                        for r in 0..rows {
+                            act_quant_q8_k(
+                                &x_slice[r * hidden..(r + 1) * hidden],
+                                &mut rank_q8_acts[gi][r * n_sb_x..(r + 1) * n_sb_x],
+                            );
+                        }
+                    } else {
+                        rank_x_f32_fallback[gi].extend_from_slice(x_slice);
+                    }
+                } else {
+                    let x_vec = self.devs[gi].s.clone_dtoh(&sc.curn.slice(0..x_elems))?;
+                    if hidden.is_multiple_of(QK_K) {
+                        rank_q8_acts[gi].resize(rows * n_sb_x, BlockQ8K::default());
+                        for r in 0..rows {
+                            act_quant_q8_k(
+                                &x_vec[r * hidden..(r + 1) * hidden],
+                                &mut rank_q8_acts[gi][r * n_sb_x..(r + 1) * n_sb_x],
+                            );
+                        }
+                    } else {
+                        rank_x_f32_fallback[gi] = x_vec;
+                    }
+                }
+                if !states[gi].wts_loaded {
+                    sc.route_ov.wts_host_tmp = self.devs[gi].s.clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                    states[gi].wts_loaded = true;
+                }
+                sc.route_ov.cpu_partial_host.clear();
+                sc.route_ov.cpu_partial_host.resize(x_elems, 0.0);
+            }
+
+            let um_refs: Vec<Option<(usize, std::cell::Ref<'_, UnifiedMoeLayer>)>> = (0..w)
+                .map(|gi| {
+                    if !states[gi].has_cpu_fb {
+                        return None;
+                    }
+                    match &self.devs[gi].layers[il].ffn {
+                        FfnW::Moe { experts: MoeExperts::Tiered { layer, .. }, n_ff, .. } => {
+                            Some((*n_ff, layer.borrow()))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+
+            let mut native_jobs: Vec<CpuMoeNativeJob<'_>> = Vec::new();
+            let mut legacy_jobs: Vec<(usize, usize)> = Vec::new();
+            for gi in 0..w {
+                if !states[gi].has_cpu_fb {
+                    continue;
+                }
+                let (n_ff, ref um) = *um_refs[gi].as_ref().expect("tiered layer");
+                let sc = &self.scs[gi];
+                let can_native_dims = hidden.is_multiple_of(QK_K) && n_ff.is_multiple_of(QK_K);
+                for &eid in &sc.route_ov.cpu_fallback_eids {
+                    if can_native_dims {
+                        if let Some((g_raw, u_raw, d_raw)) = um.native_expert_views(eid) {
+                            let mut tokens = Vec::new();
+                            for (p, &id_u32) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                                if id_u32 as usize == eid {
+                                    let row = p / c.top_k;
+                                    let wt = sc.route_ov.wts_host_tmp[p];
+                                    tokens.push((row, wt, &rank_q8_acts[gi][row * n_sb_x..(row + 1) * n_sb_x]));
+                                }
+                            }
+                            if !tokens.is_empty() {
+                                native_jobs.push(CpuMoeNativeJob {
+                                    rank: gi,
+                                    gate_raw: g_raw,
+                                    up_raw: u_raw,
+                                    down_raw: d_raw,
+                                    hidden,
+                                    n_ff,
+                                    act_kind,
+                                    tokens,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    legacy_jobs.push((gi, eid));
+                }
+            }
+
+            if !native_jobs.is_empty() {
+                let mut partial_slices: Vec<&mut [f32]> =
+                    self.scs.iter_mut().map(|sc| sc.route_ov.cpu_partial_host.as_mut_slice()).collect();
+                cpu_moe_batch_native(&native_jobs, &mut partial_slices)?;
+            }
+
+            for (gi, eid) in legacy_jobs {
+                let (n_ff, ref um) = *um_refs[gi].as_ref().expect("tiered layer");
+                let sc = &mut self.scs[gi];
+                let (
+                    Some(UnifiedI8Matrix::Tiered(g_mat)),
+                    UnifiedI8Matrix::Tiered(u_mat),
+                    UnifiedI8Matrix::Tiered(d_mat),
+                ) = (um.gate.as_ref(), &um.up, &um.down)
+                else {
+                    continue;
+                };
+                let x_slice: &[f32] = if !rank_x_f32_fallback[gi].is_empty() {
+                    &rank_x_f32_fallback[gi]
+                } else {
+                    unsafe { sc.route_ov.cpu_x_pin.slice::<f32>(0, x_elems) }
+                };
+                sc.route_ov.cpu_row_wt_tmp.clear();
+                for (p, &id_u32) in sc.route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                    if id_u32 as usize == eid {
+                        sc.route_ov.cpu_row_wt_tmp.push((p / c.top_k, sc.route_ov.wts_host_tmp[p]));
+                    }
+                }
+                if sc.route_ov.cpu_row_wt_tmp.is_empty() {
+                    continue;
+                }
+                let r_cnt = sc.route_ov.cpu_row_wt_tmp.len();
+                let xs: Vec<&[f32]> =
+                    sc.route_ov.cpu_row_wt_tmp.iter().map(|&(r, _)| &x_slice[r * hidden..(r + 1) * hidden]).collect();
+                let mut g_bufs = vec![0.0f32; r_cnt * n_ff];
+                let mut u_bufs = vec![0.0f32; r_cnt * n_ff];
+                {
+                    let mut gs: Vec<&mut [f32]> = g_bufs.chunks_exact_mut(n_ff).collect();
+                    g_mat.cpu_matvec_expert_batch(eid, &xs, &mut gs)?;
+                }
+                {
+                    let mut us: Vec<&mut [f32]> = u_bufs.chunks_exact_mut(n_ff).collect();
+                    u_mat.cpu_matvec_expert_batch(eid, &xs, &mut us)?;
+                }
+                glm5_cpu_swiglu_inplace(&mut g_bufs, &u_bufs, limit);
+                let g_refs: Vec<&[f32]> = g_bufs.chunks_exact(n_ff).collect();
+                let mut d_bufs = vec![0.0f32; r_cnt * hidden];
+                {
+                    let mut ds: Vec<&mut [f32]> = d_bufs.chunks_exact_mut(hidden).collect();
+                    d_mat.cpu_matvec_expert_batch(eid, &g_refs, &mut ds)?;
+                }
+                for (ri, &(row, wt)) in sc.route_ov.cpu_row_wt_tmp.iter().enumerate() {
+                    let dst = &mut sc.route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
+                    let src = &d_bufs[ri * hidden..(ri + 1) * hidden];
+                    for (o, &dv) in dst.iter_mut().zip(src.iter()) {
+                        *o += wt * dv;
+                    }
+                }
+            }
+
+            if any_observe {
+                let any_bus_busy = (0..w).any(|gi| {
+                    states[gi].should_observe
+                        && states[gi].h2d_queued
+                        && um_refs[gi].as_ref().is_some_and(|(_, u)| u.h2d_is_busy())
+                });
+                self.bus_tuner.observe(rows, any_bus_busy);
+            }
+            drop(um_refs);
+        }
+
+        // Phase B3: fence H2D, launch 4x parallel miss GPU waves, add CPU partials, prefetch il+1.
+        for gi in 0..w {
+            let _ = self.devs[gi].s.context().bind_to_thread();
+            let d = &self.devs[gi];
+            let k = &self.tp.kernels[gi];
+            let sc = &mut self.scs[gi];
+            let ctx = Ctx { c, d, k, start, rows, table_stride: self.table_stride, score_cap: self.score_cap };
+            let st_r = &mut states[gi];
+
+            if let FfnW::Moe { experts: MoeExperts::Tiered { layer: unified, .. }, n_ff, .. } = &d.layers[il].ffn {
+                let mut um = unified.borrow_mut();
+                if st_r.h2d_queued {
+                    um.wait_loads(&d.s)?;
+                    um.set_staged_ptrs_active(true);
+                    let miss_eids: Vec<usize> =
+                        st_r.plan.load.iter().chain(&st_r.plan.scratch_load).map(|&(e, _)| e).collect();
+                    ctx.launch_tiered_wave_subset(
+                        sc,
+                        *n_ff,
+                        &um,
+                        &mut self.ar_ffn[gi],
+                        limit,
+                        &miss_eids,
+                        1,
+                        false,
+                        &mut st_r.wts_loaded,
+                    )?;
+                    um.finish_miss_wave(
+                        &d.s,
+                        Some(&mut self.scratch_arenas[gi]),
+                        st_r.scratch_bank,
+                        !st_r.plan.scratch_load.is_empty(),
+                    )?;
+                }
+                while !st_r.plan.deferred_wave.is_empty() {
+                    ensure!(um.tracker.n_slots() > 0, "glm5: deferred tiered experts remain with n_slots == 0");
+                    d.s.synchronize()?;
+                    let next = std::mem::take(&mut st_r.plan.deferred_wave);
+                    st_r.plan = um.stage_deferred_wave(&d.s, &next)?;
+                    let eids: Vec<usize> =
+                        st_r.plan.active_resident.iter().chain(&st_r.plan.load).map(|&(e, _)| e).collect();
+                    if eids.is_empty() {
+                        break;
+                    }
+                    ctx.launch_tiered_wave_subset(
+                        sc,
+                        *n_ff,
+                        &um,
+                        &mut self.ar_ffn[gi],
+                        limit,
+                        &eids,
+                        0,
+                        false,
+                        &mut st_r.wts_loaded,
+                    )?;
+                }
+            }
+
+            if st_r.has_cpu_fb {
+                h2d_copy_async_slice(
+                    &d.s,
+                    &sc.route_ov.cpu_partial_host[..x_elems],
+                    &mut sc.route_ov.cpu_partial_pin,
+                    &mut sc.mix_out,
+                )?;
+                k.add_assign(&mut self.ar_ffn[gi], &sc.mix_out, x_elems as u32)?;
+            }
+
+            if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                Self::prefetch_tiered_layer(
+                    &self.devs[gi],
+                    il + 1,
+                    &self.last_active_eids[gi][il + 1],
+                    self.last_overflow[gi][il + 1],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn run_inner(
         &mut self,
         st: &mut SeqState,
@@ -4109,18 +4473,22 @@ impl Glm5Backend {
         overrides: &[(usize, Arc<Vec<f32>>)],
         want: Rows,
     ) -> Result<Vec<Vec<f32>>> {
-        let c = &self.cfg;
         let w = self.devs.len();
         let rows = tokens.len();
-        let n = c.hidden;
+        let n = self.cfg.hidden;
+        let n_layers = self.cfg.n_layers;
         let prof = self.prof;
         let t0 = std::time::Instant::now();
 
         let positions: Vec<usize> = (start..start + rows).collect();
         let row_pos_u32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
         let row_seg_u32 = vec![0u32; rows];
-        let mla_rope = if c.mla.qk_rope > 0 { rope_rows(&positions, c.mla.qk_rope, c.rope_theta) } else { Vec::new() };
-        let (idx_cos, idx_sin) = if c.idx_dim > 0 && c.mla.qk_rope > 0 {
+        let mla_rope = if self.cfg.mla.qk_rope > 0 {
+            rope_rows(&positions, self.cfg.mla.qk_rope, self.cfg.rope_theta)
+        } else {
+            Vec::new()
+        };
+        let (idx_cos, idx_sin) = if self.cfg.idx_dim > 0 && self.cfg.mla.qk_rope > 0 {
             cs_rows(&self.idx_freqs, &positions)
         } else {
             (Vec::new(), Vec::new())
@@ -4131,7 +4499,9 @@ impl Glm5Backend {
                 table_pad[i] = b;
             }
         }
-        let n_kda = c.n_kda_layers();
+        let n_kda = self.cfg.n_kda_layers();
+        let n_mla = self.cfg.n_mla_layers();
+        let qk_rope = self.cfg.mla.qk_rope;
 
         // ---- Upload step inputs & expand token embeddings across 4 HC streams ----
         for gi in 0..w {
@@ -4150,9 +4520,9 @@ impl Glm5Backend {
                 s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..conv_ptrs.len()))?;
                 s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..s_ptrs.len()))?;
             }
-            if c.n_mla_layers() > 0 {
-                if c.mla.qk_rope > 0 {
-                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+            if n_mla > 0 {
+                if qk_rope > 0 {
+                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * qk_rope))?;
                 }
                 s.memcpy_htod(&row_seg_u32, &mut sc.row_seg.slice_mut(0..rows))?;
                 s.memcpy_htod(&row_pos_u32, &mut sc.row_pos.slice_mut(0..rows))?;
@@ -4193,9 +4563,13 @@ impl Glm5Backend {
 
         let mut kda_i = 0usize;
         let mut mla_i = 0usize;
-        for il in 0..c.n_layers {
-            let is_kda = c.recurrent[il];
+        for il in 0..n_layers {
+            let is_kda = self.cfg.recurrent[il];
+            let layer_is_tiered = self.devs.iter().all(|d| d.tiered_layers.get(il).copied().unwrap_or(false));
+            let mut phase_a: Vec<(bool, bool, bool)> = if layer_is_tiered { Vec::with_capacity(w) } else { Vec::new() };
             for gi in 0..w {
+                let c = &self.cfg;
+                let _ = self.devs[gi].s.context().bind_to_thread();
                 let d = &self.devs[gi];
                 let k = &self.tp.kernels[gi];
                 let sc = &mut self.scs[gi];
@@ -4243,42 +4617,60 @@ impl Glm5Backend {
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
                 let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
-                ctx.run_ffn(
-                    sc,
-                    &l.ffn,
-                    il,
-                    &mut self.ar_ffn[gi],
-                    gi == 0,
-                    ok_xn,
-                    &mut self.hybrid,
-                    &mut self.last_active_eids[gi][il],
-                    &mut self.last_overflow[gi][il],
-                )?;
-                if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
-                    Self::prefetch_tiered_layer(
-                        &self.devs[gi],
-                        il + 1,
-                        &self.last_active_eids[gi][il + 1],
-                        self.last_overflow[gi][il + 1],
+                if layer_is_tiered {
+                    phase_a.push(ctx.launch_tiered_moe_phase_a(
+                        sc,
+                        &l.ffn,
+                        il,
+                        &mut self.ar_ffn[gi],
+                        gi == 0,
+                        ok_xn,
+                    )?);
+                } else {
+                    ctx.run_ffn(
+                        sc,
+                        &l.ffn,
+                        il,
+                        &mut self.ar_ffn[gi],
+                        gi == 0,
+                        ok_xn,
+                        &mut self.hybrid,
+                        &mut self.last_active_eids[gi][il],
+                        &mut self.last_overflow[gi][il],
                     )?;
+                    if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                        Self::prefetch_tiered_layer(
+                            &self.devs[gi],
+                            il + 1,
+                            &self.last_active_eids[gi][il + 1],
+                            self.last_overflow[gi][il + 1],
+                        )?;
+                    }
+                    lap(ctx.d, 2, prof && gi == 0)?;
                 }
-                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+            if layer_is_tiered {
+                self.run_tiered_moe_phase_b_all_ranks(il, start, rows, &phase_a)?;
+                lap(&self.devs[0], 2, prof)?;
             }
 
             self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
-            for gi in 0..w {
-                let ctx = Ctx {
-                    c,
-                    d: &self.devs[gi],
-                    k: &self.tp.kernels[gi],
-                    start,
-                    rows,
-                    table_stride: self.table_stride,
-                    score_cap: self.score_cap,
-                };
-                let sc = &mut self.scs[gi];
-                let (ra, rb) = sc.res.split_at_mut(1);
-                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            {
+                let c = &self.cfg;
+                for gi in 0..w {
+                    let ctx = Ctx {
+                        c,
+                        d: &self.devs[gi],
+                        k: &self.tp.kernels[gi],
+                        start,
+                        rows,
+                        table_stride: self.table_stride,
+                        score_cap: self.score_cap,
+                    };
+                    let sc = &mut self.scs[gi];
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+                }
             }
             lap(&self.devs[0], 3, prof)?;
             if is_kda {
@@ -4297,6 +4689,7 @@ impl Glm5Backend {
         }
 
         // ---- Output head (rank 0) ----
+        let c = &self.cfg;
         let (rows_sel, row0) = if want == Rows::All { (rows, 0) } else { (1, rows - 1) };
         let ctx = Ctx {
             c,
@@ -4385,10 +4778,10 @@ impl Glm5Backend {
         sts: &mut [(SeqId, SeqState)],
         items: &[ForwardItem],
     ) -> Result<Vec<Vec<f32>>> {
-        let c = &self.cfg;
         let w = self.devs.len();
         let rows = items.len();
-        let n = c.hidden;
+        let n = self.cfg.hidden;
+        let n_layers = self.cfg.n_layers;
         let prof = self.prof;
         let t0 = std::time::Instant::now();
 
@@ -4397,8 +4790,12 @@ impl Glm5Backend {
         let row_pos_u32: Vec<u32> = starts.iter().map(|&p| p as u32).collect();
         let row_seg_u32: Vec<u32> = (0..rows as u32).collect();
         let seg_len_u32 = vec![1u32; rows];
-        let mla_rope = if c.mla.qk_rope > 0 { rope_rows(&starts, c.mla.qk_rope, c.rope_theta) } else { Vec::new() };
-        let (idx_cos, idx_sin) = if c.idx_dim > 0 && c.mla.qk_rope > 0 {
+        let mla_rope = if self.cfg.mla.qk_rope > 0 {
+            rope_rows(&starts, self.cfg.mla.qk_rope, self.cfg.rope_theta)
+        } else {
+            Vec::new()
+        };
+        let (idx_cos, idx_sin) = if self.cfg.idx_dim > 0 && self.cfg.mla.qk_rope > 0 {
             cs_rows(&self.idx_freqs, &starts)
         } else {
             (Vec::new(), Vec::new())
@@ -4410,7 +4807,9 @@ impl Glm5Backend {
             let copy = st.block_table.len().min(dst.len());
             dst[..copy].copy_from_slice(&st.block_table[..copy]);
         }
-        let n_kda = c.n_kda_layers();
+        let n_kda = self.cfg.n_kda_layers();
+        let n_mla = self.cfg.n_mla_layers();
+        let qk_rope = self.cfg.mla.qk_rope;
 
         for gi in 0..w {
             let (d, k, sc) = (&self.devs[gi], &self.tp.kernels[gi], &mut self.scs[gi]);
@@ -4430,9 +4829,9 @@ impl Glm5Backend {
                 s.memcpy_htod(&conv_ptrs, &mut sc.st_conv.slice_mut(0..conv_ptrs.len()))?;
                 s.memcpy_htod(&s_ptrs, &mut sc.st_s.slice_mut(0..s_ptrs.len()))?;
             }
-            if c.n_mla_layers() > 0 {
-                if c.mla.qk_rope > 0 {
-                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * c.mla.qk_rope))?;
+            if n_mla > 0 {
+                if qk_rope > 0 {
+                    s.memcpy_htod(&mla_rope, &mut sc.rope.slice_mut(0..rows * qk_rope))?;
                 }
                 s.memcpy_htod(&row_seg_u32, &mut sc.row_seg.slice_mut(0..rows))?;
                 s.memcpy_htod(&row_pos_u32, &mut sc.row_pos.slice_mut(0..rows))?;
@@ -4470,9 +4869,13 @@ impl Glm5Backend {
 
         let mut kda_i = 0usize;
         let mut mla_i = 0usize;
-        for il in 0..c.n_layers {
-            let is_kda = c.recurrent[il];
+        for il in 0..n_layers {
+            let is_kda = self.cfg.recurrent[il];
+            let layer_is_tiered = self.devs.iter().all(|d| d.tiered_layers.get(il).copied().unwrap_or(false));
+            let mut phase_a: Vec<(bool, bool, bool)> = if layer_is_tiered { Vec::with_capacity(w) } else { Vec::new() };
             for gi in 0..w {
+                let c = &self.cfg;
+                let _ = self.devs[gi].s.context().bind_to_thread();
                 let d = &self.devs[gi];
                 let k = &self.tp.kernels[gi];
                 let sc = &mut self.scs[gi];
@@ -4518,42 +4921,60 @@ impl Glm5Backend {
                 ctx.k.rms_norm(&mut sc.curn, &sc.cur, &l.ffn_norm, eps, rows as u32, n as u32)?;
                 lap(ctx.d, 0, prof && gi == 0)?;
                 let ok_xn = ctx.pre(&mut sc.a_xn, &sc.curn, n, rows)?;
-                ctx.run_ffn(
-                    sc,
-                    &l.ffn,
-                    il,
-                    &mut self.ar_ffn[gi],
-                    gi == 0,
-                    ok_xn,
-                    &mut self.hybrid,
-                    &mut self.last_active_eids[gi][il],
-                    &mut self.last_overflow[gi][il],
-                )?;
-                if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
-                    Self::prefetch_tiered_layer(
-                        &self.devs[gi],
-                        il + 1,
-                        &self.last_active_eids[gi][il + 1],
-                        self.last_overflow[gi][il + 1],
+                if layer_is_tiered {
+                    phase_a.push(ctx.launch_tiered_moe_phase_a(
+                        sc,
+                        &l.ffn,
+                        il,
+                        &mut self.ar_ffn[gi],
+                        gi == 0,
+                        ok_xn,
+                    )?);
+                } else {
+                    ctx.run_ffn(
+                        sc,
+                        &l.ffn,
+                        il,
+                        &mut self.ar_ffn[gi],
+                        gi == 0,
+                        ok_xn,
+                        &mut self.hybrid,
+                        &mut self.last_active_eids[gi][il],
+                        &mut self.last_overflow[gi][il],
                     )?;
+                    if next_tiered_layer_idx(&self.devs[gi].tiered_layers, il + 1) == Some(il + 1) {
+                        Self::prefetch_tiered_layer(
+                            &self.devs[gi],
+                            il + 1,
+                            &self.last_active_eids[gi][il + 1],
+                            self.last_overflow[gi][il + 1],
+                        )?;
+                    }
+                    lap(ctx.d, 2, prof && gi == 0)?;
                 }
-                lap(ctx.d, 2, prof && gi == 0)?;
+            }
+            if layer_is_tiered {
+                self.run_tiered_moe_phase_b_all_ranks(il, 0, rows, &phase_a)?;
+                lap(&self.devs[0], 2, prof)?;
             }
 
             self.tp.all_reduce_sum(&mut self.ar_ffn, (rows * n) as u32)?;
-            for gi in 0..w {
-                let ctx = Ctx {
-                    c,
-                    d: &self.devs[gi],
-                    k: &self.tp.kernels[gi],
-                    start: 0,
-                    rows,
-                    table_stride: self.table_stride,
-                    score_cap: self.score_cap,
-                };
-                let sc = &mut self.scs[gi];
-                let (ra, rb) = sc.res.split_at_mut(1);
-                ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+            {
+                let c = &self.cfg;
+                for gi in 0..w {
+                    let ctx = Ctx {
+                        c,
+                        d: &self.devs[gi],
+                        k: &self.tp.kernels[gi],
+                        start: 0,
+                        rows,
+                        table_stride: self.table_stride,
+                        score_cap: self.score_cap,
+                    };
+                    let sc = &mut self.scs[gi];
+                    let (ra, rb) = sc.res.split_at_mut(1);
+                    ctx.hc_post(&mut ra[0], &self.ar_ffn[gi], &rb[0], &sc.mix_f[il % 2], rows)?;
+                }
             }
             lap(&self.devs[0], 3, prof)?;
             if is_kda {
@@ -4573,6 +4994,7 @@ impl Glm5Backend {
             return Ok(Vec::new());
         }
 
+        let c = &self.cfg;
         let ctx = Ctx {
             c,
             d: &self.devs[0],

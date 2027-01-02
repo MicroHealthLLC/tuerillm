@@ -1495,8 +1495,9 @@ __device__ __forceinline__ void i8m_m1x2_q4k_step(
     float acc[4], const uint4& qv, const uint32_t* __restrict__ smp,
     const uint2* __restrict__ ddp, const uint8_t* __restrict__ bp, int t
 ) {
-    float da = __ldg(reinterpret_cast<const float*>(bp));
-    int32_t sa = __ldg(reinterpret_cast<const int32_t*>(bp + 4));
+    uint2 ds = __ldg(reinterpret_cast<const uint2*>(bp));
+    float da = __uint_as_float(ds.x);
+    float sa_neg_da = (t == 0) ? (-float((int32_t)ds.y) * da) : 0.0f;
     uint32_t a0, a2; i8m_ld_act_m1x2(bp, t, a0, a2);
     uint32_t su4 = __ldg(smp), mu4 = __ldg(smp + 2);
     float df[4], mf[4];
@@ -1507,11 +1508,9 @@ __device__ __forceinline__ void i8m_m1x2_q4k_step(
     for (int j = 0; j < 4; ++j) {
         uint32_t u = qw[j];
         int32_t d = i8m_dp4a_u8s8((u >> 4) & 0x0F0F0F0Fu, a2, i8m_dp4a_u8s8(u & 0x0F0F0F0Fu, a0, 0));
-        float sw = df[j] * float((su4 >> (j << 3)) & 0xFFu);
-        float mn = mf[j] * float((mu4 >> (j << 3)) & 0xFFu);
-        float term = float(d) * sw;
-        if (t == 0) term = fmaf(-float(sa), mn, term);
-        acc[j] = fmaf(term, da, acc[j]);
+        int32_t su = (int32_t)((su4 >> (j << 3)) & 0xFFu);
+        int32_t mu = (int32_t)((mu4 >> (j << 3)) & 0xFFu);
+        acc[j] = fmaf(float(d * su), da * df[j], fmaf(float(mu), sa_neg_da * mf[j], acc[j]));
     }
 }
 

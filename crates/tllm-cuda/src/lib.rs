@@ -41,6 +41,7 @@ mod mmvq_bench;
 #[cfg(test)]
 mod mmvq_tests;
 pub mod moe;
+pub mod moe_cpu_avx2;
 pub mod nemochonk;
 pub mod nemotron_h;
 pub mod paged_kv;

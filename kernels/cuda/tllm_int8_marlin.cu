@@ -5689,20 +5689,26 @@ extern "C" __global__ void tllm_repack_q6k_i8sb(
     reinterpret_cast<uint2*>(tile + 1280)[lane] = make_uint2(hlo1, hhi1);
 }
 
-/* ---------------- I8sb M = 1 Zero-Atomic GEMV (1 float acc, 8 warps split sb) ---------------- */
+/* ---------------- I8sb M = 1 Zero-Atomic GEMV (1 float acc, dynamic NW warps split sb) ---------------- */
 __device__ __forceinline__ void i8sb_m1_epilogue(
-    float* __restrict__ out, float acc, int warp, int grp, int t, int n8, int N_real
+    float* __restrict__ out, float acc, int warp, int nw, int grp, int t, int n8, int N_real
 ) {
     acc += __shfl_down_sync(0xFFFFFFFFu, acc, 2);
     acc += __shfl_down_sync(0xFFFFFFFFu, acc, 1);
+    if (nw == 1) {
+        if (t == 0) {
+            int col = (n8 << 3) + grp;
+            if (col < N_real) out[col] = acc;
+        }
+        return;
+    }
     if (warp > 0 && t == 0) i8_sr[(warp - 1) * 8 + grp] = acc;
     __syncthreads();
     if (warp == 0 && t == 0) {
         int col = (n8 << 3) + grp;
         if (col < N_real) {
             float s = acc;
-            #pragma unroll
-            for (int w = 0; w < 7; ++w) s += i8_sr[w * 8 + grp];
+            for (int w = 0; w < nw - 1; ++w) s += i8_sr[w * 8 + grp];
             out[col] = s;
         }
     }
@@ -5711,22 +5717,27 @@ __device__ __forceinline__ void i8sb_m1_epilogue(
 __device__ __forceinline__ void i8sb_q4k_dot4(
     float& sb_d, float& sb_m, uint4 qv, uint32_t su4, uint32_t mu4,
     const uint8_t* __restrict__ bp_ds, const uint8_t* __restrict__ bp_a0,
-    const uint8_t* __restrict__ bp_a2
+    const uint8_t* __restrict__ bp_a2, bool is_t0
 ) {
     const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        uint2 ds = __ldg(reinterpret_cast<const uint2*>(bp_ds + i * 40));
         uint32_t a0 = __ldg(reinterpret_cast<const uint32_t*>(bp_a0 + i * 40));
         uint32_t a2 = __ldg(reinterpret_cast<const uint32_t*>(bp_a2 + i * 40));
         uint32_t u = qw[i];
         int32_t d = __dp4a((int32_t)(u & 0x0F0F0F0Fu), (int32_t)a0, 0);
         d         = __dp4a((int32_t)((u >> 4) & 0x0F0F0F0Fu), (int32_t)a2, d);
         int32_t su = (int32_t)((su4 >> (i << 3)) & 0xFFu);
-        int32_t mu = (int32_t)((mu4 >> (i << 3)) & 0xFFu);
-        float da = __uint_as_float(ds.x);
-        sb_d = fmaf(float(d * su), da, sb_d);
-        sb_m = fmaf(float((int32_t)ds.y * mu), da, sb_m);
+        if (is_t0) {
+            uint2 ds = __ldg(reinterpret_cast<const uint2*>(bp_ds + i * 40));
+            float da = __uint_as_float(ds.x);
+            int32_t mu = (int32_t)((mu4 >> (i << 3)) & 0xFFu);
+            sb_d = fmaf(float(d * su), da, sb_d);
+            sb_m = fmaf(float((int32_t)ds.y * mu), da, sb_m);
+        } else {
+            float da = __ldg(reinterpret_cast<const float*>(bp_ds + i * 40));
+            sb_d = fmaf(float(d * su), da, sb_d);
+        }
     }
 }
 
@@ -5735,33 +5746,35 @@ extern "C" __global__ __launch_bounds__(256, 6) void tllm_i8sb_m1_q4k(
     const uint8_t* __restrict__ p0, int K, int N_real
 ) {
     const int n8 = blockIdx.x, n_sb = K >> 8;
+    const int nw = blockDim.x >> 5;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t = lane & 3;
     const bool is_t0 = (t == 0);
     float acc = 0.0f;
-    const size_t stride = (size_t)8 * 1184;
+    const size_t stride = (size_t)nw * 1184;
+    const size_t act_stride = (size_t)nw * 320;
     const uint8_t* tp = p0 + ((size_t)n8 * n_sb + warp) * 1184;
     const uint8_t* bp = act + (size_t)warp * 320;
     const uint8_t* bp_a0 = bp + 8 + (t << 2);
     const uint8_t* bp_a2 = bp + 24 + (t << 2);
 
     #pragma unroll 1
-    for (int sb = warp; sb < n_sb; sb += 8, tp += stride, bp += 2560, bp_a0 += 2560, bp_a2 += 2560) {
+    for (int sb = warp; sb < n_sb; sb += nw, tp += stride, bp += act_stride, bp_a0 += act_stride, bp_a2 += act_stride) {
         uint4 smv = __ldg(reinterpret_cast<const uint4*>(tp + 1024) + grp);
         uint32_t ddv = __ldg(reinterpret_cast<const uint32_t*>(tp + 1152) + grp);
         float sb_d = 0.0f, sb_m = 0.0f;
         {
             uint4 q0 = i8_ld_cs_u4(reinterpret_cast<const uint4*>(tp) + lane);
-            i8sb_q4k_dot4(sb_d, sb_m, q0, smv.x, smv.z, bp, bp_a0, bp_a2);
+            i8sb_q4k_dot4(sb_d, sb_m, q0, smv.x, smv.z, bp, bp_a0, bp_a2, is_t0);
         }
         {
             uint4 q1 = i8_ld_cs_u4(reinterpret_cast<const uint4*>(tp + 512) + lane);
-            i8sb_q4k_dot4(sb_d, sb_m, q1, smv.y, smv.w, bp + 160, bp_a0 + 160, bp_a2 + 160);
+            i8sb_q4k_dot4(sb_d, sb_m, q1, smv.y, smv.w, bp + 160, bp_a0 + 160, bp_a2 + 160, is_t0);
         }
         float2 dm = __half22float2(*reinterpret_cast<const half2*>(&ddv));
-        float m_eff = is_t0 ? -dm.y : 0.0f;
-        acc = fmaf(sb_d, dm.x, fmaf(sb_m, m_eff, acc));
+        if (is_t0) acc = fmaf(sb_m, -dm.y, acc);
+        acc = fmaf(sb_d, dm.x, acc);
     }
-    i8sb_m1_epilogue(out, acc, warp, grp, t, n8, N_real);
+    i8sb_m1_epilogue(out, acc, warp, nw, grp, t, n8, N_real);
 }
 
 __device__ __forceinline__ void i8sb_q5k_dot4(
@@ -5797,14 +5810,16 @@ extern "C" __global__ __launch_bounds__(256, 6) void tllm_i8sb_m1_q5k(
     const uint8_t* __restrict__ p0, int K, int N_real
 ) {
     const int n8 = blockIdx.x, n_sb = K >> 8;
+    const int nw = blockDim.x >> 5;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t = lane & 3;
     float acc = 0.0f;
-    const size_t stride = (size_t)8 * 1440;
+    const size_t stride = (size_t)nw * 1440;
+    const size_t act_stride = (size_t)nw * 320;
     const uint8_t* tp = p0 + ((size_t)n8 * n_sb + warp) * 1440;
     const uint8_t* bp = act + (size_t)warp * 320;
 
     #pragma unroll 1
-    for (int sb = warp; sb < n_sb; sb += 8, tp += stride, bp += 2560) {
+    for (int sb = warp; sb < n_sb; sb += nw, tp += stride, bp += act_stride) {
         uint4 q0     = i8_ld_cs_u4(reinterpret_cast<const uint4*>(tp) + lane);
         uint32_t qh0 = i8_ld_cs_u32(reinterpret_cast<const uint32_t*>(tp + 512) + lane);
         uint4 q1     = i8_ld_cs_u4(reinterpret_cast<const uint4*>(tp + 640) + lane);
@@ -5815,7 +5830,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void tllm_i8sb_m1_q5k(
         i8sb_q5k_dot4(acc, q0, qh0, smv.x, smv.z, dm.x, dm.y, bp,       t);
         i8sb_q5k_dot4(acc, q1, qh1, smv.y, smv.w, dm.x, dm.y, bp + 160, t);
     }
-    i8sb_m1_epilogue(out, acc, warp, grp, t, n8, N_real);
+    i8sb_m1_epilogue(out, acc, warp, nw, grp, t, n8, N_real);
 }
 
 __device__ __forceinline__ void i8sb_q6k_dot4(
@@ -5847,16 +5862,18 @@ extern "C" __global__ __launch_bounds__(256, 6) void tllm_i8sb_m1_q6k(
     const uint8_t* __restrict__ p0, int K, int N_real
 ) {
     const int n8 = blockIdx.x, n_sb = K >> 8;
+    const int nw = blockDim.x >> 5;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t = lane & 3;
     float acc = 0.0f;
-    const size_t stride = (size_t)8 * 1696;
+    const size_t stride = (size_t)nw * 1696;
+    const size_t act_stride = (size_t)nw * 320;
     const uint8_t* tp = p0 + ((size_t)n8 * n_sb + warp) * 1696;
     const uint8_t* bp = act + (size_t)warp * 320;
     const uint8_t* bp_a0 = bp + 8 + (t << 2);
     const uint8_t* bp_a2 = bp + 24 + (t << 2);
 
     #pragma unroll 1
-    for (int sb = warp; sb < n_sb; sb += 8, tp += stride, bp += 2560, bp_a0 += 2560, bp_a2 += 2560) {
+    for (int sb = warp; sb < n_sb; sb += nw, tp += stride, bp += act_stride, bp_a0 += act_stride, bp_a2 += act_stride) {
         uint4 scv = __ldg(reinterpret_cast<const uint4*>(tp + 1536) + grp);
         uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(tp + 1664) + grp);
         float sb_acc = 0.0f;
@@ -5873,7 +5890,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void tllm_i8sb_m1_q6k(
         float d_f = __half2float(*reinterpret_cast<const half*>(&dh));
         acc = fmaf(sb_acc, d_f, acc);
     }
-    i8sb_m1_epilogue(out, acc, warp, grp, t, n8, N_real);
+    i8sb_m1_epilogue(out, acc, warp, nw, grp, t, n8, N_real);
 }
 
 /* ---------------- I8sb M >= 2 Tensor-Core GEMM (4 warps, 1 warp = 2 n8 tiles = 16 cols) ---------------- */
@@ -6515,8 +6532,12 @@ __device__ __forceinline__ void hc_norm_down_m1_impl(
 ) {
     const int hs = blockIdx.x;
     const int jp = blockIdx.y & 1, nb = blockIdx.y >> 1;
+    const int tok = blockIdx.z;
     const int n0 = (nb << 6) + (jp << 5);
     if (n0 >= n_out) return;
+    const float* res_t = res + (size_t)tok * 8192;
+    float* cnp_t = cnp + (size_t)tok * 8 * n_out;
+    float* cns_t = cns + (size_t)tok * 8;
     __shared__ __align__(16) uint8_t s_act[32 * 40];
     __shared__ float s_ss[8];
     __shared__ float s_red[7 * 32];
@@ -6526,7 +6547,7 @@ __device__ __forceinline__ void hc_norm_down_m1_impl(
     #pragma unroll
     for (int g = warp; g < 32; g += 8) {
         int idx = base + g * 32 + lane;
-        float r = __ldg(res + idx);
+        float r = __ldg(res_t + idx);
         float wn = __ldg(w_norm + idx);
         ss_acc = fmaf(r, r, ss_acc);
         hc_quant_warp(s_act + g * 40, r * wn, lane);
@@ -6541,7 +6562,7 @@ __device__ __forceinline__ void hc_norm_down_m1_impl(
         float tot = (lane < 8) ? s_ss[lane] : 0.0f;
         #pragma unroll
         for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, o);
-        if (lane == 0) cns[hs] = tot;
+        if (lane == 0) cns_t[hs] = tot;
     }
     const int n_blks = (n_out + 63) >> 6;
     const int k_grps = 256;
@@ -6569,7 +6590,7 @@ __device__ __forceinline__ void hc_norm_down_m1_impl(
     }
     __syncthreads();
     if (warp == 0 && t == 0) {
-        float* out = cnp + (size_t)hs * n_out;
+        float* out = cnp_t + (size_t)hs * n_out;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int col = n0 + j * 8 + grp;
@@ -6591,6 +6612,13 @@ __device__ __forceinline__ void hc_act_up_mix_m1_impl(
     const uint4* __restrict__ p0, const uint4* __restrict__ p1, const uint4* __restrict__ p2,
     int cnp_stride, int inject, float eps
 ) {
+    const int tok = blockIdx.z;
+    const float* cnp_t = cnp + (size_t)tok * 8 * cnp_stride;
+    const float* cns_t = cns + (size_t)tok * 8;
+    const float* res_t = res + (size_t)tok * 8192;
+    float* mixed_t = mixed + (size_t)tok * 2048;
+    uint8_t* a_mixed_t = a_mixed + (size_t)tok * (64 * 40);
+    float* injw_t = injw + (size_t)tok * 4;
     __shared__ float s_rs[4];
     __shared__ __align__(16) uint8_t s_act[8 * 40];
     __shared__ float s_gate[4 * 8 * 32];
@@ -6599,7 +6627,7 @@ __device__ __forceinline__ void hc_act_up_mix_m1_impl(
     const int c0 = blockIdx.x * 32;
     const int jp = blockIdx.x & 1;
     if (tid < 4) {
-        float ss = __ldg(cns + tid * 2) + __ldg(cns + tid * 2 + 1);
+        float ss = __ldg(cns_t + tid * 2) + __ldg(cns_t + tid * 2 + 1);
         s_rs[tid] = __fdiv_rn(1.0f, sqrtf(ss * (1.0f / 2048.0f) + eps));
     }
     __syncthreads();
@@ -6607,7 +6635,7 @@ __device__ __forceinline__ void hc_act_up_mix_m1_impl(
         float v = 0.0f;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            float p = __ldg(cnp + (s * 2) * cnp_stride + tid) + __ldg(cnp + (s * 2 + 1) * cnp_stride + tid);
+            float p = __ldg(cnp_t + (s * 2) * cnp_stride + tid) + __ldg(cnp_t + (s * 2 + 1) * cnp_stride + tid);
             v = fmaf(s_rs[s], p, v);
         }
         float x = v * 0.25f;
@@ -6619,11 +6647,11 @@ __device__ __forceinline__ void hc_act_up_mix_m1_impl(
         float v = 0.0f;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            float p = __ldg(cnp + (s * 2) * cnp_stride + col) + __ldg(cnp + (s * 2 + 1) * cnp_stride + col);
+            float p = __ldg(cnp_t + (s * 2) * cnp_stride + col) + __ldg(cnp_t + (s * 2 + 1) * cnp_stride + col);
             v = fmaf(s_rs[s], p, v);
         }
         float x = v * 0.25f;
-        injw[tid] = 2.0f * __fdiv_rn(1.0f, 1.0f + __expf(-x));
+        injw_t[tid] = 2.0f * __fdiv_rn(1.0f, 1.0f + __expf(-x));
     }
     __syncthreads();
     float da; int32_t sa; uint32_t a0, a2;
@@ -6653,13 +6681,13 @@ __device__ __forceinline__ void hc_act_up_mix_m1_impl(
             for (int w = 0; w < 8; ++w) g += s_gate[s * 256 + w * 32 + lane];
             float sig = __fdiv_rn(1.0f, 1.0f + __expf(-g));
             int idx = s * 2048 + c0 + lane;
-            float r = __ldg(res + idx);
+            float r = __ldg(res_t + idx);
             float wn = __ldg(w_norm + idx);
             acc_m = fmaf(r * s_rs[s] * wn, sig, acc_m);
         }
         float v = acc_m * 0.25f;
-        mixed[c0 + lane] = v;
-        hc_quant_warp(a_mixed + (size_t)blockIdx.x * 40, v, lane);
+        mixed_t[c0 + lane] = v;
+        hc_quant_warp(a_mixed_t + (size_t)blockIdx.x * 40, v, lane);
     }
 }
 

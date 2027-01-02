@@ -33,12 +33,13 @@ use tllm_gguf::{GgmlType, Gguf, Value};
 
 use crate::dflash::PinnedHostD2h;
 use crate::mla::{rope_rows, BlockAllocator, MlaDims, MlaKernels, MlaPool, MlaProj, MlaProjBf16, MlaStep, MlaWeights};
+use crate::moe_cpu_avx2::{act_quant_q8_k, cpu_moe_batch_native, BlockQ8K, CpuActivation, CpuMoeNativeJob, QK_K};
 use crate::ptx::{parse_sample_row, Kernels, KERNELS_PTX, KERNELS_PTX_SM80, SAMPLE_OUT_STRIDE};
 use crate::quant::{IsqMode, QuantWeight};
 use crate::unified_moe::{
-    cpu_fallback_enabled, cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, order_misses_for_fetch,
-    probe_link_once, HybridShareController, MissFetchCandidate, PinnedPlane, SlotPlan, SlotTracker, TieredSlotPolicy,
-    UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
+    cpu_swiglu_inplace, dynamic_eviction_params, moe_cpu_threads, moe_hybrid_enabled, order_misses_for_fetch,
+    probe_link_once, BusShareTuner, HybridShareController, MissFetchCandidate, PinnedPlane, SlotTracker,
+    TieredScratchArena, TieredSlotPolicy, UnifiedI8Matrix, UnifiedMoeLayer, DEFAULT_PREFETCH_LEAD_TICKS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -397,10 +398,19 @@ fn load_tiered_i8_matrix(
     ensure!(raw.len() == per * n_exp, "{name}: byte size {} != {per} * {n_exp}", raw.len());
     ensure!(tmp.len() >= per, "{name}: temp buffer {} < expert size {per}", tmp.len());
 
-    if matches!(t.ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S) {
+    if matches!(
+        t.ty,
+        GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::Q2K
+            | GgmlType::Q4K
+    ) {
         let (_kind, b0, b1, b2) = crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(t.ty, n_in, n_out)?;
         let i8_per = b0 + b1 + b2;
-        if per < i8_per {
+        if per <= i8_per {
             let mut raw_host = PinnedPlane::zeros(n_exp * per);
             raw_host.slice_mut(0, n_exp * per).copy_from_slice(&raw[..n_exp * per]);
             let h2d = ctx.new_stream()?;
@@ -772,8 +782,8 @@ struct RouteOverlap {
     d2h_done_ev: Option<CudaEvent>,
     ids_pin: PinnedHostD2h,
     wts_pin: PinnedHostD2h,
-    wave_ids_pin: PinnedPlane,
-    wave_wts_pin: PinnedPlane,
+    wave_ids_pin: [PinnedPlane; 2],
+    wave_wts_pin: [PinnedPlane; 2],
     wave_ids_dev: CudaSlice<u32>,
     wave_wts_dev: CudaSlice<f32>,
     wave_seen: Vec<u32>,
@@ -788,22 +798,13 @@ struct RouteOverlap {
     cpu_partial_pin: PinnedPlane,
     cpu_ev: Option<CudaEvent>,
     cpu_d2h_done_ev: Option<CudaEvent>,
-    cpu_gate_host: Vec<f32>,
-    cpu_up_host: Vec<f32>,
-    cpu_down_host: Vec<f32>,
     cpu_partial_host: Vec<f32>,
     cpu_fallback_eids: Vec<usize>,
     cpu_row_wt_tmp: Vec<(usize, f32)>,
 }
 
 impl RouteOverlap {
-    fn new(
-        s: &Arc<CudaStream>,
-        max_pairs: usize,
-        n_experts: usize,
-        cpu_x_bytes: usize,
-        max_n_ff: usize,
-    ) -> Result<Self> {
+    fn new(s: &Arc<CudaStream>, max_pairs: usize, n_experts: usize, cpu_x_bytes: usize) -> Result<Self> {
         let ctx = s.context();
         let d2h_stream = ctx.new_stream()?;
         let ev_flags = Some(cu::CUevent_flags::CU_EVENT_DISABLE_TIMING);
@@ -820,8 +821,8 @@ impl RouteOverlap {
             d2h_done_ev,
             ids_pin: PinnedHostD2h::new(ctx, pair_bytes),
             wts_pin: PinnedHostD2h::new(ctx, pair_bytes),
-            wave_ids_pin: PinnedPlane::zeros(pair_bytes),
-            wave_wts_pin: PinnedPlane::zeros(pair_bytes),
+            wave_ids_pin: [PinnedPlane::zeros(pair_bytes), PinnedPlane::zeros(pair_bytes)],
+            wave_wts_pin: [PinnedPlane::zeros(pair_bytes), PinnedPlane::zeros(pair_bytes)],
             wave_ids_dev: s.alloc_zeros::<u32>(max_pairs.max(1))?,
             wave_wts_dev: s.alloc_zeros::<f32>(max_pairs.max(1))?,
             wave_seen: vec![0u32; n_experts],
@@ -835,9 +836,6 @@ impl RouteOverlap {
             cpu_partial_pin: PinnedPlane::zeros(cpu_x_bytes),
             cpu_ev,
             cpu_d2h_done_ev,
-            cpu_gate_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
-            cpu_up_host: Vec::with_capacity(if has_cpu_buf { max_n_ff } else { 0 }),
-            cpu_down_host: Vec::with_capacity(if has_cpu_buf { hidden } else { 0 }),
             cpu_partial_host: Vec::with_capacity(hidden),
             cpu_fallback_eids: Vec::with_capacity(max_pairs),
             cpu_row_wt_tmp: Vec::with_capacity(max_pairs),
@@ -1226,7 +1224,12 @@ pub struct LingBackend {
     /// Per-layer deduplicated active experts from the previous step for async H2D prefetch.
     last_active_eids: std::cell::RefCell<Vec<Vec<usize>>>,
     /// Wave 6A/6E hybrid CPU+GPU miss-share controller for tiered MoE layers.
+    #[allow(dead_code)]
     hybrid: std::cell::RefCell<HybridShareController>,
+    /// Closed-loop `cuEventQuery` CPU/PCIe miss split tuner (`TLLM_MOE_HYBRID != "0"`).
+    bus_tuner: std::cell::RefCell<BusShareTuner>,
+    /// Shared per-GPU 2-bank × `top_k.min(16)` non-evicting VRAM scratch arena.
+    scratch_arena: std::cell::RefCell<TieredScratchArena>,
     /// `(resident MoE layers, tiered MoE layers)` backed by [`UnifiedMoeLayer`].
     pub expert_split: (usize, usize),
     prof: bool,
@@ -2088,9 +2091,9 @@ impl LingBackend {
             .map(|l| matches!(&l.ffn, Ffn::Moe(w) if matches!(&w.experts, MoeExperts::Tiered { .. })))
             .collect();
         let last_active_eids = std::cell::RefCell::new(vec![Vec::new(); layers.len()]);
-        let hybrid = if n_tiered > 0 {
+        let (hybrid, bus_tuner) = if n_tiered > 0 {
             let link_gbs = probe_link_once(&ctx, &s);
-            let all_tiered_pinned = cpu_fallback_enabled()
+            let all_tiered_pinned = moe_hybrid_enabled()
                 && layers.iter().all(|l| match &l.ffn {
                     Ffn::Moe(w) => match &w.experts {
                         MoeExperts::Tiered { layer, .. } => !layer.borrow().is_nvme(),
@@ -2104,17 +2107,18 @@ impl LingBackend {
                 link_gbs = format_args!("{link_gbs:.2}"),
                 dyn_margin = fr_mg,
                 dyn_decay = decay,
-                gpu_only,
+                hybrid_enabled = all_tiered_pinned,
                 cpu_threads = if gpu_only { 0 } else { moe_cpu_threads() },
-                "Ling: probed PCIe H2D link for tiered MoE HybridShareController"
+                "Ling: probed PCIe H2D link for tiered MoE BusShareTuner"
             );
-            HybridShareController::new(link_gbs, 1.0, gpu_only)
+            (HybridShareController::new(link_gbs, 1.0, gpu_only), BusShareTuner::new(all_tiered_pinned))
         } else {
-            HybridShareController::default()
+            (HybridShareController::default(), BusShareTuner::new(false))
         };
+        let scratch_arena = TieredScratchArena::new(&ctx, cfg.top_k.min(16));
         if n_tiered > 0 {
-            let cpu_x_bytes = if cpu_fallback_enabled() { max_rows * cfg.hidden * 4 } else { 0 };
-            sc.route_ov = Some(RouteOverlap::new(&s, max_rows * cfg.top_k, cfg.n_experts, cpu_x_bytes, cfg.n_ff_exp)?);
+            let cpu_x_bytes = if moe_hybrid_enabled() { max_rows * cfg.hidden * 4 } else { 0 };
+            sc.route_ov = Some(RouteOverlap::new(&s, max_rows * cfg.top_k, cfg.n_experts, cpu_x_bytes)?);
         }
         Ok(Self {
             cfg,
@@ -2152,6 +2156,8 @@ impl LingBackend {
             tiered_layers,
             last_active_eids,
             hybrid: std::cell::RefCell::new(hybrid),
+            bus_tuner: std::cell::RefCell::new(bus_tuner),
+            scratch_arena: std::cell::RefCell::new(scratch_arena),
             expert_split: (n_res, n_tiered),
             prof: std::env::var("TLLM_LING_PROF").is_ok(),
             skip: std::cell::RefCell::new(std::env::var("TLLM_LING_SKIP").unwrap_or_default()),
@@ -2643,12 +2649,15 @@ impl LingBackend {
         let hidden = c.hidden;
         let limit = layer.clamp_exp;
 
-        // Overlap async D2H of `sc.ids` with optional `a_xn` quant and `ffn_out` zeroing.
+        let want_wts_async = route_ov.wts_pin.is_available();
         let ids_async = if route_ov.ids_pin.is_available() {
             if let (Some(r_ev), Some(d_ev)) = (route_ov.route_done_ev.as_ref(), route_ov.d2h_done_ev.as_ref()) {
                 r_ev.record(&self.s)?;
                 route_ov.d2h_stream.wait(r_ev)?;
                 route_ov.ids_pin.copy_from_slice_async(&route_ov.d2h_stream, &sc.ids, 0, n_pairs, 0)?;
+                if want_wts_async {
+                    route_ov.wts_pin.copy_from_slice_async(&route_ov.d2h_stream, &sc.wts, 0, n_pairs, 0)?;
+                }
                 d_ev.record(&route_ov.d2h_stream)?;
                 true
             } else {
@@ -2663,27 +2672,29 @@ impl LingBackend {
         }
         self.s.memset_zeros(&mut sc.ffn_out.slice_mut(0..rows * hidden))?;
 
+        let mut wts_loaded = want_wts_async && ids_async;
         route_ov.ids_host_tmp.clear();
         if ids_async {
             route_ov.d2h_done_ev.as_ref().unwrap().synchronize()?;
             // SAFETY: `d2h_done_ev` completed after `copy_from_slice_async` into `ids_pin`.
             let src = unsafe { route_ov.ids_pin.slice::<u32>(0, n_pairs) };
             route_ov.ids_host_tmp.extend_from_slice(src);
+            if wts_loaded {
+                route_ov.wts_host_tmp.clear();
+                // SAFETY: `d2h_done_ev` completed after `copy_from_slice_async` into `wts_pin`.
+                let wsrc = unsafe { route_ov.wts_pin.slice::<f32>(0, n_pairs) };
+                route_ov.wts_host_tmp.extend_from_slice(wsrc);
+            }
         } else {
             route_ov.ids_host_tmp = self.s.clone_dtoh(&sc.ids.slice(0..n_pairs))?;
         }
         let active_eids: Vec<usize> = route_ov.ids_host_tmp[..n_pairs].iter().map(|&e| e as usize).collect();
 
-        let mut hybrid = self.hybrid.borrow_mut();
+        let mut bus_tuner = self.bus_tuner.borrow_mut();
+        let mut scratch_arena = self.scratch_arena.borrow_mut();
         let mut um = unified.borrow_mut();
-        let layer_cpu_ok = !hybrid.gpu_only && cpu_fallback_enabled() && !um.is_nvme();
-        if layer_cpu_ok {
-            hybrid.apply_to_policy(&mut um.tracker.policy);
-            um.tracker.policy.gpu_only = false;
-        } else {
-            um.tracker.policy.gpu_only = true;
-        }
         let n_slots = um.tracker.n_slots();
+        let scratch_cap = scratch_arena.cap();
         let ordered_unique = {
             let prev = self.last_active_eids.borrow();
             let prev_slice = prev.get(il).map(Vec::as_slice).unwrap_or(&[]);
@@ -2695,30 +2706,25 @@ impl LingBackend {
                 &mut route_ov.wave_counts,
             )
         };
-        self.last_active_eids.borrow_mut()[il] = if ordered_unique.len() > n_slots {
+        self.last_active_eids.borrow_mut()[il] = if ordered_unique.len() > n_slots + scratch_cap {
             Vec::new()
         } else {
             ordered_unique.iter().copied().take(n_slots).collect()
         };
 
-        let mut first_wave = true;
-        let mut wts_loaded = false;
-        let run_wave = |sc: &mut Scratch,
-                        route_ov: &mut RouteOverlap,
-                        first_wave: &mut bool,
-                        wts_loaded: &mut bool,
-                        um_ref: &UnifiedMoeLayer,
-                        plan: &SlotPlan,
-                        has_cpu_fb: bool|
+        let launch_subset = |sc: &mut Scratch,
+                             route_ov: &mut RouteOverlap,
+                             wts_loaded: &mut bool,
+                             um_ref: &UnifiedMoeLayer,
+                             wave_eids: &[usize],
+                             pin_slot: usize,
+                             fast_unfiltered: bool|
          -> Result<()> {
-            let filter_gpu_pairs = !*first_wave || !plan.deferred_wave.is_empty() || has_cpu_fb;
-            let sync_after_wave = !plan.deferred_wave.is_empty();
-            *first_wave = false;
             let i8_tiles = sc.i8_tiles.as_mut().context("tiered MoE missing i8_tiles scratch")?;
             let i8_up = sc.i8_up.as_mut().context("tiered MoE missing i8_up scratch")?;
             let gate = um_ref.gate.as_ref().context("Ling tiered MoE missing gate matrix")?;
             if rows == 1 {
-                if !filter_gpu_pairs {
+                if fast_unfiltered {
                     gate.launch(
                         i8m,
                         &self.s,
@@ -2757,149 +2763,47 @@ impl LingBackend {
                         true,
                         true,
                     )?;
-                } else {
-                    if !*wts_loaded {
-                        route_ov.wts_host_tmp = self.s.clone_dtoh(&sc.wts.slice(0..n_pairs))?;
-                        *wts_loaded = true;
-                    }
-                    let gen = route_ov.next_gen();
-                    for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                        if e < route_ov.wave_seen.len() {
-                            route_ov.wave_seen[e] = gen;
-                        }
-                    }
-                    route_ov.wave_ids_host.clear();
-                    route_ov.wave_wts_host.clear();
-                    for (p, &eid) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
-                        let e = eid as usize;
-                        if e < route_ov.wave_seen.len() && route_ov.wave_seen[e] == gen {
-                            route_ov.wave_ids_host.push(eid);
-                            route_ov.wave_wts_host.push(route_ov.wts_host_tmp[p]);
-                        }
-                    }
-                    if !route_ov.wave_ids_host.is_empty() {
-                        let wave_k = route_ov.wave_ids_host.len();
-                        h2d_copy_async_slice(
-                            &self.s,
-                            &route_ov.wave_ids_host,
-                            &mut route_ov.wave_ids_pin,
-                            &mut route_ov.wave_ids_dev,
-                        )?;
-                        h2d_copy_async_slice(
-                            &self.s,
-                            &route_ov.wave_wts_host,
-                            &mut route_ov.wave_wts_pin,
-                            &mut route_ov.wave_wts_dev,
-                        )?;
-                        gate.launch(
-                            i8m,
-                            &self.s,
-                            1,
-                            &mut sc.mid,
-                            &sc.a_xn,
-                            &route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            None,
-                            wave_k,
-                            0,
-                            false,
-                            false,
-                        )?;
-                        um_ref.up.launch(
-                            i8m,
-                            &self.s,
-                            1,
-                            i8_up,
-                            &sc.a_xn,
-                            &route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            None,
-                            wave_k,
-                            0,
-                            false,
-                            false,
-                        )?;
-                        self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
-                        self.quant(&mut sc.a_mid, &sc.mid, wave_k * n_ff)?;
-                        um_ref.down.launch(
-                            i8m,
-                            &self.s,
-                            1,
-                            &mut sc.ffn_out,
-                            &sc.a_mid,
-                            &route_ov.wave_ids_dev,
-                            i8_tiles,
-                            &sc.ntiles,
-                            &sc.order,
-                            Some(&route_ov.wave_wts_dev),
-                            wave_k,
-                            0,
-                            true,
-                            true,
-                        )?;
-                    }
+                    return Ok(());
                 }
-            } else {
-                // Filter out-of-wave (and CPU-fallback) experts to `u32::MAX` using reusable
-                // pinned/device buffers and compute exact `BM=16` tile counts to skip empty CTAs.
+                if !*wts_loaded {
+                    route_ov.wts_host_tmp = self.s.clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                    *wts_loaded = true;
+                }
                 let gen = route_ov.next_gen();
-                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
+                for &e in wave_eids {
                     if e < route_ov.wave_seen.len() {
                         route_ov.wave_seen[e] = gen;
-                        route_ov.wave_counts[e] = 0;
                     }
                 }
                 route_ov.wave_ids_host.clear();
-                let mut max_pair = 0usize;
-                let mut any_pair = false;
+                route_ov.wave_wts_host.clear();
                 for (p, &eid) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
                     let e = eid as usize;
                     if e < route_ov.wave_seen.len() && route_ov.wave_seen[e] == gen {
                         route_ov.wave_ids_host.push(eid);
-                        route_ov.wave_counts[e] += 1;
-                        max_pair = p;
-                        any_pair = true;
-                    } else {
-                        route_ov.wave_ids_host.push(u32::MAX);
+                        route_ov.wave_wts_host.push(route_ov.wts_host_tmp[p]);
                     }
                 }
-                let mut exact_tiles = 0usize;
-                for &(e, _) in plan.active_resident.iter().chain(&plan.load) {
-                    if e < route_ov.wave_counts.len() {
-                        let cnt = route_ov.wave_counts[e];
-                        if cnt > 0 {
-                            exact_tiles += cnt.div_ceil(16);
-                            route_ov.wave_counts[e] = 0;
-                        }
-                    }
-                }
-                if !any_pair || exact_tiles == 0 {
+                if route_ov.wave_ids_host.is_empty() {
                     return Ok(());
                 }
-                let active_span = (max_pair + 1) * n_ff;
+                let wave_k = route_ov.wave_ids_host.len();
                 h2d_copy_async_slice(
                     &self.s,
                     &route_ov.wave_ids_host,
-                    &mut route_ov.wave_ids_pin,
+                    &mut route_ov.wave_ids_pin[pin_slot],
                     &mut route_ov.wave_ids_dev,
                 )?;
-                let _ = i8m.sort_pairs(
+                h2d_copy_async_slice(
                     &self.s,
-                    &mut sc.order,
-                    i8_tiles,
-                    &mut sc.ntiles,
-                    &route_ov.wave_ids_dev,
-                    c.n_experts,
-                    n_pairs,
+                    &route_ov.wave_wts_host,
+                    &mut route_ov.wave_wts_pin[pin_slot],
+                    &mut route_ov.wave_wts_dev,
                 )?;
                 gate.launch(
                     i8m,
                     &self.s,
-                    rows,
+                    1,
                     &mut sc.mid,
                     &sc.a_xn,
                     &route_ov.wave_ids_dev,
@@ -2907,15 +2811,15 @@ impl LingBackend {
                     &sc.ntiles,
                     &sc.order,
                     None,
-                    c.top_k,
-                    exact_tiles,
+                    wave_k,
+                    0,
                     false,
                     false,
                 )?;
                 um_ref.up.launch(
                     i8m,
                     &self.s,
-                    rows,
+                    1,
                     i8_up,
                     &sc.a_xn,
                     &route_ov.wave_ids_dev,
@@ -2923,45 +2827,150 @@ impl LingBackend {
                     &sc.ntiles,
                     &sc.order,
                     None,
-                    c.top_k,
-                    exact_tiles,
+                    wave_k,
+                    0,
                     false,
                     false,
                 )?;
-                self.swiglu_inplace(&mut sc.mid, i8_up, active_span, limit)?;
-                self.quant(&mut sc.a_mid, &sc.mid, active_span)?;
+                self.swiglu_inplace(&mut sc.mid, i8_up, wave_k * n_ff, limit)?;
+                self.quant(&mut sc.a_mid, &sc.mid, wave_k * n_ff)?;
                 um_ref.down.launch(
                     i8m,
                     &self.s,
-                    rows,
+                    1,
                     &mut sc.ffn_out,
                     &sc.a_mid,
                     &route_ov.wave_ids_dev,
                     i8_tiles,
                     &sc.ntiles,
                     &sc.order,
-                    Some(&sc.wts),
-                    c.top_k,
-                    exact_tiles,
+                    Some(&route_ov.wave_wts_dev),
+                    wave_k,
+                    0,
                     true,
                     true,
                 )?;
+                return Ok(());
             }
-            // Wait for this wave's kernels before any next wave's async H2D overwrites VRAM slots.
-            // Do NOT sync when only overlapping CPU fallback with this single GPU wave.
-            if sync_after_wave {
-                self.s.synchronize()?;
+
+            let gen = route_ov.next_gen();
+            for &e in wave_eids {
+                if e < route_ov.wave_seen.len() {
+                    route_ov.wave_seen[e] = gen;
+                    route_ov.wave_counts[e] = 0;
+                }
             }
+            route_ov.wave_ids_host.clear();
+            let mut max_pair = 0usize;
+            let mut any_pair = false;
+            for (p, &eid) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                let e = eid as usize;
+                if e < route_ov.wave_seen.len() && route_ov.wave_seen[e] == gen {
+                    route_ov.wave_ids_host.push(eid);
+                    route_ov.wave_counts[e] += 1;
+                    max_pair = p;
+                    any_pair = true;
+                } else {
+                    route_ov.wave_ids_host.push(u32::MAX);
+                }
+            }
+            let mut exact_tiles = 0usize;
+            for &e in wave_eids {
+                if e < route_ov.wave_counts.len() {
+                    let cnt = route_ov.wave_counts[e];
+                    if cnt > 0 {
+                        exact_tiles += cnt.div_ceil(16);
+                        route_ov.wave_counts[e] = 0;
+                    }
+                }
+            }
+            if !any_pair || exact_tiles == 0 {
+                return Ok(());
+            }
+            let active_span = (max_pair + 1) * n_ff;
+            h2d_copy_async_slice(
+                &self.s,
+                &route_ov.wave_ids_host,
+                &mut route_ov.wave_ids_pin[pin_slot],
+                &mut route_ov.wave_ids_dev,
+            )?;
+            let _ = i8m.sort_pairs(
+                &self.s,
+                &mut sc.order,
+                i8_tiles,
+                &mut sc.ntiles,
+                &route_ov.wave_ids_dev,
+                c.n_experts,
+                n_pairs,
+            )?;
+            gate.launch(
+                i8m,
+                &self.s,
+                rows,
+                &mut sc.mid,
+                &sc.a_xn,
+                &route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                None,
+                c.top_k,
+                exact_tiles,
+                false,
+                false,
+            )?;
+            um_ref.up.launch(
+                i8m,
+                &self.s,
+                rows,
+                i8_up,
+                &sc.a_xn,
+                &route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                None,
+                c.top_k,
+                exact_tiles,
+                false,
+                false,
+            )?;
+            self.swiglu_inplace(&mut sc.mid, i8_up, active_span, limit)?;
+            self.quant(&mut sc.a_mid, &sc.mid, active_span)?;
+            um_ref.down.launch(
+                i8m,
+                &self.s,
+                rows,
+                &mut sc.ffn_out,
+                &sc.a_mid,
+                &route_ov.wave_ids_dev,
+                i8_tiles,
+                &sc.ntiles,
+                &sc.order,
+                Some(&sc.wts),
+                c.top_k,
+                exact_tiles,
+                true,
+                true,
+            )?;
             Ok(())
         };
 
         if um.is_resident() {
-            let empty = SlotPlan::empty();
-            run_wave(sc, route_ov, &mut first_wave, &mut wts_loaded, &um, &empty, false)?;
+            launch_subset(sc, route_ov, &mut wts_loaded, &um, &ordered_unique, 0, true)?;
         } else {
-            // Drive planning through `plan_step_with_share` so stochastic admission rounding
-            // replaces any `floor(share * misses)` truncation automatically when hybrid CPU
-            // fallback is active (`gpu_only: false`).
+            let mut total_misses = 0usize;
+            let mut cpu_cap_misses = 0usize;
+            for &e in &ordered_unique {
+                if um.tracker.resident_slot(e).is_none() {
+                    total_misses += 1;
+                    if !um.is_nvme() && um.can_cpu_execute(e) {
+                        cpu_cap_misses += 1;
+                    }
+                }
+            }
+            let (gpu_budget, should_obs) = bus_tuner.split(rows, total_misses, cpu_cap_misses);
+            um.tracker.policy.gpu_only = gpu_budget >= total_misses;
             um.tracker.decay_step();
             if let Some(hints) = um.prefetch_experts.clone() {
                 if !hints.is_empty() {
@@ -2969,53 +2978,28 @@ impl LingBackend {
                     um.tracker.protect_experts(&hints, lead);
                 }
             }
-            let mut plan = um.tracker.plan_step_with_share(&ordered_unique, hybrid.share);
+            let mut plan = um.tracker.plan_step_with_budget(&ordered_unique, Some(gpu_budget), scratch_cap);
 
-            // Verify every `plan.cpu_fallback` expert has pinned host planes across all 3 matrices
-            // (gate/up/down). Any expert lacking host planes (e.g. NVMe-backed) is safely routed
-            // back through GPU deferred waves.
             route_ov.cpu_fallback_eids.clear();
-            if !plan.cpu_fallback.is_empty() {
-                let matrices_ok = matches!(
-                    (um.gate.as_ref(), &um.up, &um.down),
-                    (Some(UnifiedI8Matrix::Tiered(_)), UnifiedI8Matrix::Tiered(_), UnifiedI8Matrix::Tiered(_))
-                );
-                if layer_cpu_ok && matrices_ok {
-                    let g = match um.gate.as_ref() {
-                        Some(UnifiedI8Matrix::Tiered(m)) => m,
-                        _ => unreachable!(),
-                    };
-                    let u = match &um.up {
-                        UnifiedI8Matrix::Tiered(m) => m,
-                        _ => unreachable!(),
-                    };
-                    let d = match &um.down {
-                        UnifiedI8Matrix::Tiered(m) => m,
-                        _ => unreachable!(),
-                    };
-                    for eid in plan.cpu_fallback.drain(..) {
-                        if g.host_expert_planes(eid).is_some()
-                            && u.host_expert_planes(eid).is_some()
-                            && d.host_expert_planes(eid).is_some()
-                        {
-                            route_ov.cpu_fallback_eids.push(eid);
-                        } else {
-                            plan.deferred_wave.push(eid);
-                        }
-                    }
+            for eid in plan.cpu_fallback.drain(..) {
+                if !um.is_nvme() && um.can_cpu_execute(eid) {
+                    route_ov.cpu_fallback_eids.push(eid);
                 } else {
-                    plan.deferred_wave.append(&mut plan.cpu_fallback);
+                    plan.deferred_wave.push(eid);
                 }
             }
             let has_cpu_fb = !route_ov.cpu_fallback_eids.is_empty();
 
-            // Queue async H2D staging for GPU-admitted misses first.
-            if !plan.load.is_empty() {
-                let _ = um.stage_loads_async(&self.s, &plan.load)?;
-            }
+            // Fence any prior lookahead prefetch on `h2d` BEFORE overwriting `last_h2d_ev_idx`
+            // and BEFORE launching the resident wave on `self.s` (which reads prefetched slots!).
+            um.wait_loads(&self.s)?;
+            // FIRST: submit async H2D (permanent + non-evicting scratch) on `h2d` stream.
+            let (h2d_queued, scratch_bank) = if plan.has_gpu_misses() {
+                um.stage_step_async(&plan.load, &plan.scratch_load, Some(&mut scratch_arena))?
+            } else {
+                (false, 0)
+            };
 
-            // Overlapped async D2H of `sc.xn` (+ `sc.wts` if not yet on host) ONLY when
-            // `plan.cpu_fallback` is non-empty, so 100%-hit steps pay zero extra traffic.
             let x_elems = rows * hidden;
             let cpu_x_async = if has_cpu_fb && route_ov.cpu_x_pin.is_available() {
                 if let (Some(cpu_ev), Some(done_ev)) = (route_ov.cpu_ev.as_ref(), route_ov.cpu_d2h_done_ev.as_ref()) {
@@ -3034,10 +3018,12 @@ impl LingBackend {
                 false
             };
 
-            um.wait_loads(&self.s)?;
-            // Launch GPU wave asynchronously BEFORE running CPU cold-expert SwiGLU so both run
-            // simultaneously (`active_resident + plan.load` on GPU || `cpu_fallback` on AVX2 cores).
-            run_wave(sc, route_ov, &mut first_wave, &mut wts_loaded, &um, &plan, has_cpu_fb)?;
+            // IMMEDIATELY launch resident GPU wave BEFORE calling `wait_loads` (overlaps compute || H2D!).
+            if !plan.active_resident.is_empty() {
+                let res_eids: Vec<usize> = plan.active_resident.iter().map(|&(e, _)| e).collect();
+                let fast = !h2d_queued && !has_cpu_fb && plan.deferred_wave.is_empty();
+                launch_subset(sc, route_ov, &mut wts_loaded, &um, &res_eids, 0, fast)?;
+            }
 
             if has_cpu_fb {
                 let cpu_x_fallback_vec;
@@ -3045,12 +3031,10 @@ impl LingBackend {
                     route_ov.cpu_d2h_done_ev.as_ref().unwrap().synchronize()?;
                     if !wts_loaded && route_ov.wts_pin.is_available() {
                         route_ov.wts_host_tmp.clear();
-                        // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `wts_pin`.
                         let wsrc = unsafe { route_ov.wts_pin.slice::<f32>(0, n_pairs) };
                         route_ov.wts_host_tmp.extend_from_slice(wsrc);
                         wts_loaded = true;
                     }
-                    // SAFETY: `cpu_d2h_done_ev` completed after `copy_from_slice_async` into `cpu_x_pin`.
                     unsafe { route_ov.cpu_x_pin.slice::<f32>(0, x_elems) }
                 } else {
                     cpu_x_fallback_vec = self.s.clone_dtoh(&sc.xn.slice(0..x_elems))?;
@@ -3058,97 +3042,133 @@ impl LingBackend {
                 };
                 if !wts_loaded {
                     route_ov.wts_host_tmp = self.s.clone_dtoh(&sc.wts.slice(0..n_pairs))?;
+                    wts_loaded = true;
                 }
-
-                let (
-                    Some(UnifiedI8Matrix::Tiered(g_mat)),
-                    UnifiedI8Matrix::Tiered(u_mat),
-                    UnifiedI8Matrix::Tiered(d_mat),
-                ) = (um.gate.as_ref(), &um.up, &um.down)
-                else {
-                    unreachable!("validated tiered matrices above")
-                };
 
                 route_ov.cpu_partial_host.clear();
                 route_ov.cpu_partial_host.resize(x_elems, 0.0);
-                route_ov.cpu_gate_host.resize(n_ff, 0.0);
-                route_ov.cpu_up_host.resize(n_ff, 0.0);
-                route_ov.cpu_down_host.resize(hidden, 0.0);
 
-                let t_cpu = std::time::Instant::now();
-                let mut cpu_bytes = 0usize;
-                let exp_bytes = g_mat.expert_bytes() + u_mat.expert_bytes() + d_mat.expert_bytes();
+                let can_native_dims = hidden.is_multiple_of(QK_K) && n_ff.is_multiple_of(QK_K);
+                let n_sb_x = hidden / QK_K;
+                let mut x_q8: Vec<BlockQ8K> = Vec::new();
+                let mut native_jobs: Vec<CpuMoeNativeJob<'_>> = Vec::new();
+                let mut legacy_eids: Vec<usize> = Vec::new();
+                if can_native_dims {
+                    x_q8.resize(rows * n_sb_x, BlockQ8K::default());
+                    for r in 0..rows {
+                        act_quant_q8_k(
+                            &cpu_x_slice[r * hidden..(r + 1) * hidden],
+                            &mut x_q8[r * n_sb_x..(r + 1) * n_sb_x],
+                        );
+                    }
+                }
                 for &eid in &route_ov.cpu_fallback_eids {
-                    route_ov.cpu_row_wt_tmp.clear();
-                    for (p, &id_u32) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
-                        if id_u32 as usize == eid {
-                            let row = p / c.top_k;
-                            let wt = route_ov.wts_host_tmp[p];
-                            route_ov.cpu_row_wt_tmp.push((row, wt));
+                    if can_native_dims {
+                        if let Some((g_raw, u_raw, d_raw)) = um.native_expert_views(eid) {
+                            let mut tokens = Vec::new();
+                            for (p, &id_u32) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                                if id_u32 as usize == eid {
+                                    let row = p / c.top_k;
+                                    let wt = route_ov.wts_host_tmp[p];
+                                    tokens.push((row, wt, &x_q8[row * n_sb_x..(row + 1) * n_sb_x]));
+                                }
+                            }
+                            if !tokens.is_empty() {
+                                native_jobs.push(CpuMoeNativeJob {
+                                    rank: 0,
+                                    gate_raw: g_raw,
+                                    up_raw: u_raw,
+                                    down_raw: d_raw,
+                                    hidden,
+                                    n_ff,
+                                    act_kind: CpuActivation::LingSilu { limit },
+                                    tokens,
+                                });
+                            }
+                            continue;
                         }
                     }
-                    if route_ov.cpu_row_wt_tmp.is_empty() {
-                        continue;
-                    }
-                    cpu_bytes += exp_bytes;
-                    if route_ov.cpu_row_wt_tmp.len() == 1 {
-                        let (row, wt) = route_ov.cpu_row_wt_tmp[0];
-                        let x_row = &cpu_x_slice[row * hidden..(row + 1) * hidden];
-                        g_mat.cpu_matvec_expert(eid, x_row, &mut route_ov.cpu_gate_host)?;
-                        u_mat.cpu_matvec_expert(eid, x_row, &mut route_ov.cpu_up_host)?;
-                        ling_cpu_swiglu_inplace(&mut route_ov.cpu_gate_host, &route_ov.cpu_up_host, limit);
-                        d_mat.cpu_matvec_expert(eid, &route_ov.cpu_gate_host, &mut route_ov.cpu_down_host)?;
-                        let dst = &mut route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
-                        for (o, &dv) in dst.iter_mut().zip(route_ov.cpu_down_host.iter()) {
-                            *o += wt * dv;
-                        }
-                    } else {
-                        let r_cnt = route_ov.cpu_row_wt_tmp.len();
-                        let xs: Vec<&[f32]> = route_ov
-                            .cpu_row_wt_tmp
-                            .iter()
-                            .map(|&(row, _)| &cpu_x_slice[row * hidden..(row + 1) * hidden])
-                            .collect();
-                        let mut g_bufs = vec![0.0f32; r_cnt * n_ff];
-                        let mut u_bufs = vec![0.0f32; r_cnt * n_ff];
-                        {
-                            let mut gs: Vec<&mut [f32]> = g_bufs.chunks_exact_mut(n_ff).collect();
-                            g_mat.cpu_matvec_expert_batch(eid, &xs, &mut gs)?;
-                        }
-                        {
-                            let mut us: Vec<&mut [f32]> = u_bufs.chunks_exact_mut(n_ff).collect();
-                            u_mat.cpu_matvec_expert_batch(eid, &xs, &mut us)?;
-                        }
-                        ling_cpu_swiglu_inplace(&mut g_bufs, &u_bufs, limit);
-                        let g_refs: Vec<&[f32]> = g_bufs.chunks_exact(n_ff).collect();
-                        let mut d_bufs = vec![0.0f32; r_cnt * hidden];
-                        {
-                            let mut ds: Vec<&mut [f32]> = d_bufs.chunks_exact_mut(hidden).collect();
-                            d_mat.cpu_matvec_expert_batch(eid, &g_refs, &mut ds)?;
-                        }
-                        for (ri, &(row, wt)) in route_ov.cpu_row_wt_tmp.iter().enumerate() {
-                            let dst = &mut route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
-                            let src = &d_bufs[ri * hidden..(ri + 1) * hidden];
-                            for (o, &dv) in dst.iter_mut().zip(src.iter()) {
-                                *o += wt * dv;
+                    legacy_eids.push(eid);
+                }
+                if !native_jobs.is_empty() {
+                    let mut partials = [route_ov.cpu_partial_host.as_mut_slice()];
+                    cpu_moe_batch_native(&native_jobs, &mut partials)?;
+                }
+                if !legacy_eids.is_empty() {
+                    if let (
+                        Some(UnifiedI8Matrix::Tiered(g_mat)),
+                        UnifiedI8Matrix::Tiered(u_mat),
+                        UnifiedI8Matrix::Tiered(d_mat),
+                    ) = (um.gate.as_ref(), &um.up, &um.down)
+                    {
+                        for eid in legacy_eids {
+                            route_ov.cpu_row_wt_tmp.clear();
+                            for (p, &id_u32) in route_ov.ids_host_tmp[..n_pairs].iter().enumerate() {
+                                if id_u32 as usize == eid {
+                                    route_ov.cpu_row_wt_tmp.push((p / c.top_k, route_ov.wts_host_tmp[p]));
+                                }
+                            }
+                            if route_ov.cpu_row_wt_tmp.is_empty() {
+                                continue;
+                            }
+                            let r_cnt = route_ov.cpu_row_wt_tmp.len();
+                            let xs: Vec<&[f32]> = route_ov
+                                .cpu_row_wt_tmp
+                                .iter()
+                                .map(|&(row, _)| &cpu_x_slice[row * hidden..(row + 1) * hidden])
+                                .collect();
+                            let mut g_bufs = vec![0.0f32; r_cnt * n_ff];
+                            let mut u_bufs = vec![0.0f32; r_cnt * n_ff];
+                            {
+                                let mut gs: Vec<&mut [f32]> = g_bufs.chunks_exact_mut(n_ff).collect();
+                                g_mat.cpu_matvec_expert_batch(eid, &xs, &mut gs)?;
+                            }
+                            {
+                                let mut us: Vec<&mut [f32]> = u_bufs.chunks_exact_mut(n_ff).collect();
+                                u_mat.cpu_matvec_expert_batch(eid, &xs, &mut us)?;
+                            }
+                            ling_cpu_swiglu_inplace(&mut g_bufs, &u_bufs, limit);
+                            let g_refs: Vec<&[f32]> = g_bufs.chunks_exact(n_ff).collect();
+                            let mut d_bufs = vec![0.0f32; r_cnt * hidden];
+                            {
+                                let mut ds: Vec<&mut [f32]> = d_bufs.chunks_exact_mut(hidden).collect();
+                                d_mat.cpu_matvec_expert_batch(eid, &g_refs, &mut ds)?;
+                            }
+                            for (ri, &(row, wt)) in route_ov.cpu_row_wt_tmp.iter().enumerate() {
+                                let dst = &mut route_ov.cpu_partial_host[row * hidden..(row + 1) * hidden];
+                                let src = &d_bufs[ri * hidden..(ri + 1) * hidden];
+                                for (o, &dv) in dst.iter_mut().zip(src.iter()) {
+                                    *o += wt * dv;
+                                }
                             }
                         }
                     }
                 }
-                let cpu_secs = t_cpu.elapsed().as_secs_f64();
-                if cpu_secs > 0.0 && cpu_bytes > 0 {
-                    hybrid.observe_cpu_bw((cpu_bytes as f64) / cpu_secs / 1e9);
+
+                // Closed-loop non-blocking `cuEventQuery` probe right as CPU finishes!
+                if should_obs && h2d_queued {
+                    bus_tuner.observe(rows, um.h2d_is_busy());
                 }
+            }
+
+            if h2d_queued {
+                um.wait_loads(&self.s)?;
+                um.set_staged_ptrs_active(true);
+                let miss_eids: Vec<usize> = plan.load.iter().chain(&plan.scratch_load).map(|&(e, _)| e).collect();
+                launch_subset(sc, route_ov, &mut wts_loaded, &um, &miss_eids, 1, false)?;
+                um.finish_miss_wave(&self.s, Some(&mut scratch_arena), scratch_bank, !plan.scratch_load.is_empty())?;
             }
 
             while !plan.deferred_wave.is_empty() {
                 ensure!(um.tracker.n_slots() > 0, "Ling: deferred tiered experts remain with n_slots == 0");
+                self.s.synchronize()?;
                 let next = std::mem::take(&mut plan.deferred_wave);
                 plan = um.stage_deferred_wave(&self.s, &next)?;
-                if plan.load.is_empty() && plan.active_resident.is_empty() {
+                let eids: Vec<usize> = plan.active_resident.iter().chain(&plan.load).map(|&(e, _)| e).collect();
+                if eids.is_empty() {
                     break;
                 }
-                run_wave(sc, route_ov, &mut first_wave, &mut wts_loaded, &um, &plan, false)?;
+                launch_subset(sc, route_ov, &mut wts_loaded, &um, &eids, 0, false)?;
             }
 
             if has_cpu_fb {

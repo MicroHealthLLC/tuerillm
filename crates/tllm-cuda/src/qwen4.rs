@@ -893,6 +893,10 @@ const SEL_ROWS: usize = 256;
 /// tokens per expert-grouped MoE tile (`GNT` in the kernels)
 const GROUP_NT: usize = 8;
 
+/// Max token batch `m` served by Wave 10A/11A 2-launch fused Hyper-Connections
+/// (covers `m=1`, DFlash2 verify `m=2..8`, and `B=5`; `m > 8` uses Tensor Core MMA).
+const HC_FUSED_MAX_M: usize = 8;
+
 impl Scratch {
     fn new(s: &Arc<CudaStream>, cfg: &Q4Config, rows: usize, max_context: usize, has_i8_experts: bool) -> Result<Self> {
         // pooled-group capacity of the indexer score rows
@@ -900,6 +904,7 @@ impl Scratch {
         let f = |n: usize| -> Result<CudaSlice<f32>> { Ok(s.alloc_zeros::<f32>(n.max(1))?) };
         let act = |n: usize| -> Result<CudaSlice<u8>> { Ok(s.alloc_zeros::<u8>((n / 32).max(1) * 40)?) };
         let sel_rows = rows.clamp(1, SEL_ROWS);
+        let hc_cap = rows.clamp(1, HC_FUSED_MAX_M);
         let (d, hcd) = (cfg.hidden, cfg.hc_dim());
         let kv = cfg.kv_row();
         Ok(Self {
@@ -910,8 +915,8 @@ impl Scratch {
             lo_inj: f(rows * (cfg.hc_lr + cfg.hc))?,
             lo: f(rows * cfg.hc_lr)?,
             injw: f(rows * cfg.hc)?,
-            hc_cnp: f(8 * (cfg.hc_lr + cfg.hc))?,
-            hc_cns: f(8)?,
+            hc_cnp: f(hc_cap * 8 * (cfg.hc_lr + cfg.hc))?,
+            hc_cns: f(hc_cap * 8)?,
             blk: f(rows * d)?,
             big: f(rows * (cfg.conv_dim() + cfg.value_dim()))?,
             conv_out: f(rows * cfg.conv_dim())?,
@@ -1788,7 +1793,7 @@ impl Qwen4Backend {
             f_bytes(max_rows * hcd) * 5
                 + f_bytes(max_rows * d) * 4
                 + f_bytes(max_rows * (cfg.hc_lr + cfg.hc) + max_rows * cfg.hc_lr + max_rows * cfg.hc)
-                + f_bytes(8 * (cfg.hc_lr + cfg.hc) + 8)
+                + f_bytes(max_rows.clamp(1, HC_FUSED_MAX_M) * (8 * (cfg.hc_lr + cfg.hc) + 8))
                 + f_bytes(max_rows * (cfg.conv_dim() + cfg.value_dim()) + max_rows * cfg.conv_dim())
                 + f_bytes(max_rows * cfg.value_dim() + max_rows * 2 * cfg.gdn_v_heads)
                 + f_bytes(max_rows * cfg.n_heads * 2 * cfg.head_dim + max_rows * kv * 2)
@@ -2369,7 +2374,8 @@ impl Qwen4Backend {
         static HC_FUSED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hc_fused = *HC_FUSED_ON.get_or_init(|| std::env::var("TLLM_Q4_HC_FUSED").map_or(true, |v| v != "0"));
         if hc_fused
-            && m == 1
+            && (1..=HC_FUSED_MAX_M).contains(&m)
+            && m <= self.max_rows
             && c.hc == 4
             && c.hidden == 2048
             && c.hc_lr == 256
@@ -2387,7 +2393,7 @@ impl Qwen4Backend {
                     && crate::w4_marlin::W4MarlinKernels::hc_fused_idx(d_i8.kind).is_some()
                     && crate::w4_marlin::W4MarlinKernels::hc_fused_idx(u_i8.kind).is_some()
                 {
-                    can.k.launch_hc_norm_down_m1(&self.s, &mut sc.hc_cnp, &mut sc.hc_cns, &sc.res, &w.norm, d_i8)?;
+                    can.k.launch_hc_norm_down_m1(&self.s, &mut sc.hc_cnp, &mut sc.hc_cns, &sc.res, &w.norm, d_i8, m)?;
                     self.mark("k_hc_norm_down");
                     can.k.launch_hc_act_up_mix_m1(
                         &self.s,
@@ -2402,6 +2408,7 @@ impl Qwen4Backend {
                         w.down.n_out,
                         w.inject,
                         c.eps,
+                        m,
                     )?;
                     self.mark("k_hc_act_up_mix");
                     return Ok(());

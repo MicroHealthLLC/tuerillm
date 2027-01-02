@@ -426,6 +426,28 @@ impl GlimMmvq {
         n_kv_heads: u32,
         scale: f32,
     ) -> Result<()> {
+        self.dflash_attn_opt_causal(
+            stream, out, out_act, q, k_base_ptr, v_base_ptr, meta, blk, n_kv_heads, scale, false,
+        )
+    }
+
+    /// Wave 11E: like [`Self::dflash_attn_opt`] with optional causal masking for draft tokens
+    /// (bit 31 of `blk` passed to `dflash_attn16_g4_hd128_f32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_opt_causal(
+        &self,
+        stream: &Arc<CudaStream>,
+        out: Option<&mut CudaSlice<f32>>,
+        out_act: Option<&mut CudaSlice<u8>>,
+        q: &CudaSlice<f32>,
+        k_base_ptr: &CudaSlice<u64>,
+        v_base_ptr: &CudaSlice<u64>,
+        meta: &CudaSlice<u32>,
+        blk: u32,
+        n_kv_heads: u32,
+        scale: f32,
+        causal: bool,
+    ) -> Result<()> {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         if blk == 0 || n_kv_heads == 0 {
             return Ok(());
@@ -434,6 +456,7 @@ impl GlimMmvq {
             bail!("dflash_attn partials not allocated");
         };
         if let Some((attn16_fn, red16_fn)) = &self.df_attn16 {
+            let blk_arg = blk | if causal { 0x8000_0000 } else { 0 };
             let q_tiles = if blk <= 16 { 1 } else { blk.div_ceil(8) };
             let ctas = n_kv_heads * q_tiles;
             let total_q = blk * n_kv_heads * 4;
@@ -462,7 +485,7 @@ impl GlimMmvq {
                     .arg(k_base_ptr)
                     .arg(v_base_ptr)
                     .arg(meta)
-                    .arg(&blk)
+                    .arg(&blk_arg)
                     .arg(&n_kv_heads)
                     .arg(&scale)
                     .arg(&n_splits);

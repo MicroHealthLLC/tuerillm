@@ -954,6 +954,9 @@ pub struct WgpuBackend {
     pub(crate) hy4_decoder: Option<Hy4GpuDecoder>,
     /// GPU-resident single-command-buffer forward graph for Gemma 4 (`gemma4`).
     pub(crate) g4_decoder: Option<Gemma4GpuDecoder>,
+    /// Native Metal `ConcurrentEncoder` forward graph for Nemotron-H / Cascade-3 on macOS.
+    #[cfg(target_os = "macos")]
+    pub(crate) nemh_metal: Option<crate::gpu_nemh_metal::NemhMetal>,
     /// Optional desktop speculative drafter (DFlash-2 block diffusion or small draft GGUF).
     pub(crate) drafter: Option<crate::spec::DesktopDrafter>,
     /// Dory2.0 self-speculation (`loop_draft`): per sequence, how many tokens the 1-loop draft sequence has consumed.
@@ -1043,6 +1046,8 @@ impl WgpuBackend {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
         } else if let Some(d) = &self.ds_decoder {
             format!("GPU graph{mapped}{}", cold(d.split_layers()))
+        } else if self.nemh_metal_active() {
+            format!("GPU graph (Metal concurrent){mapped}")
         } else if self.q4_decoder.is_some()
             || self.nemo_decoder.is_some()
             || self.g4_decoder.is_some()
@@ -1603,7 +1608,17 @@ impl WgpuBackend {
         };
         crate::stream::build(&mut accel, &inner);
         crate::host_tier::mark("stream built");
-        let mut decoder = GpuDecoder::new(&inner, &accel);
+        #[cfg(target_os = "macos")]
+        let nemh_metal = crate::gpu_nemh_metal::NemhMetal::new(&inner, &accel);
+        #[cfg(target_os = "macos")]
+        if nemh_metal.is_some() {
+            tracing::info!("Nemotron-H native Metal ConcurrentEncoder graph enabled (decode, prefill, verify, batch)");
+        }
+        #[cfg(target_os = "macos")]
+        let nemh_metal_active = nemh_metal.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let nemh_metal_active = false;
+        let mut decoder = if nemh_metal_active { None } else { GpuDecoder::new(&inner, &accel) };
         crate::host_tier::mark("decoder built");
         if let Some(d) = &decoder {
             let (split_layers, min_resident_experts) = d.moe_split_stats();
@@ -1660,6 +1675,7 @@ impl WgpuBackend {
         if std::env::var_os("TLLM_WGPU_NO_SELFCHECK").is_none()
             && inner.placement().mmap_bytes < (2u64 << 30)
             && (!views_on || model_bytes < (2u64 << 30))
+            && !nemh_metal_active
             && q4_decoder.is_none()
             && ds_decoder.is_none()
             && nemo_decoder.is_none()
@@ -1672,7 +1688,8 @@ impl WgpuBackend {
             gpu_note = self_check(&mut inner, &mut accel, &mut decoder, &mut ink_decoder);
         }
         // No GPU graph (or the self-check switched a failing one off): the CPU path keeps its RAM-tier experts.
-        if decoder.is_none()
+        if !nemh_metal_active
+            && decoder.is_none()
             && ink_decoder.is_none()
             && q4_decoder.is_none()
             && ds_decoder.is_none()
@@ -1686,7 +1703,8 @@ impl WgpuBackend {
             // No GPU graph: the CPU path keeps its RAM-tier experts after all.
             inner.fill_ram_experts()?;
         }
-        if decoder.is_none()
+        if !nemh_metal_active
+            && decoder.is_none()
             && ink_decoder.is_none()
             && q4_decoder.is_none()
             && ds_decoder.is_none()
@@ -1721,6 +1739,8 @@ impl WgpuBackend {
             glm5_decoder,
             hy4_decoder,
             g4_decoder,
+            #[cfg(target_os = "macos")]
+            nemh_metal,
             drafter: None,
             loop_draft: None,
             report_key,
@@ -1823,9 +1843,32 @@ impl WgpuBackend {
         Ok(out)
     }
 
+    fn nemh_metal_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.nemh_metal.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn nemh_metal_can_sample(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.nemh_metal.as_ref().is_some_and(|d| d.can_sample())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// Whether the single-command-buffer GPU-resident graph is active.
     pub fn resident_decode_active(&self) -> bool {
-        self.decoder.is_some()
+        self.nemh_metal_active()
+            || self.decoder.is_some()
             || self.ink_decoder.is_some()
             || self.q4_decoder.is_some()
             || self.nemo_decoder.is_some()
@@ -1842,7 +1885,8 @@ impl WgpuBackend {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*OFF.get_or_init(|| std::env::var("TLLM_WGPU_GPU_SAMPLE").is_ok_and(|v| v == "0"))
             && self.drafter.is_none()
-            && (self.decoder.as_ref().is_some_and(|d| d.can_sample())
+            && (self.nemh_metal_can_sample()
+                || self.decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.ink_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.q4_decoder.as_ref().is_some_and(|d| d.can_sample())
                 || self.nemo_decoder.as_ref().is_some_and(|d| d.can_sample())
@@ -1855,6 +1899,11 @@ impl WgpuBackend {
 
     /// Arm the active resident graph to reduce its next single-row logits row on the GPU.
     fn set_gpu_sample_request(&mut self, req: SampleReq) {
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_mut() {
+            d.set_sample_request(Some(req));
+            return;
+        }
         if let Some(d) = self.g4_decoder.as_mut() {
             d.set_sample_request(Some(req));
         } else if let Some(d) = self.nemo_decoder.as_mut() {
@@ -1877,6 +1926,10 @@ impl WgpuBackend {
     }
 
     fn take_gpu_sample_result(&mut self) -> Option<tllm_core::device_sample::SampleCandidates> {
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_mut() {
+            return d.take_sample_result();
+        }
         if let Some(d) = self.g4_decoder.as_mut() {
             d.take_sample_result()
         } else if let Some(d) = self.nemo_decoder.as_mut() {
@@ -1900,6 +1953,10 @@ impl WgpuBackend {
 
     /// The last GPU-sampled step's full logits row (fallback when the candidates are not enough).
     fn read_gpu_logits_row(&self) -> Result<Vec<f32>> {
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_ref() {
+            return d.read_logits_row();
+        }
         if let Some(d) = self.g4_decoder.as_ref() {
             d.read_logits_row(&self.accel)
         } else if let Some(d) = self.nemo_decoder.as_ref() {
@@ -2075,6 +2132,10 @@ impl WgpuBackend {
         if let Some(d) = self.g4_decoder.as_mut() {
             d.free_seq(seq);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_mut() {
+            d.free_seq(seq);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.release(seq);
         }
@@ -2088,6 +2149,21 @@ impl WgpuBackend {
             self.publish_report();
         }
         let tap_layers: Vec<usize> = self.drafter.as_ref().map(|d| d.target_layers().to_vec()).unwrap_or_default();
+
+        #[cfg(target_os = "macos")]
+        if let Some(dec) = self.nemh_metal.as_mut() {
+            if !it.tokens.is_empty() && it.embed_overrides.is_empty() {
+                // The Metal GPU copy of the KV / Mamba-2 state is authoritative: no per-op fallback.
+                return dec.forward_tokens(
+                    &mut self.inner,
+                    it.seq,
+                    &it.tokens,
+                    it.start_pos,
+                    it.need_logits,
+                    all_logits,
+                );
+            }
+        }
 
         if let Some(dec) = self.ds_decoder.as_mut() {
             if !it.tokens.is_empty() {
@@ -2285,6 +2361,22 @@ impl Backend for WgpuBackend {
             && self.drafter.is_none()
             && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty())
         {
+            #[cfg(target_os = "macos")]
+            if let Some(dec) = self.nemh_metal.as_mut() {
+                let reqs: Vec<(SeqId, u32, usize, Option<SampleReq>)> =
+                    items.iter().map(|it| (it.seq, it.tokens[0], it.start_pos, None)).collect();
+                if let Some(batch) = dec.forward_decode_batch(&mut self.inner, &reqs)? {
+                    return batch
+                        .into_iter()
+                        .map(|o| match o {
+                            crate::gpu_gemma4::BatchOut::Full(row) => Ok(row),
+                            crate::gpu_gemma4::BatchOut::Candidates(_) => {
+                                anyhow::bail!("unexpected device candidates in forward()")
+                            }
+                        })
+                        .collect();
+                }
+            }
             if let Some(dec) = self.g4_decoder.as_mut() {
                 let reqs: Vec<(SeqId, u32, usize, Option<SampleReq>)> =
                     items.iter().map(|it| (it.seq, it.tokens[0], it.start_pos, None)).collect();
@@ -2338,6 +2430,56 @@ impl Backend for WgpuBackend {
         sampling: &[Option<DeviceSampling>],
     ) -> Result<Vec<StepOutput>> {
         let _prof = crate::profile::step("step", items.iter().map(|i| i.tokens.len()).sum());
+        #[cfg(target_os = "macos")]
+        if items.len() >= 2
+            && self.drafter.is_none()
+            && self.nemh_metal.is_some()
+            && items.iter().all(|it| it.tokens.len() == 1 && it.need_logits && it.embed_overrides.is_empty())
+        {
+            let can_sample = self.gpu_sampling_ok();
+            let reqs: Vec<(SeqId, u32, usize, Option<SampleReq>)> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let greedy = fast_greedy.get(i).copied().unwrap_or(false);
+                    let ds = sampling.get(i).copied().flatten();
+                    let req = if can_sample && (greedy || ds.is_some()) {
+                        Some(match (greedy, ds) {
+                            (false, Some(d)) => SampleReq::sampled(d.inv_temperature(), d.seed),
+                            _ => SampleReq::greedy(),
+                        })
+                    } else {
+                        None
+                    };
+                    (it.seq, it.tokens[0], it.start_pos, req)
+                })
+                .collect();
+            if let Some(dec) = self.nemh_metal.as_mut() {
+                if let Some(batch) = dec.forward_decode_batch(&mut self.inner, &reqs)? {
+                    let mut out = Vec::with_capacity(batch.len());
+                    for (i, b_out) in batch.into_iter().enumerate() {
+                        let greedy = fast_greedy.get(i).copied().unwrap_or(false);
+                        let ds = sampling.get(i).copied().flatten();
+                        match b_out {
+                            crate::gpu_gemma4::BatchOut::Candidates(c) if greedy => out
+                                .push(StepOutput::Logits(StepLogits::GreedyToken(c.ids.first().copied().unwrap_or(0)))),
+                            crate::gpu_gemma4::BatchOut::Candidates(c) => {
+                                let d = ds.context("sampled row without a request")?;
+                                if plan(&c, &d).is_some() {
+                                    out.push(StepOutput::Candidates(Box::new(c)));
+                                } else {
+                                    out.push(StepOutput::Logits(StepLogits::Full(dec.read_logits_row_at(i)?)));
+                                }
+                            }
+                            crate::gpu_gemma4::BatchOut::Full(row) => {
+                                out.push(StepOutput::Logits(StepLogits::Full(row)));
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         if items.len() >= 2
             && self.drafter.is_none()
             && self.g4_decoder.is_some()
@@ -2398,7 +2540,8 @@ impl Backend for WgpuBackend {
                 && it.tokens.len() == 1
                 && it.need_logits
                 && it.embed_overrides.is_empty()
-                && (self.ink_decoder.is_some()
+                && (self.nemh_metal_active()
+                    || self.ink_decoder.is_some()
                     || self.q4_decoder.is_some()
                     || self.nemo_decoder.is_some()
                     || self.ling_decoder.is_some()
@@ -2519,6 +2662,10 @@ impl Backend for WgpuBackend {
         if let Some(d) = self.g4_decoder.as_mut() {
             d.truncate_seq(seq, new_computed_len);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_mut() {
+            d.truncate_seq(seq, new_computed_len);
+        }
         if let Some(dr) = self.drafter.as_mut() {
             dr.truncate(seq, new_computed_len);
         }
@@ -2559,6 +2706,10 @@ impl Backend for WgpuBackend {
             d.free_seq(seq);
         }
         if let Some(d) = self.g4_decoder.as_mut() {
+            d.free_seq(seq);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(d) = self.nemh_metal.as_mut() {
             d.free_seq(seq);
         }
         if let Some(dr) = self.drafter.as_mut() {
@@ -3017,8 +3168,10 @@ mod tests {
             let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
             let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
             assert!(gpu.accel.enabled, "load-time self-check must agree with the CPU (quant={quant})");
-            assert!(gpu.decoder.is_some(), "nemotron_h must use the resident GPU graph (quant={quant})");
-            assert!(gpu.decoder.as_ref().unwrap().has_gpu_only_state());
+            assert!(gpu.resident_decode_active(), "nemotron_h must use the resident GPU graph (quant={quant})");
+            if let Some(d) = gpu.decoder.as_ref() {
+                assert!(d.has_gpu_only_state());
+            }
 
             let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
                 seq: 1,
@@ -3046,7 +3199,7 @@ mod tests {
             let g = gpu.forward(&[item(vec![1, 3, 5, 7], 0)]).unwrap();
             close(&c[0], &g[0], "prefill");
             let dispatches = |gpu: &WgpuBackend| {
-                gpu.decoder.as_ref().unwrap().last_dispatches.load(std::sync::atomic::Ordering::Relaxed)
+                gpu.decoder.as_ref().map_or(0, |d| d.last_dispatches.load(std::sync::atomic::Ordering::Relaxed))
             };
             eprintln!(
                 "nemotron_h synthetic (6 layers M E * E M E) quant={quant}: prefill m=4 dispatches {}",
@@ -3075,7 +3228,7 @@ mod tests {
             let c = cpu.forward(&[item(vec![9, 4], 5)]).unwrap();
             let g = gpu.forward(&[item(vec![9, 4], 5)]).unwrap();
             close(&c[0], &g[0], "prefill after replay rollback");
-            assert!(gpu.decoder.is_some(), "resident graph must still be active");
+            assert!(gpu.resident_decode_active(), "resident graph must still be active");
             std::fs::remove_dir_all(path.parent().unwrap()).ok();
         }
     }
@@ -3228,7 +3381,7 @@ mod tests {
             TieredBudget { vram_bytes: 512 * 1024 * 1024, ram_bytes: 512 * 1024 * 1024, allow_mmap_stream: true };
         let mut cpu = CpuGgufBackend::load(&path, budget).unwrap();
         let mut gpu = WgpuBackend::load(&path, budget, None).unwrap();
-        assert!(gpu.decoder.is_some(), "nemotron_h must use the resident GPU graph");
+        assert!(gpu.resident_decode_active(), "nemotron_h must use the resident GPU graph");
         let item = |tokens: Vec<u32>, start_pos: usize| ForwardItem {
             seq: 1,
             tokens,

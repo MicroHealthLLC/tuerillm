@@ -1172,7 +1172,7 @@ pub unsafe extern "ptx-kernel" fn gemma_gelu_mul_quant_split_q8(
 }
 
 /// Fused `post_norm(o)` + `x += o` + optional `out_norm = next_norm(x)` + 40-byte `ActQ8` quantization.
-/// Replaces `rms_norm_add` + `rms_norm_quantize_q8` (or `rms_norm_inplace` + `rms_norm_add_quantize_q8`).
+/// Replaces `rms_norm_add` + `scale` + `rms_norm_quantize_q8` (or `rms_norm_inplace` + `rms_norm_add_quantize_q8`).
 /// Launch: `block = 256`, `grid = (m, 1, 1)`, `0 B` dynamic smem (`n_in % 32 == 0`).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
@@ -1184,6 +1184,7 @@ pub unsafe extern "ptx-kernel" fn gemma_post_add_norm_quant_q8(
     post_w: *const f32,
     next_w: *const f32,
     eps: f32,
+    out_scale: f32,
     m: u32,
     n_in: u32,
 ) {
@@ -1229,11 +1230,11 @@ pub unsafe extern "ptx-kernel" fn gemma_post_add_norm_quant_q8(
     _syncthreads();
     let inv_o = f32::from_bits(lds_u32(smem));
 
-    // Pass 2: `x += o * inv_o * post_w` + rms of updated `x`
+    // Pass 2: `x = (x + o * inv_o * post_w) * out_scale` + rms of updated `x`
     let mut ssq_x = 0.0f32;
     let mut i = tid;
     while i < n {
-        let v = *xr.add(i) + (*or.add(i)) * inv_o * (*post_w.add(i));
+        let v = (*xr.add(i) + (*or.add(i)) * inv_o * (*post_w.add(i))) * out_scale;
         *xr.add(i) = v;
         ssq_x += v * v;
         i += 256;
@@ -1802,33 +1803,53 @@ unsafe fn gemma_gemv_repacked_body<const M: usize>(
     let w_row = w_qs.add(row * n_in as usize);
     let n_out_al_us = n_out_al as usize;
     let mut acc = [0.0f32; M];
-    let mut kb = lane;
-    while kb < nblk {
-        let w0 = ldg_v4(w_row.add(kb * 32));
-        let w1 = ldg_v4(w_row.add(kb * 32 + 16));
-        let sc_idx = ((kb >> 1) * n_out_al_us + row) * 2 + (kb & 1);
-        let d_w = f16_bits_to_f32(ldg_u16(w_scales.add(sc_idx)));
-        gmm_unroll!(r < M => {
-            if (r as u32) < m {
-                let xp = x_act.add(r * act_stride + kb * 40);
-                let d_x = f32::from_bits(ldg_u32(xp));
-                let x0 = ldg_v2(xp.add(8));
-                let x1 = ldg_v2(xp.add(16));
-                let x2 = ldg_v2(xp.add(24));
-                let x3 = ldg_v2(xp.add(32));
-                let mut dot = 0i32;
-                dot = dp4a_s8(w0[0], x0[0], dot);
-                dot = dp4a_s8(w0[1], x0[1], dot);
-                dot = dp4a_s8(w0[2], x1[0], dot);
-                dot = dp4a_s8(w0[3], x1[1], dot);
-                dot = dp4a_s8(w1[0], x2[0], dot);
-                dot = dp4a_s8(w1[1], x2[1], dot);
-                dot = dp4a_s8(w1[2], x3[0], dot);
-                dot = dp4a_s8(w1[3], x3[1], dot);
-                acc[r] += (dot as f32) * (d_w * d_x);
-            }
-        });
-        kb += 32;
+    if M == 1 {
+        // Wave 11C: 4 lanes per Q8_0 block (8 blocks/warp-iter) at M=1 — 256B coalesced weight
+        // reads, 4x fewer strided `w_scales` sectors, and 0% idle lanes on K=256 and K=2560.
+        let blk_lane = lane >> 2;
+        let t = lane & 3;
+        let mut kb = blk_lane;
+        while kb < nblk {
+            let w = ldg_v2(w_row.add(kb * 32 + t * 8));
+            let sc_idx = ((kb >> 1) * n_out_al_us + row) * 2 + (kb & 1);
+            let d_w = f16_bits_to_f32(ldg_u16(w_scales.add(sc_idx)));
+            let xp = x_act.add(kb * 40);
+            let d_x = f32::from_bits(ldg_u32(xp));
+            let xv = ldg_v2(xp.add(8 + t * 8));
+            let dot = dp4a_s8(w[1], xv[1], dp4a_s8(w[0], xv[0], 0));
+            acc[0] += (dot as f32) * (d_w * d_x);
+            kb += 8;
+        }
+    } else {
+        // For M >= 2, keep 1 lane per Q8_0 block so w0/w1 stay in registers across all M rows.
+        let mut kb = lane;
+        while kb < nblk {
+            let w0 = ldg_v4(w_row.add(kb * 32));
+            let w1 = ldg_v4(w_row.add(kb * 32 + 16));
+            let sc_idx = ((kb >> 1) * n_out_al_us + row) * 2 + (kb & 1);
+            let d_w = f16_bits_to_f32(ldg_u16(w_scales.add(sc_idx)));
+            gmm_unroll!(r < M => {
+                if (r as u32) < m {
+                    let xp = x_act.add(r * act_stride + kb * 40);
+                    let d_x = f32::from_bits(ldg_u32(xp));
+                    let x0 = ldg_v2(xp.add(8));
+                    let x1 = ldg_v2(xp.add(16));
+                    let x2 = ldg_v2(xp.add(24));
+                    let x3 = ldg_v2(xp.add(32));
+                    let mut dot = 0i32;
+                    dot = dp4a_s8(w0[0], x0[0], dot);
+                    dot = dp4a_s8(w0[1], x0[1], dot);
+                    dot = dp4a_s8(w0[2], x1[0], dot);
+                    dot = dp4a_s8(w0[3], x1[1], dot);
+                    dot = dp4a_s8(w1[0], x2[0], dot);
+                    dot = dp4a_s8(w1[1], x2[1], dot);
+                    dot = dp4a_s8(w1[2], x3[0], dot);
+                    dot = dp4a_s8(w1[3], x3[1], dot);
+                    acc[r] += (dot as f32) * (d_w * d_x);
+                }
+            });
+            kb += 32;
+        }
     }
     let n_out_us = n_out as usize;
     gmm_unroll!(r < M => {

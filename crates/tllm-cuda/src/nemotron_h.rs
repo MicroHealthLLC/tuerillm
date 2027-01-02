@@ -731,8 +731,10 @@ pub struct NhKernels {
     conv: CudaFunction,
     conv_state: CudaFunction,
     conv_state_ring: CudaFunction,
+    conv_silu_state_m1: Option<CudaFunction>,
     ssm: CudaFunction,
     ssm_ring: CudaFunction,
+    ssm_m1: Option<CudaFunction>,
     chunk_state: CudaFunction,
     chunk_combine: CudaFunction,
     chunk_scan: CudaFunction,
@@ -740,6 +742,7 @@ pub struct NhKernels {
     ssd_state: Option<CudaFunction>,
     ssd_scan: Option<CudaFunction>,
     gate_norm: CudaFunction,
+    gate_norm_q8: Option<CudaFunction>,
 }
 
 /// Max speculative verify length backed by the per-token Mamba-2 snapshot ring (covers `K=1..=7` drafts).
@@ -749,11 +752,12 @@ const NH_SNAP_RING_MAX_K: usize = 8;
 const SSD_STATE_SMEM: u32 = (64 * 72 + 64 * 136 + 3 * 64 + 1) * 4;
 const SSD_SCAN_SMEM: u32 = (64 * 132 * 2 + 64 * 72 + 3 * 64 + 1) * 4;
 
-/// SSM recurrent state storage (`TLLM_NH_SSM_STATE=f16|f32`): f16 halves the state traffic of decode
-/// (vLLM `mamba_ssm_cache_dtype`); the recurrence itself always runs in f32.
+/// SSM recurrent state storage (`TLLM_NH_SSM_STATE=f16|f32`, default `f16` per Wave 11E A/B:
+/// +7.1% B=1, +12.1% B=5, +1.3% B=32 on Cascade-3 EP2; halves decode state traffic like vLLM
+/// `mamba_ssm_cache_dtype`, while the recurrence itself always runs in f32).
 fn nh_ssm_f16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TLLM_NH_SSM_STATE").is_ok_and(|v| v == "f16"))
+    *ON.get_or_init(|| !std::env::var("TLLM_NH_SSM_STATE").is_ok_and(|v| v == "f32"))
 }
 
 /// `TLLM_NH_SSD=scalar` keeps the scalar chunk kernels.
@@ -804,8 +808,10 @@ impl NhKernels {
             conv: f("nemh_conv_silu_f32")?,
             conv_state: f("nemh_conv_state_f32")?,
             conv_state_ring: f("nemh_conv_state_ring_f32")?,
+            conv_silu_state_m1: module.load_function("nemh_conv_silu_state_m1_f32").ok(),
             ssm: f(if nh_ssm_f16() { "nemh_ssm_f16" } else { "nemh_ssm_f32" })?,
             ssm_ring: f(if nh_ssm_f16() { "nemh_ssm_ring_f16" } else { "nemh_ssm_ring_f32" })?,
+            ssm_m1: module.load_function(if nh_ssm_f16() { "nemh_ssm_m1_f16" } else { "nemh_ssm_m1_f32" }).ok(),
             chunk_state: f("nemh_ssm_chunk_state_f32")?,
             chunk_combine: f(if nh_ssm_f16() { "nemh_ssm_chunk_combine_f16" } else { "nemh_ssm_chunk_combine_f32" })?,
             chunk_scan: f("nemh_ssm_chunk_scan_f32")?,
@@ -818,6 +824,7 @@ impl NhKernels {
                 .and_then(|m| m.load_function("nemh_ssd_scan_tc").ok())
                 .and_then(|f| ssd_attr(f, SSD_SCAN_SMEM)),
             gate_norm: f("nemh_gate_norm_f32")?,
+            gate_norm_q8: module.load_function("nemh_gate_norm_quant_q8_f32").ok(),
         })
     }
 }
@@ -3451,44 +3458,13 @@ impl NhRank {
         let s = &self.nk.s;
 
         let mut xbc = self.buf(cd)?;
+        let all_len1 = b.m == ni && b.ring_base.is_none();
         {
             let (cdu, ku, pu, xo) = (cd as u32, c.conv_k as u32, p_dim as u32, di as u32);
-            let mut lb = s.launch_builder(&self.nk.conv);
-            lb.arg(&mut xbc).arg(&proj).arg(&w.conv_w).arg(&w.conv_b).arg(&conv_ptrs);
-            lb.arg(&b.chunk_item).arg(&b.chunk_t0).arg(&b.chunk_len).arg(&b.item_start);
-            lb.arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
-            let cfg = LaunchConfig {
-                grid_dim: ((cd as u32).div_ceil(128), b.n_chunks as u32, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
-            unsafe { lb.launch(cfg) }?;
-            if let (Some(ring_base), 1) = (b.ring_base, ni) {
-                let per_layer_words = (sh.conv_floats(c) + sh.ssm_words(c)) as u64;
-                let layer_conv_ptr = ring_base + j as u64 * per_layer_words * 4;
-                let stride_w = b.ring_stride_words as u32;
-                let mut lb = s.launch_builder(&self.nk.conv_state_ring);
-                lb.arg(&proj)
-                    .arg(&conv_ptrs)
-                    .arg(&b.item_start)
-                    .arg(&b.item_len)
-                    .arg(&layer_conv_ptr)
-                    .arg(&stride_w)
-                    .arg(&cdu)
-                    .arg(&ku)
-                    .arg(&pu)
-                    .arg(&xo);
-                let cfg = LaunchConfig {
-                    grid_dim: ((cd as u32).div_ceil(128), 1, 1),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
-                unsafe { lb.launch(cfg) }?;
-            } else {
-                let mut lb = s.launch_builder(&self.nk.conv_state);
-                lb.arg(&proj).arg(&conv_ptrs).arg(&b.item_start).arg(&b.item_len).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+            if let (true, Some(f_m1)) = (all_len1, self.nk.conv_silu_state_m1.as_ref()) {
+                let mut lb = s.launch_builder(f_m1);
+                lb.arg(&mut xbc).arg(&proj).arg(&w.conv_w).arg(&w.conv_b).arg(&conv_ptrs);
+                lb.arg(&b.item_start).arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
                 let cfg = LaunchConfig {
                     grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
                     block_dim: (128, 1, 1),
@@ -3496,6 +3472,58 @@ impl NhRank {
                 };
                 // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
                 unsafe { lb.launch(cfg) }?;
+            } else {
+                let mut lb = s.launch_builder(&self.nk.conv);
+                lb.arg(&mut xbc).arg(&proj).arg(&w.conv_w).arg(&w.conv_b).arg(&conv_ptrs);
+                lb.arg(&b.chunk_item).arg(&b.chunk_t0).arg(&b.chunk_len).arg(&b.item_start);
+                lb.arg(&cdu).arg(&ku).arg(&pu).arg(&xo);
+                let cfg = LaunchConfig {
+                    grid_dim: ((cd as u32).div_ceil(128), b.n_chunks as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                unsafe { lb.launch(cfg) }?;
+                if let (Some(ring_base), 1) = (b.ring_base, ni) {
+                    let per_layer_words = (sh.conv_floats(c) + sh.ssm_words(c)) as u64;
+                    let layer_conv_ptr = ring_base + j as u64 * per_layer_words * 4;
+                    let stride_w = b.ring_stride_words as u32;
+                    let mut lb = s.launch_builder(&self.nk.conv_state_ring);
+                    lb.arg(&proj)
+                        .arg(&conv_ptrs)
+                        .arg(&b.item_start)
+                        .arg(&b.item_len)
+                        .arg(&layer_conv_ptr)
+                        .arg(&stride_w)
+                        .arg(&cdu)
+                        .arg(&ku)
+                        .arg(&pu)
+                        .arg(&xo);
+                    let cfg = LaunchConfig {
+                        grid_dim: ((cd as u32).div_ceil(128), 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                    unsafe { lb.launch(cfg) }?;
+                } else {
+                    let mut lb = s.launch_builder(&self.nk.conv_state);
+                    lb.arg(&proj)
+                        .arg(&conv_ptrs)
+                        .arg(&b.item_start)
+                        .arg(&b.item_len)
+                        .arg(&cdu)
+                        .arg(&ku)
+                        .arg(&pu)
+                        .arg(&xo);
+                    let cfg = LaunchConfig {
+                        grid_dim: ((cd as u32).div_ceil(128), ni as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                    unsafe { lb.launch(cfg) }?;
+                }
             }
         }
         self.lap("conv");
@@ -3513,7 +3541,21 @@ impl NhRank {
             );
             let block = (c.m_head_dim as u32 * 2, 1, 1);
             if !b.chunked_ssm {
-                if let (Some(ring_base), 1) = (b.ring_base, ni) {
+                if let (true, Some(f_m1)) =
+                    (all_len1 && c.n_state == 128 && c.m_head_dim.is_multiple_of(4), self.nk.ssm_m1.as_ref())
+                {
+                    let mut lb = s.launch_builder(f_m1);
+                    lb.arg(&mut y).arg(&xbc).arg(&proj).arg(&w.dt_bias).arg(&w.a).arg(&w.d).arg(&ssm_ptrs);
+                    lb.arg(&b.item_start);
+                    lb.arg(&hu).arg(&hdu).arg(&gu).arg(&cdu).arg(&pu).arg(&dto).arg(&diu);
+                    let cfg = LaunchConfig {
+                        grid_dim: (hu * (hdu >> 2), ni as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                    unsafe { lb.launch(cfg) }?;
+                } else if let (Some(ring_base), 1) = (b.ring_base, ni) {
                     let per_layer_words = (sh.conv_floats(c) + sh.ssm_words(c)) as u64;
                     let layer_ssm_ptr = ring_base + (j as u64 * per_layer_words + sh.conv_floats(c) as u64) * 4;
                     let stride_w = b.ring_stride_words as u32;
@@ -3601,22 +3643,71 @@ impl NhRank {
         }
         self.lap("ssm");
         self.give(xbc);
-        let mut yn = self.buf(di)?;
-        {
-            let (diu, gs, pu, zo, eps) = (di as u32, (di / sh.groups) as u32, p_dim as u32, 0u32, c.eps);
-            let mut lb = s.launch_builder(&self.nk.gate_norm);
-            lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
-            let cfg =
-                LaunchConfig { grid_dim: (m as u32, sh.groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
-            unsafe { lb.launch(cfg) }?;
+        let gs_usize = di / sh.groups;
+        let need_act = m * (di / 32) * 40;
+        let out_uses_q8 = w.out_proj.uses_dp4a()
+            && gs_usize <= 2048
+            && gs_usize.is_multiple_of(32)
+            && di.is_multiple_of(32)
+            && self.nk.gate_norm_q8.is_some()
+            && self.moe_bufs.borrow().z_act.len() >= need_act;
+        if out_uses_q8 {
+            let mut sc = self.moe_bufs.borrow_mut();
+            let null_ptr: u64 = 0;
+            {
+                let (diu, gs, pu, zo, eps) = (di as u32, gs_usize as u32, p_dim as u32, 0u32, c.eps);
+                let mut lb = s.launch_builder(self.nk.gate_norm_q8.as_ref().expect("checked"));
+                lb.arg(&mut sc.z_act)
+                    .arg(&null_ptr)
+                    .arg(&y)
+                    .arg(&proj)
+                    .arg(&w.gnorm)
+                    .arg(&diu)
+                    .arg(&gs)
+                    .arg(&pu)
+                    .arg(&zo)
+                    .arg(&eps);
+                let cfg = LaunchConfig {
+                    grid_dim: (m as u32, sh.groups as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                unsafe { lb.launch(cfg) }?;
+            }
+            self.lap("gate_norm");
+            self.give(y);
+            self.give(proj);
+            let done = if let Some(can) = &self.canon {
+                can.try_matmul(&self.k, &w.out_proj, out, normed, Some(&sc.z_act), b.m as u32)?
+            } else {
+                false
+            };
+            if !done {
+                w.out_proj.matmul(&self.k, out, normed, Some(&sc.z_act), b.m as u32)?;
+            }
+            self.lap("out_proj");
+        } else {
+            let mut yn = self.buf(di)?;
+            {
+                let (diu, gs, pu, zo, eps) = (di as u32, gs_usize as u32, p_dim as u32, 0u32, c.eps);
+                let mut lb = s.launch_builder(&self.nk.gate_norm);
+                lb.arg(&mut yn).arg(&y).arg(&proj).arg(&w.gnorm).arg(&diu).arg(&gs).arg(&pu).arg(&zo).arg(&eps);
+                let cfg = LaunchConfig {
+                    grid_dim: (m as u32, sh.groups as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer pointer for Nemotron-H inference
+                unsafe { lb.launch(cfg) }?;
+            }
+            self.lap("gate_norm");
+            self.give(y);
+            self.give(proj);
+            self.proj_into_a(b, &w.out_proj, &yn, None, out)?;
+            self.lap("out_proj");
+            self.give(yn);
         }
-        self.lap("gate_norm");
-        self.give(y);
-        self.give(proj);
-        self.proj_into_a(b, &w.out_proj, &yn, None, out)?;
-        self.lap("out_proj");
-        self.give(yn);
         Ok(())
     }
 
@@ -3753,7 +3844,21 @@ impl NhRank {
         )?;
         self.give(logits);
         self.lap("route");
-        self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
+        // Wave 11E: for ResidentUnified + shared expert, run shared expert FIRST directly into `out`,
+        // eliminating `memset_zeros(out)` (23x) + `shd` buffer + `add_assign` (23x) per token!
+        let shared_first =
+            matches!(w.experts, MoeExperts::ResidentUnified(_)) && w.up_sh.is_some() && w.down_sh.is_some();
+        if shared_first {
+            let up_sh = w.up_sh.as_ref().expect("checked");
+            let down_sh = w.down_sh.as_ref().expect("checked");
+            let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
+            self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
+            self.proj_into_a(b, down_sh, &sh_act, None, out)?;
+            self.give(sh_act);
+            self.lap("shared");
+        } else {
+            self.s.memset_zeros(&mut out.slice_mut(0..m * h))?;
+        }
         match &w.experts {
             MoeExperts::ResidentUnified(um) => {
                 self.run_unified_resident_moe(um, &ids, &tw, normed, act, out, m)?;
@@ -3768,15 +3873,17 @@ impl NhRank {
         drop((ids, tw));
         self.lap("experts");
         // Shared expert shard: out += down(relu(up(x))^2).
-        if let (Some(up_sh), Some(down_sh)) = (&w.up_sh, &w.down_sh) {
-            let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
-            self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
-            let shd = self.proj(b, down_sh, &sh_act)?;
-            self.give(sh_act);
-            self.k.add_assign(out, &shd, (m * h) as u32)?;
-            self.give(shd);
+        if !shared_first {
+            if let (Some(up_sh), Some(down_sh)) = (&w.up_sh, &w.down_sh) {
+                let mut sh_act = self.proj_a(b, up_sh, normed, act)?;
+                self.k.sqrelu_inplace(&mut sh_act, 0.0, (m * sh.shared_ff) as u32)?;
+                let shd = self.proj(b, down_sh, &sh_act)?;
+                self.give(sh_act);
+                self.k.add_assign(out, &shd, (m * h) as u32)?;
+                self.give(shd);
+            }
+            self.lap("shared");
         }
-        self.lap("shared");
         Ok(())
     }
 
@@ -3829,7 +3936,7 @@ impl NhRank {
         } else {
             i8m.sort_pairs(&self.s, &mut sc.i8_perm, &mut sc.i8_tiles, &mut sc.i8_tmeta, ids, ne, n_pairs)?
         };
-        um.up.launch(
+        um.up.launch_with_world(
             i8m,
             &self.s,
             m,
@@ -3844,10 +3951,11 @@ impl NhRank {
             max_tiles,
             false,
             false,
+            self.world,
         )?;
         self.k.sqrelu_inplace(&mut sc.i8_inter, 0.0, need_inter as u32)?;
         self.k.quantize_act_q8(&mut sc.inter_act, &sc.i8_inter, (need_inter / 32) as u32)?;
-        um.down.launch(
+        um.down.launch_with_world(
             i8m,
             &self.s,
             m,
@@ -3862,6 +3970,7 @@ impl NhRank {
             max_tiles,
             true,
             true,
+            self.world,
         )?;
         Ok(())
     }

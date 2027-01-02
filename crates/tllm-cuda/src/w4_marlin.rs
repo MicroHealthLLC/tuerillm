@@ -1252,10 +1252,26 @@ impl W4MarlinKernels {
                 other => bail!("tllm_i8sb: unsupported kind {other:?}"),
             };
             if m == 1 {
+                let n_sb = (w.n_in / 256).max(1);
+                // Wave 11C: match warp count to n_sb so warps never idle at __syncthreads()
+                // (e.g. K=2560 -> n_sb=10 -> 5 warps x 2 sb, K=256 -> n_sb=1 -> 1 warp / 0 sync).
+                let nw = if n_sb == 1 {
+                    1
+                } else if n_sb.is_multiple_of(8) {
+                    8
+                } else if n_sb.is_multiple_of(5) {
+                    5
+                } else if n_sb.is_multiple_of(4) {
+                    4
+                } else if n_sb < 8 {
+                    n_sb
+                } else {
+                    4
+                };
                 let cfg = LaunchConfig {
                     grid_dim: ((w.n_pad / 8) as u32, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 7 * 8 * 4,
+                    block_dim: ((nw * 32) as u32, 1, 1),
+                    shared_mem_bytes: if nw > 1 { ((nw - 1) * 8 * 4) as u32 } else { 0 },
                 };
                 let (k_i, n_i) = (w.n_in as i32, w.n_out as i32);
                 let mut lb = s.launch_builder(&self.i8_sb_m1[idx]);
@@ -1421,8 +1437,8 @@ impl W4MarlinKernels {
         }
     }
 
-    /// Launch Wave 10A fused HC Launch 1 (`m=1`, `hc=4`, `d=2048`, `hc_lr=256`):
-    /// deferred-scale per-half-stream RMS norm -> `ActQ8` in smem -> `down` dot -> `cnp[8, n_out]`, `cns[8]`.
+    /// Launch Wave 10A/11A fused HC Launch 1 (`m >= 1`, `hc=4`, `d=2048`, `hc_lr=256`):
+    /// deferred-scale per-half-stream RMS norm -> `ActQ8` in smem -> `down` dot -> `cnp[m, 8, n_out]`, `cns[m, 8]`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_hc_norm_down_m1(
         &self,
@@ -1432,13 +1448,14 @@ impl W4MarlinKernels {
         res: &CudaSlice<f32>,
         w_norm: &CudaSlice<f32>,
         w_down: &I8tcWeight,
+        m: usize,
     ) -> Result<()> {
         let Some(idx) = (!w_down.is_sb).then(|| Self::hc_fused_idx(w_down.kind)).flatten() else {
             bail!("tllm_hc_norm_down_m1: unsupported weight (kind={:?}, is_sb={})", w_down.kind, w_down.is_sb);
         };
         let n_out = w_down.n_out as i32;
         let cfg = LaunchConfig {
-            grid_dim: (8, (w_down.n_out.div_ceil(64) * 2) as u32, 1),
+            grid_dim: (8, (w_down.n_out.div_ceil(64) * 2) as u32, m as u32),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1454,8 +1471,8 @@ impl W4MarlinKernels {
         Ok(())
     }
 
-    /// Launch Wave 10A fused HC Launch 2 (`m=1`, `hc=4`, `d=2048`, `hc_lr=256`):
-    /// `rs_s` + `silu` + optional `injw` + `ActQ8(lo)` in smem -> `up` dot -> `mixed[2048]` + `a_mixed[64]`.
+    /// Launch Wave 10A/11A fused HC Launch 2 (`m >= 1`, `hc=4`, `d=2048`, `hc_lr=256`):
+    /// `rs_s` + `silu` + optional `injw` + `ActQ8(lo)` in smem -> `up` dot -> `mixed[m, 2048]` + `a_mixed[m, 64*40]`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_hc_act_up_mix_m1(
         &self,
@@ -1471,13 +1488,14 @@ impl W4MarlinKernels {
         cnp_stride: usize,
         inject: bool,
         eps: f32,
+        m: usize,
     ) -> Result<()> {
         let Some(idx) = (!w_up.is_sb).then(|| Self::hc_fused_idx(w_up.kind)).flatten() else {
             bail!("tllm_hc_act_up_mix_m1: unsupported weight (kind={:?}, is_sb={})", w_up.kind, w_up.is_sb);
         };
         let cs = cnp_stride as i32;
         let inj = i32::from(inject);
-        let cfg = LaunchConfig { grid_dim: (64, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: (64, 1, m as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut lb = s.launch_builder(&self.hc_act_up_mix_m1[idx]);
         lb.arg(mixed).arg(a_mixed).arg(injw).arg(cnp).arg(cns).arg(res).arg(w_norm).arg(&w_up.p0).arg(&w_up.p1);
         if idx != 0 {

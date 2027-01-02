@@ -1283,12 +1283,13 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
     let bx = _block_idx_x() as usize;
     let split = _block_idx_y() as usize;
     let nkv = n_kv_heads as usize;
-    if nkv == 0 || blk == 0 {
+    let causal = (blk & 0x8000_0000) != 0;
+    let blk_u = (blk & 0x7FFF_FFFF) as usize;
+    if nkv == 0 || blk_u == 0 {
         return;
     }
     let row_tile = bx.checked_div(nkv).unwrap_or(0);
     let kvh = bx.checked_rem(nkv).unwrap_or(0);
-    let blk_u = blk as usize;
     let two_rows = blk_u > 8;
     let r0 = if two_rows { warp } else { row_tile * 8 + warp };
     let r1 = warp + 8;
@@ -1301,10 +1302,32 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
     let k_base = (*k_base_ptr) as *const f32;
     let v_base = (*v_base_ptr) as *const f32;
     let kv_n = (*meta) as usize;
+    let ctx_len = kv_n.saturating_sub(blk_u);
     let min_start = (*meta.add(1)) as usize;
     let start0 = if valid0 { (*meta.add(1 + r0)) as usize } else { kv_n };
     let start1 = if valid1 { (*meta.add(1 + r1)) as usize } else { kv_n };
     let max_start = if valid1 && start1 > start0 { start1 } else { start0 };
+    let end0 = if causal {
+        let e = ctx_len + r0 + 1;
+        if e < kv_n {
+            e
+        } else {
+            kv_n
+        }
+    } else {
+        kv_n
+    };
+    let end1 = if causal {
+        let e = ctx_len + r1 + 1;
+        if e < kv_n {
+            e
+        } else {
+            kv_n
+        }
+    } else {
+        kv_n
+    };
+    let min_end = if valid1 && end1 < end0 { end1 } else { end0 };
 
     let ns = if n_splits == 0 { 1 } else { n_splits as usize };
     let eff = kv_n.saturating_sub(min_start);
@@ -1399,7 +1422,7 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
         let j0 = j_begin + ti * 8;
         let tlen = if j_end - j0 < 8 { j_end - j0 } else { 8 };
         let st_base = sm_base + ((ti & 1) * 8192) as u32;
-        if j0 >= max_start {
+        if j0 >= max_start && j0 + tlen <= min_end {
             // Fast unmasked path: every key in this tile is visible to both rows.
             let mut bj = 0usize;
             while bj < tlen {
@@ -1421,10 +1444,10 @@ pub unsafe extern "ptx-kernel" fn dflash_attn16_g4_hd128_f32(
                 let soff = ((bj * 128 + lane * 4) * 4) as u32;
                 let kv = ld_shared_v4_f32(st_base + soff);
                 let vv = ld_shared_v4_f32(st_base + 4096 + soff);
-                if valid0 && j >= start0 {
+                if valid0 && j >= start0 && j < end0 {
                     update_row!(qv0, acc0, m0, l0, kv, vv);
                 }
-                if valid1 && j >= start1 {
+                if valid1 && j >= start1 && j < end1 {
                     update_row!(qv1, acc1, m1, l1, kv, vv);
                 }
                 bj += 1;

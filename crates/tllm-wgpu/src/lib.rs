@@ -36,6 +36,8 @@ pub(crate) mod gpu_ling;
 mod gpu_ling_shaders;
 pub(crate) mod gpu_minimax_m3;
 mod gpu_minimax_m3_shaders;
+#[cfg(target_os = "macos")]
+pub(crate) mod gpu_nemh_metal;
 pub(crate) mod gpu_qwen4;
 #[cfg(test)]
 mod gpu_qwen4_bench;

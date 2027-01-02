@@ -1930,6 +1930,30 @@ impl GemmaBackend {
                         "Gemma 4: skipping I8sb lm_head repack (insufficient VRAM headroom)"
                     );
                 }
+            } else if !is_canon_repacked(lm_w)
+                && lm_w.ty == GgmlType::Q8_0
+                && crate::w4_marlin::W4MarlinKernels::i8tc_enabled()
+                && crate::w4_marlin::W4MarlinKernels::supports_i8tc(lm_w.ty, lm_w.n_in)
+            {
+                // Wave 11C: attach coalesced `TLLM-INT8` Q8_0 lm_head shadow (raw bytes retained
+                // for gather), replacing uncoalesced `gemv_q8_0_v4_m1` on tied Q8_0 embeddings.
+                if let Ok((_, b0, b1, b2)) =
+                    crate::w4_marlin::W4MarlinKernels::i8tc_plane_bytes(lm_w.ty, lm_w.n_in, lm_w.n_out)
+                {
+                    let rep_bytes = (b0 + b1 + b2) as u64;
+                    let free_lm = ctx.mem_get_info().ok().map(|(f, _)| f as u64).unwrap_or(0);
+                    if free_lm >= rep_bytes.saturating_add(6u64 << 30) {
+                        let rep = c.k.repack_i8tc(&s, &lm_w.bytes, lm_w.ty, lm_w.n_in, lm_w.n_out)?;
+                        lm_w.i8tc = Some(Box::new(rep));
+                        tracing::info!(
+                            ty = ?lm_w.ty,
+                            n_in = lm_w.n_in,
+                            n_out = lm_w.n_out,
+                            i8tc_mib = format_args!("{:.1}", rep_bytes as f64 / (1u64 << 20) as f64),
+                            "Gemma 4: attached I8tc Q8_0 lm_head (raw bytes retained for gather)"
+                        );
+                    }
+                }
             }
         }
         let lm_w_ref = output_gpu.as_ref().unwrap_or(&token_embd_gpu);
@@ -3304,6 +3328,7 @@ impl GemmaBackend {
                             &lw.post_attn_norm,
                             &lw.ffn_norm,
                             c.eps,
+                            1.0,
                             m,
                             hu,
                         )?;
@@ -3342,7 +3367,9 @@ impl GemmaBackend {
                     None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
-                let next_norm_q8 = if unit_scale && h.is_multiple_of(32) && (m > 1 || g_pan.is_some()) {
+                // Wave 11C: `gemma_post_add_norm_quant_q8` fuses `lw.out_scale`, unlocking
+                // inter-layer fusion on all 42 layers of Gemma 4 E4B (previously gated out by `unit_scale`).
+                let next_norm_q8 = if h.is_multiple_of(32) && (g_pan.is_some() || (unit_scale && m > 1)) {
                     if il + 1 < c.n_layers {
                         layers[il + 1]
                             .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
@@ -3409,6 +3436,7 @@ impl GemmaBackend {
                                 &lw.ple_post_norm,
                                 nw,
                                 c.eps,
+                                lw.out_scale,
                                 m,
                                 hu,
                             )?;
@@ -3430,6 +3458,7 @@ impl GemmaBackend {
                                 &lw.post_ffw_norm,
                                 nw,
                                 c.eps,
+                                lw.out_scale,
                                 m,
                                 hu,
                             )?;
@@ -3925,6 +3954,7 @@ impl GemmaBackend {
                             &lw.post_attn_norm,
                             &lw.ffn_norm,
                             c.eps,
+                            1.0,
                             m,
                             hu,
                         )?;
@@ -3958,14 +3988,14 @@ impl GemmaBackend {
                     None,
                 )?;
                 let unit_scale = (lw.out_scale - 1.0).abs() <= f32::EPSILON;
-                let next_norm_q8 =
-                    if unit_scale && h.is_multiple_of(32) && il + 1 < c.n_layers && (m > 1 || g_pan.is_some()) {
-                        layers[il + 1]
-                            .qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m)
-                            .then_some(&layers[il + 1].attn_norm)
-                    } else {
-                        None
-                    };
+                let next_norm_q8 = if h.is_multiple_of(32)
+                    && il + 1 < c.n_layers
+                    && (g_pan.is_some() || (unit_scale && m > 1))
+                {
+                    layers[il + 1].qkv_uses_act_q8_m(il + 1 < c.own_kv_layers, m).then_some(&layers[il + 1].attn_norm)
+                } else {
+                    None
+                };
                 if !*no_ple {
                     let ple_f32_m1 = m == 1 && lw.ple_inp_gate_f32.is_some() && lw.ple_proj_f32.is_some();
                     let ple_in_q8 = !ple_f32_m1 && lw.ple_inp_gate.uses_dp4a() && h.is_multiple_of(32);
@@ -4021,6 +4051,7 @@ impl GemmaBackend {
                                 &lw.ple_post_norm,
                                 nw,
                                 c.eps,
+                                lw.out_scale,
                                 m,
                                 hu,
                             )?;
@@ -4041,6 +4072,7 @@ impl GemmaBackend {
                             &lw.post_ffw_norm,
                             nw,
                             c.eps,
+                            lw.out_scale,
                             m,
                             hu,
                         )?;
@@ -6593,7 +6625,7 @@ pub mod gk {
             self.gelu_mul_quant_q8.is_some()
         }
 
-        /// Fused `post_norm(o_in)` + `x_io += o_in` + optional `out_norm = next_norm(x_io)` + 40-byte `ActQ8`.
+        /// Fused `post_norm(o_in)` + `x_io = (x_io + o_in) * out_scale` + optional `out_norm = next_norm(x_io)` + 40-byte `ActQ8`.
         #[allow(clippy::too_many_arguments)]
         pub fn post_add_norm_quant_q8(
             &self,
@@ -6604,6 +6636,7 @@ pub mod gk {
             post_w: &CudaSlice<f32>,
             next_w: &CudaSlice<f32>,
             eps: f32,
+            out_scale: f32,
             m: u32,
             n_in: u32,
         ) -> Result<()> {
@@ -6617,7 +6650,7 @@ pub mod gk {
             } else {
                 lb.arg(&null_ptr);
             }
-            lb.arg(x_io).arg(o_in).arg(post_w).arg(next_w).arg(&eps).arg(&m).arg(&n_in);
+            lb.arg(x_io).arg(o_in).arg(post_w).arg(next_w).arg(&eps).arg(&out_scale).arg(&m).arg(&n_in);
             // noopengrep: mh.opengrep.rust.lang.security.unsafe-usage.unsafe-usage — CUDA kernel launch or device buffer view for Gemma inference
             unsafe { lb.launch(cfg) }?;
             Ok(())

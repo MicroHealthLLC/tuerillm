@@ -34,6 +34,26 @@ pub const DEFAULT_DECAY: f32 = 0.995;
 pub const DEFAULT_HYST: f32 = 1.5;
 /// Default additive hysteresis margin for slot replacement.
 pub const DEFAULT_MARGIN: f32 = 0.5;
+/// Default multiplicative hysteresis for non-evicting scratch admission (`use[e] > use[victim] * hyst + margin`).
+pub const DEFAULT_SCRATCH_HYST: f32 = 1.0;
+/// Default additive hysteresis for non-evicting scratch admission (`1.0` keeps cold one-off misses in scratch).
+pub const DEFAULT_SCRATCH_MARGIN: f32 = 1.0;
+/// Initial PCIe bus share of misses for [`BusShareTuner`] (starts probing 1 CPU miss on warmup layers).
+pub const BUS_SHARE_INIT: f32 = 0.75;
+/// Minimum PCIe bus share of misses in [`BusShareTuner`].
+pub const BUS_SHARE_MIN: f32 = 0.15;
+/// Maximum PCIe bus share of misses in [`BusShareTuner`] (`1.0` = pure GPU-only when PCIe beats CPU).
+pub const BUS_SHARE_MAX: f32 = 1.00;
+/// Fine-grained equilibrium step size after [`BUS_SHARE_FAST_OBS`] paired observations.
+pub const BUS_SHARE_STEP: f32 = 0.005;
+/// Fast warmup step size during the first [`BUS_SHARE_FAST_OBS`] observations per regime.
+pub const BUS_SHARE_FAST_STEP: f32 = 0.05;
+/// Number of initial fast-step paired CPU+PCIe observations per decode-window regime.
+pub const BUS_SHARE_FAST_OBS: u32 = 24;
+/// Threshold at which a lone miss (`misses == 1`) is sent to PCIe instead of CPU.
+pub const BUS_SHARE_SINGLE: f32 = 0.7975;
+/// Maximum batch row count belonging to small-window regime `0` (`rows <= 2` vs `rows > 2`).
+pub const BUS_SMALL_MAX_ROWS: usize = 2;
 /// Default number of ticks lookahead-predicted experts stay protected from eviction.
 pub const DEFAULT_PREFETCH_LEAD_TICKS: u64 = 2;
 /// Default byte alignment used for `O_DIRECT` reads on NVMe/SSD block devices.
@@ -140,6 +160,12 @@ pub struct SlotTracker {
     scratch_active: Vec<bool>,
     scratch_locked: Vec<bool>,
     scratch_missing: Vec<usize>,
+    /// Maximum non-evicting scratch slots per wave (`0` = disabled, backwards-compatible default).
+    pub scratch_cap: usize,
+    /// Multiplicative hysteresis required to evict a warm permanent slot when scratch is active.
+    pub scratch_hyst: f32,
+    /// Additive hysteresis required to evict a warm permanent slot when scratch is active.
+    pub scratch_margin: f32,
     pub policy: TieredSlotPolicy,
     pub hits: u64,
     pub misses: u64,
@@ -406,11 +432,119 @@ impl HybridShareController {
     }
 }
 
+/// Closed-loop `cuEventQuery`-driven PCIe-vs-CPU miss split controller,
+/// ported from MIT-licensed `basalt` (`include/basalt/core/tier_policy.hpp:429-507` &
+/// `src/core/expert_tier_cpu.cpp:154-174`).
+///
+/// Tracks an independent bus share per decode-window regime (`reg = (rows > 2) as usize`):
+/// - Starts probing with `BUS_SHARE_INIT` (`0.75`, ~1 CPU miss on warmup layers).
+/// - After each CPU batch finishes, polls `cuEventQuery(h2d_ev)` **without blocking**:
+///   - `CUDA_ERROR_NOT_READY` (PCIe still busy): shrinks `share` so CPU takes more misses.
+///   - `CUDA_SUCCESS` (PCIe finished before CPU): grows `share` toward `1.0`.
+/// - Once `share >= 0.995`, exits to **pure GPU-only** (zero CPU misses, zero D2H overhead),
+///   strictly honoring the rule that CPU is used only when it genuinely boosts speed.
+#[derive(Debug, Clone)]
+pub struct BusShareTuner {
+    pub enabled: bool,
+    pub share: [f32; 2],
+    pub obs: [u32; 2],
+}
+
+impl Default for BusShareTuner {
+    fn default() -> Self {
+        Self::new(moe_hybrid_enabled())
+    }
+}
+
+impl BusShareTuner {
+    pub fn new(enabled: bool) -> Self {
+        let init = if enabled { BUS_SHARE_INIT } else { BUS_SHARE_MAX };
+        Self { enabled, share: [init; 2], obs: [0; 2] }
+    }
+
+    #[inline]
+    pub fn regime(rows: usize) -> usize {
+        usize::from(rows > BUS_SMALL_MAX_ROWS)
+    }
+
+    /// Current bus share for `rows`'s regime (`1.0` when disabled or converged to GPU-only).
+    #[inline]
+    pub fn current_share(&self, rows: usize) -> f32 {
+        if !self.enabled {
+            BUS_SHARE_MAX
+        } else {
+            self.share[Self::regime(rows)]
+        }
+    }
+
+    /// Decide how many of `total_misses` go to the GPU PCIe bus vs CPU fallback.
+    ///
+    /// Returns `(gpu_misses, should_observe)` where `should_observe` is `true` iff both
+    /// GPU PCIe (`>= 1` miss) and CPU (`>= 1` miss) are running concurrently so
+    /// `cuEventQuery(h2d_ev)` produces a valid closed-loop timing observation.
+    pub fn split(&self, rows: usize, total_misses: usize, cpu_capable_misses: usize) -> (usize, bool) {
+        if !self.enabled || total_misses == 0 || cpu_capable_misses == 0 {
+            return (total_misses, false);
+        }
+        let s = self.share[Self::regime(rows)].clamp(BUS_SHARE_MIN, BUS_SHARE_MAX);
+        if s >= 0.995 {
+            return (total_misses, false);
+        }
+        let min_gpu = total_misses.saturating_sub(cpu_capable_misses);
+        if total_misses == 1 {
+            let gpu = usize::from(s >= BUS_SHARE_SINGLE).max(min_gpu);
+            return (gpu, false);
+        }
+        let want_gpu =
+            if s > 0.55 { ((total_misses as f32) * s + 0.5) as usize } else { ((total_misses as f32) * s) as usize };
+        // Keep at least 1 GPU miss and 1 CPU miss while probing (`s < 0.995`) so the closed-loop
+        // controller always gets a paired observation and can converge to `1.0` if PCIe wins.
+        let gpu = want_gpu.clamp(1, total_misses - 1).max(min_gpu).min(total_misses);
+        let cpu = total_misses - gpu;
+        (gpu, gpu > 0 && cpu > 0)
+    }
+
+    /// Record one non-blocking `cuEventQuery` observation right after the CPU batch finishes:
+    /// `bus_busy == true` (`CUDA_ERROR_NOT_READY`) reduces GPU share; `false` (`CUDA_SUCCESS`)
+    /// increases GPU share toward pure GPU-only (`1.0`).
+    pub fn observe(&mut self, rows: usize, bus_busy: bool) {
+        if !self.enabled {
+            return;
+        }
+        let reg = Self::regime(rows);
+        let step = if self.obs[reg] < BUS_SHARE_FAST_OBS { BUS_SHARE_FAST_STEP } else { BUS_SHARE_STEP };
+        self.obs[reg] = self.obs[reg].saturating_add(1);
+        let next = self.share[reg] + if bus_busy { -step } else { step };
+        self.share[reg] = next.clamp(BUS_SHARE_MIN, BUS_SHARE_MAX);
+    }
+}
+
+/// Whether closed-loop hybrid CPU+GPU tiered MoE (`BusShareTuner`) is enabled.
+///
+/// Defaults to **`true`** (`TLLM_MOE_HYBRID != "0"` and `TLLM_MOE_NO_CPU_FALLBACK != "1"`).
+/// Because [`BusShareTuner`] starts by probing 1 CPU miss and immediately converges to
+/// `share = 1.0` (pure GPU-only) whenever PCIe finishes before CPU, this is safe on every
+/// machine; set `TLLM_MOE_HYBRID=0` to force pure GPU-only for A/B benchmarking.
+pub fn moe_hybrid_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var("TLLM_MOE_HYBRID").is_ok_and(|v| v == "0") {
+            return false;
+        }
+        if std::env::var("TLLM_MOE_NO_CPU_FALLBACK").is_ok_and(|v| v == "1") {
+            return false;
+        }
+        true
+    })
+}
+
 /// Result of resolving one layer's routed experts against the slot tracker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotPlan {
-    /// `(eid, slot)` transfers required before launching GPU compute for this wave.
+    /// `(eid, slot)` permanent-slot transfers required before launching GPU compute for this wave.
     pub load: Vec<(usize, usize)>,
+    /// `(eid, scratch_slot)` non-evicting cold-miss transfers staged into [`TieredScratchArena`].
+    pub scratch_load: Vec<(usize, usize)>,
     /// Experts kept resident and active for this wave (`slot` already valid).
     pub active_resident: Vec<(usize, usize)>,
     /// Cold experts deferred to concurrent CPU compute (empty when `policy.gpu_only`).
@@ -423,7 +557,19 @@ impl SlotPlan {
     /// Empty no-op plan (used for `Resident` layers).
     #[inline]
     pub fn empty() -> Self {
-        Self { load: Vec::new(), active_resident: Vec::new(), cpu_fallback: Vec::new(), deferred_wave: Vec::new() }
+        Self {
+            load: Vec::new(),
+            scratch_load: Vec::new(),
+            active_resident: Vec::new(),
+            cpu_fallback: Vec::new(),
+            deferred_wave: Vec::new(),
+        }
+    }
+
+    /// True iff this wave has any GPU miss transfers (permanent or scratch).
+    #[inline]
+    pub fn has_gpu_misses(&self) -> bool {
+        !self.load.is_empty() || !self.scratch_load.is_empty()
     }
 }
 
@@ -515,6 +661,9 @@ impl SlotTracker {
             scratch_active: vec![false; n_experts],
             scratch_locked: vec![false; n_slots],
             scratch_missing: Vec::with_capacity(n_slots.min(n_experts)),
+            scratch_cap: 0,
+            scratch_hyst: DEFAULT_SCRATCH_HYST,
+            scratch_margin: DEFAULT_SCRATCH_MARGIN,
             policy,
             hits: 0,
             misses: 0,
@@ -603,19 +752,46 @@ impl SlotTracker {
         loads
     }
 
+    /// Configure non-evicting scratch capacity (`top_k.min(16)`) for cold one-off misses.
+    #[inline]
+    pub fn set_scratch_cap(&mut self, cap: usize) {
+        self.scratch_cap = cap;
+    }
+
     /// Resolve a set of unique routed experts for the current layer execution.
     pub fn plan_step(&mut self, unique_eids: &[usize]) -> SlotPlan {
-        self.plan_step_inner(unique_eids, None)
+        self.plan_step_inner(unique_eids, None, None, self.scratch_cap)
     }
 
     /// Resolve a set of unique routed experts while capping VRAM miss admissions using
     /// stochastic rounding (`floor(share * misses) + Bernoulli(frac)`). When `policy.gpu_only`
     /// is `true`, `share` is ignored so callers without CPU execution remain safe.
     pub fn plan_step_with_share(&mut self, unique_eids: &[usize], share: f64) -> SlotPlan {
-        self.plan_step_inner(unique_eids, Some(share))
+        self.plan_step_inner(unique_eids, Some(share), None, self.scratch_cap)
     }
 
-    fn plan_step_inner(&mut self, unique_eids: &[usize], admission_share: Option<f64>) -> SlotPlan {
+    /// Resolve a set of unique routed experts using an explicit GPU miss budget (e.g. from
+    /// [`BusShareTuner::split`]) and non-evicting `scratch_cap`.
+    ///
+    /// A GPU-bound miss only evicts a warm permanent slot if a free slot exists OR
+    /// `use_count[e] > use_count[victim] * scratch_hyst + scratch_margin` (default `1.0x + 1.0`);
+    /// otherwise it streams through `plan.scratch_load` without thrashing hot VRAM slots.
+    pub fn plan_step_with_budget(
+        &mut self,
+        unique_eids: &[usize],
+        gpu_miss_budget: Option<usize>,
+        scratch_cap: usize,
+    ) -> SlotPlan {
+        self.plan_step_inner(unique_eids, None, gpu_miss_budget, scratch_cap)
+    }
+
+    fn plan_step_inner(
+        &mut self,
+        unique_eids: &[usize],
+        admission_share: Option<f64>,
+        explicit_gpu_budget: Option<usize>,
+        scratch_cap: usize,
+    ) -> SlotPlan {
         self.tick += 1;
         self.scratch_active.fill(false);
         for &e in unique_eids {
@@ -650,18 +826,64 @@ impl SlotTracker {
         }
 
         let missing_len = self.scratch_missing.len();
-        let mut admit_remaining = match admission_share {
-            Some(share) if !self.policy.gpu_only => admission_count(share, missing_len, &mut self.admission_rng),
-            _ => missing_len,
+        let mut admit_remaining = if let Some(budget) = explicit_gpu_budget {
+            if self.policy.gpu_only {
+                missing_len
+            } else {
+                budget.min(missing_len)
+            }
+        } else {
+            match admission_share {
+                Some(share) if !self.policy.gpu_only => admission_count(share, missing_len, &mut self.admission_rng),
+                _ => missing_len,
+            }
         };
 
-        // Pass 2: assign slots for missing experts.
+        // Pass 2: assign permanent slots, non-evicting scratch slots, or CPU fallback for missing experts.
         for idx in 0..missing_len {
             let e = self.scratch_missing[idx];
             if !self.policy.gpu_only && admit_remaining == 0 {
                 plan.cpu_fallback.push(e);
                 continue;
             }
+
+            if scratch_cap > 0 {
+                // 2a. Free permanent slot always wins immediately.
+                if let Some(free_slot) =
+                    self.slot_to_exp.iter().enumerate().position(|(s, o)| !self.scratch_locked[s] && o.is_none())
+                {
+                    self.slot_to_exp[free_slot] = Some(e);
+                    self.exp_to_slot[e] = Some(free_slot);
+                    self.scratch_locked[free_slot] = true;
+                    admit_remaining = admit_remaining.saturating_sub(1);
+                    plan.load.push((e, free_slot));
+                    continue;
+                }
+                // 2b. Warm permanent victim: evict ONLY when heat/hysteresis proves `e` is hotter.
+                if let Some(victim_slot) = self.pick_victim_unlocked(&self.scratch_active, &self.scratch_locked, true) {
+                    if let Some(old) = self.slot_to_exp[victim_slot] {
+                        if self.use_count[e] > self.use_count[old] * self.scratch_hyst + self.scratch_margin {
+                            self.exp_to_slot[old] = None;
+                            self.evictions += 1;
+                            self.slot_to_exp[victim_slot] = Some(e);
+                            self.exp_to_slot[e] = Some(victim_slot);
+                            self.scratch_locked[victim_slot] = true;
+                            admit_remaining = admit_remaining.saturating_sub(1);
+                            plan.load.push((e, victim_slot));
+                            continue;
+                        }
+                    }
+                }
+                // 2c. Cold one-off miss: stream through non-evicting scratch without thrashing hot VRAM.
+                if plan.scratch_load.len() < scratch_cap {
+                    let s_slot = plan.scratch_load.len();
+                    admit_remaining = admit_remaining.saturating_sub(1);
+                    plan.scratch_load.push((e, s_slot));
+                    continue;
+                }
+                // 2d. Scratch bank is also full: fall back to standard eviction / deferred wave / CPU.
+            }
+
             let slot = self.pick_victim_unlocked(&self.scratch_active, &self.scratch_locked, true).or_else(|| {
                 if self.policy.gpu_only {
                     self.pick_victim_unlocked(&self.scratch_active, &self.scratch_locked, false)
@@ -679,6 +901,7 @@ impl SlotTracker {
             };
             if let Some(old) = self.slot_to_exp[slot] {
                 if !self.policy.gpu_only
+                    && explicit_gpu_budget.is_none()
                     && self.use_count[e] <= self.use_count[old] * self.policy.hyst + self.policy.margin
                 {
                     plan.cpu_fallback.push(e);
@@ -2127,6 +2350,202 @@ impl ScratchBankState {
     }
 }
 
+/// Pure host-side state machine for shared per-GPU multi-expert double-buffered
+/// [`TieredScratchArena`], testable on CPU without a CUDA context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchArenaState {
+    cap: usize,
+    active_bank: usize,
+    release_pending: [bool; SCRATCH_BANKS],
+    staged_count: [usize; SCRATCH_BANKS],
+}
+
+impl ScratchArenaState {
+    pub const fn new(cap: usize) -> Self {
+        Self { cap, active_bank: 0, release_pending: [false; SCRATCH_BANKS], staged_count: [0; SCRATCH_BANKS] }
+    }
+
+    #[inline]
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub const fn active_bank(&self) -> usize {
+        self.active_bank
+    }
+
+    #[inline]
+    pub fn flip_bank(&mut self) -> usize {
+        self.active_bank ^= 1;
+        self.active_bank
+    }
+
+    #[inline]
+    pub fn release_pending(&self, bank: usize) -> Result<bool> {
+        Ok(self.release_pending[validate_scratch_bank_idx(bank)?])
+    }
+
+    #[inline]
+    pub fn validate_slots(&self, bank: usize, loads: &[(usize, usize)]) -> Result<()> {
+        let _ = validate_scratch_bank_idx(bank)?;
+        for &(_eid, slot) in loads {
+            if slot >= self.cap {
+                bail!("TieredScratchArena: scratch_slot {slot} >= cap {}", self.cap);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn mark_staged(&mut self, bank: usize, count: usize) -> Result<()> {
+        let b = validate_scratch_bank_idx(bank)?;
+        if count > self.cap {
+            bail!("TieredScratchArena: staged count {count} > cap {}", self.cap);
+        }
+        self.release_pending[b] = false;
+        self.staged_count[b] = count;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn mark_released(&mut self, bank: usize, pending: bool) -> Result<()> {
+        let b = validate_scratch_bank_idx(bank)?;
+        self.release_pending[b] = pending;
+        Ok(())
+    }
+}
+
+type ScratchMatLayout = ((u64, u64, u64), (usize, usize, usize));
+
+struct ScratchMatArena {
+    _p0: CudaSlice<u8>,
+    _p1: CudaSlice<u8>,
+    _p2: Option<CudaSlice<u8>>,
+    ptrs: (u64, u64, u64),
+    lens: (usize, usize, usize),
+}
+
+/// Shared per-GPU 2-bank × `cap` (`top_k.min(16)`) non-evicting VRAM scratch arena across
+/// `(gate=0, up=1, down=2)` matrices. One arena per GPU serves all tiered layers with minimal
+/// VRAM footprint (~30–60 MiB) while allowing double-buffered overlap across consecutive layers.
+pub struct TieredScratchArena {
+    state: ScratchArenaState,
+    banks: [[Option<ScratchMatArena>; 3]; SCRATCH_BANKS],
+    release_events: [Option<CudaEvent>; SCRATCH_BANKS],
+}
+
+impl TieredScratchArena {
+    /// Create a lazily-allocated shared scratch arena holding `cap` experts per bank (2 banks).
+    pub fn new(ctx: &Arc<CudaContext>, cap: usize) -> Self {
+        let ev_flags = Some(cu::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let release_events = [ctx.new_event(ev_flags).ok(), ctx.new_event(ev_flags).ok()];
+        Self { state: ScratchArenaState::new(cap), banks: [[None, None, None], [None, None, None]], release_events }
+    }
+
+    #[inline]
+    pub fn cap(&self) -> usize {
+        self.state.cap()
+    }
+
+    #[inline]
+    pub fn active_bank(&self) -> usize {
+        self.state.active_bank()
+    }
+
+    #[inline]
+    pub fn flip_bank(&mut self) -> usize {
+        self.state.flip_bank()
+    }
+
+    /// Ensure `(bank, mat_idx)` has VRAM planes at least `(cap*b0, cap*b1, cap*b2)` bytes
+    /// and return `((base0, base1, base2), (len0, len1, len2))`.
+    fn ensure_mat_bank(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        bank: usize,
+        mat_idx: usize,
+        b0: usize,
+        b1: usize,
+        b2: usize,
+    ) -> Result<ScratchMatLayout> {
+        let b = validate_scratch_bank_idx(bank)?;
+        if mat_idx >= 3 {
+            bail!("TieredScratchArena: mat_idx {mat_idx} out of bounds (0..3)");
+        }
+        let cap = self.state.cap();
+        let need0 = cap.checked_mul(b0).ok_or_else(|| anyhow::anyhow!("TieredScratchArena: cap*b0 overflow"))?;
+        let need1 = cap.checked_mul(b1).ok_or_else(|| anyhow::anyhow!("TieredScratchArena: cap*b1 overflow"))?;
+        let need2 = cap.checked_mul(b2).ok_or_else(|| anyhow::anyhow!("TieredScratchArena: cap*b2 overflow"))?;
+        let needs_alloc = match &self.banks[b][mat_idx] {
+            None => true,
+            Some(cur) => cur.lens.0 < need0 || cur.lens.1 < need1 || cur.lens.2 < need2,
+        };
+        if needs_alloc {
+            // Wave 11B fix: on mixed-quant (`UD-*`) models a later layer may grow the scratch
+            // high-water mark; synchronize the bank's release event before dropping the previous
+            // `CudaSlice`s so no in-flight GPU kernel can read freed memory (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+            if self.banks[b][mat_idx].is_some() {
+                if let Some(ref ev) = self.release_events[b] {
+                    if !ev.is_complete() {
+                        ev.synchronize()?;
+                    }
+                } else {
+                    stream.context().synchronize()?;
+                }
+            }
+            let cur_lens = self.banks[b][mat_idx].as_ref().map_or((0, 0, 0), |c| c.lens);
+            let alloc0 = need0.max(cur_lens.0).max(1);
+            let alloc1 = need1.max(cur_lens.1).max(1);
+            let alloc2 = need2.max(cur_lens.2);
+            let p0 = stream.alloc_zeros::<u8>(alloc0)?;
+            let p1 = stream.alloc_zeros::<u8>(alloc1)?;
+            let p2 = (alloc2 > 0).then(|| stream.alloc_zeros::<u8>(alloc2)).transpose()?;
+            let ptr0 = p0.device_ptr(stream).0;
+            let ptr1 = p1.device_ptr(stream).0;
+            let ptr2 = p2.as_ref().map_or(0, |s| s.device_ptr(stream).0);
+            self.banks[b][mat_idx] = Some(ScratchMatArena {
+                _p0: p0,
+                _p1: p1,
+                _p2: p2,
+                ptrs: (ptr0, ptr1, ptr2),
+                lens: (alloc0, alloc1, alloc2),
+            });
+        }
+        let slot = self.banks[b][mat_idx].as_ref().expect("allocated");
+        Ok((slot.ptrs, slot.lens))
+    }
+
+    /// Insert a GPU-only wait on `h2d` if `bank` has an in-flight kernel read from a prior layer.
+    /// Does NOT clear `release_pending` here because `gate`, `up`, and `down` have distinct
+    /// `h2d` streams that MUST each wait on `release_events[b]` before writing to `bank`!
+    pub fn wait_release_on(&mut self, h2d: &Arc<CudaStream>, bank: usize) -> Result<()> {
+        let b = validate_scratch_bank_idx(bank)?;
+        if self.state.release_pending(b)? {
+            if let Some(ref ev) = self.release_events[b] {
+                if !ev.is_complete() {
+                    h2d.wait(ev)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a release event on `compute` after the miss wave finishes reading `bank`, then flip banks.
+    pub fn record_release_and_flip(&mut self, compute: &Arc<CudaStream>, bank: usize) -> Result<()> {
+        let b = validate_scratch_bank_idx(bank)?;
+        if let Some(ref ev) = self.release_events[b] {
+            ev.record(compute)?;
+            self.state.mark_released(b, true)?;
+        } else {
+            compute.synchronize()?;
+            self.state.mark_released(b, false)?;
+        }
+        let _ = self.state.flip_bank();
+        Ok(())
+    }
+}
+
 /// Non-evicting single-expert VRAM staging buffer for double-buffered cold fetches on
 /// [`TieredI8Matrix`] (MIT-attributed: `basalt` `src/core/expert_tier_fetch.cpp:526-588`).
 ///
@@ -2307,6 +2726,13 @@ pub struct TieredI8Matrix {
     pub p0_ptrs: CudaSlice<u64>,
     pub p1_ptrs: CudaSlice<u64>,
     pub p2_ptrs: Option<CudaSlice<u64>>,
+    /// Second device pointer table for race-free overlap of resident GPU compute (reading
+    /// `p{0,1,2}_ptrs`) with async cold-miss / scratch H2D (uploading `p{0,1,2}_ptrs_staged`).
+    p0_ptrs_staged: CudaSlice<u64>,
+    p1_ptrs_staged: CudaSlice<u64>,
+    p2_ptrs_staged: Option<CudaSlice<u64>>,
+    staged_ptrs_active: bool,
+    staged_has_perm_update: bool,
     h2d: Arc<CudaStream>,
     /// Double-buffered pinned mirrors of `p{0,1,2}_host_tbl` for true async pointer-table DMA.
     tbl_p0_pinned: [PinnedPlane; 2],
@@ -2346,9 +2772,9 @@ impl TieredI8Matrix {
         let (kind, b0, b1, b2) = W4MarlinKernels::i8tc_plane_bytes(ty, n_in, n_out)?;
         let raw_bytes = ty.bytes_for((n_in * n_out) as u64);
         let i8_bytes = b0 + b1 + b2;
-        if raw_bytes == 0 || raw_bytes >= i8_bytes {
+        if raw_bytes == 0 || raw_bytes > i8_bytes {
             bail!(
-                "TieredI8Matrix::from_tiered_native_pinned_sharded: raw_bytes {raw_bytes} must be in 1..{i8_bytes} for {ty:?}"
+                "TieredI8Matrix::from_tiered_native_pinned_sharded: raw_bytes {raw_bytes} must be in 1..={i8_bytes} for {ty:?}"
             );
         }
         let n_local = e_hi - e_lo;
@@ -2371,6 +2797,9 @@ impl TieredI8Matrix {
         let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let p0_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs_staged = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let gpu_tmps = vec![h2d.alloc_zeros::<u8>(raw_bytes)?];
         let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self {
@@ -2397,6 +2826,11 @@ impl TieredI8Matrix {
             p0_ptrs,
             p1_ptrs,
             p2_ptrs,
+            p0_ptrs_staged,
+            p1_ptrs_staged,
+            p2_ptrs_staged,
+            staged_ptrs_active: false,
+            staged_has_perm_update: false,
             h2d,
             tbl_p0_pinned: sync.tbl_p0_pinned,
             tbl_p1_pinned: sync.tbl_p1_pinned,
@@ -2846,6 +3280,377 @@ impl TieredI8Matrix {
         Ok(())
     }
 
+    /// Non-blocking `cuEventQuery` probe: returns `true` iff the latest async H2D batch on
+    /// `self.h2d` is still in flight (`CUDA_ERROR_NOT_READY`). Never synchronizes.
+    pub fn h2d_is_busy(&self) -> bool {
+        if !self.h2d_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let ev_idx = self.last_h2d_ev_idx.load(Ordering::Acquire);
+        self.h2d_events[ev_idx].as_ref().is_some_and(|ev| !ev.is_complete())
+    }
+
+    /// Select whether kernel launches read the committed permanent pointer table (`false`)
+    /// or the staged miss-wave pointer table (`true`).
+    #[inline]
+    pub fn set_staged_ptrs_active(&mut self, active: bool) {
+        self.staged_ptrs_active = active;
+    }
+
+    /// Stage both permanent `perm_loads` and non-evicting `scratch_loads` asynchronously onto
+    /// `self.h2d` and upload the combined pointer table into `p{0,1,2}_ptrs_staged` (leaving
+    /// `p{0,1,2}_ptrs` untouched so the caller can launch the resident GPU wave concurrently on
+    /// `compute` with zero data race!).
+    pub fn stage_step_to_staged_async(
+        &mut self,
+        perm_loads: &[(usize, usize)],
+        scratch_loads: &[(usize, usize)],
+        arena: Option<&mut TieredScratchArena>,
+        bank: usize,
+        mat_idx: usize,
+    ) -> Result<bool> {
+        let has_perm = perm_loads.iter().any(|&(eid, _)| eid < self.n_experts);
+        let has_scratch = scratch_loads.iter().any(|&(eid, _)| eid < self.n_experts);
+        if !has_perm && !has_scratch {
+            self.staged_has_perm_update = false;
+            return Ok(false);
+        }
+        let ring_idx = self.tbl_ring_idx;
+        if self.tbl_slot_used[ring_idx] {
+            if let Some(ref ev) = self.h2d_events[ring_idx] {
+                if !ev.is_complete() {
+                    ev.synchronize()?;
+                }
+            } else {
+                self.h2d.synchronize()?;
+            }
+        }
+        let (n_experts, e_lo, e_hi, b0, b1, b2) = (self.n_experts, self.e_lo, self.e_hi, self.b0, self.b1, self.b2);
+        let dst_len0 = self.slot_p0.len();
+        let dst_len1 = self.slot_p1.len();
+        let dst_len2 = self.slot_p2.as_ref().map_or(0, CudaSlice::len);
+        let (base0, _w0) = self.slot_p0.device_ptr_mut(&self.h2d);
+        let (base1, _w1) = self.slot_p1.device_ptr_mut(&self.h2d);
+        let w2_pair = self.slot_p2.as_mut().map(|p| p.device_ptr_mut(&self.h2d));
+        let base2 = w2_pair.as_ref().map_or(0, |(ptr, _)| *ptr);
+
+        let scratch_ptrs_lens = if has_scratch {
+            let ar = arena.ok_or_else(|| {
+                anyhow::anyhow!("stage_step_to_staged_async: scratch_loads requires TieredScratchArena")
+            })?;
+            ar.state.validate_slots(bank, scratch_loads)?;
+            ar.wait_release_on(&self.h2d, bank)?;
+            Some(ar.ensure_mat_bank(&self.h2d, bank, mat_idx, b0, b1, b2)?)
+        } else {
+            None
+        };
+
+        // Track scratch pointer overrides separately so `self.p{0,1,2}_host_tbl` remains strictly permanent-only.
+        let mut scratch_overrides: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(scratch_loads.len());
+        let mut stage_dirty = false;
+
+        if let Some(ref mut raw) = self.native_raw {
+            let mut pending: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(perm_loads.len() + scratch_loads.len());
+            for &(eid, slot) in perm_loads {
+                if eid >= n_experts {
+                    continue;
+                }
+                let p0_addr = base0 + (slot * b0) as u64;
+                let p1_addr = base1 + (slot * b1) as u64;
+                let p2_addr = base2 + (slot * b2) as u64;
+                let raw_off = Self::shard_plane_offset(e_lo, e_hi, eid, raw.expert_bytes)?;
+                for v in &mut self.p0_host_tbl {
+                    if *v == p0_addr {
+                        *v = 0;
+                    }
+                }
+                for v in &mut self.p1_host_tbl {
+                    if *v == p1_addr {
+                        *v = 0;
+                    }
+                }
+                if let Some(ref mut v2) = self.p2_host_tbl {
+                    for v in v2.iter_mut() {
+                        if *v == p2_addr {
+                            *v = 0;
+                        }
+                    }
+                    v2[eid] = p2_addr;
+                }
+                self.p0_host_tbl[eid] = p0_addr;
+                self.p1_host_tbl[eid] = p1_addr;
+                pending.push((raw_off, p0_addr, p1_addr, p2_addr));
+            }
+            if let Some(((s_base0, s_base1, s_base2), _)) = scratch_ptrs_lens {
+                for &(eid, s_slot) in scratch_loads {
+                    if eid >= n_experts {
+                        continue;
+                    }
+                    let p0_addr = s_base0 + (s_slot * b0) as u64;
+                    let p1_addr = s_base1 + (s_slot * b1) as u64;
+                    let p2_addr = if b2 > 0 { s_base2 + (s_slot * b2) as u64 } else { 0 };
+                    let raw_off = Self::shard_plane_offset(e_lo, e_hi, eid, raw.expert_bytes)?;
+                    scratch_overrides.push((eid, p0_addr, p1_addr, p2_addr));
+                    pending.push((raw_off, p0_addr, p1_addr, p2_addr));
+                }
+            }
+            if !pending.is_empty() {
+                let want_tmps = pending.len().min(NATIVE_RAW_BATCH_CAP);
+                while raw.gpu_tmps.len() < want_tmps {
+                    let free_ok = cudarc::driver::result::mem_get_info()
+                        .map(|(free, _)| free >= raw.expert_bytes.saturating_mul(2).saturating_add(2usize << 30))
+                        .unwrap_or(false);
+                    if !free_ok {
+                        break;
+                    }
+                    let Ok(buf) = self.h2d.alloc_zeros::<u8>(raw.expert_bytes) else {
+                        break;
+                    };
+                    raw.gpu_tmps.push(buf);
+                }
+                let batch_cap = raw.gpu_tmps.len().max(1);
+                for (start, end) in native_raw_batch_ranges(pending.len(), batch_cap) {
+                    let chunk = &pending[start..end];
+                    for (bi, &(raw_off, _, _, _)) in chunk.iter().enumerate() {
+                        let tmp = &mut raw.gpu_tmps[bi];
+                        let tmp_len = tmp.len();
+                        let (tmp_ptr, _wt) = tmp.device_ptr_mut(&self.h2d);
+                        h2d_copy_pinned_async(&self.h2d, &raw.host, raw_off, raw.expert_bytes, tmp_ptr, 0, tmp_len)?;
+                        drop(_wt);
+                    }
+                    for (bi, &(_, p0_addr, p1_addr, p2_addr)) in chunk.iter().enumerate() {
+                        raw.w4k.repack_i8tc_into(
+                            &self.h2d,
+                            &raw.gpu_tmps[bi],
+                            p0_addr,
+                            p1_addr,
+                            (b2 > 0).then_some(p2_addr),
+                            raw.ty,
+                            self.n_in,
+                            self.n_out,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            for &(eid, slot) in perm_loads {
+                if eid >= n_experts {
+                    continue;
+                }
+                let dst_off0 = slot * b0;
+                let dst_off1 = slot * b1;
+                let dst_off2 = slot * b2;
+                let p0_addr = base0 + dst_off0 as u64;
+                let p1_addr = base1 + dst_off1 as u64;
+                let p2_addr = base2 + dst_off2 as u64;
+                for v in &mut self.p0_host_tbl {
+                    if *v == p0_addr {
+                        *v = 0;
+                    }
+                }
+                for v in &mut self.p1_host_tbl {
+                    if *v == p1_addr {
+                        *v = 0;
+                    }
+                }
+                if let Some(ref mut v2) = self.p2_host_tbl {
+                    for v in v2.iter_mut() {
+                        if *v == p2_addr {
+                            *v = 0;
+                        }
+                    }
+                    v2[eid] = p2_addr;
+                }
+                let off0 = Self::shard_plane_offset(e_lo, e_hi, eid, b0)?;
+                let off1 = Self::shard_plane_offset(e_lo, e_hi, eid, b1)?;
+                let off2 = if b2 > 0 { Some(Self::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
+                if stage_dirty {
+                    self.h2d.synchronize()?;
+                }
+                let u0 = stage_plane_async(
+                    &self.h2d,
+                    &self.host_p0,
+                    self.nvme_stage.as_mut().map(|st| &mut st.p0),
+                    off0,
+                    b0,
+                    base0,
+                    dst_off0,
+                    dst_len0,
+                )?;
+                let u1 = stage_plane_async(
+                    &self.h2d,
+                    &self.host_p1,
+                    self.nvme_stage.as_mut().map(|st| &mut st.p1),
+                    off1,
+                    b1,
+                    base1,
+                    dst_off1,
+                    dst_len1,
+                )?;
+                let mut u2 = false;
+                if let (Some(hp2), Some(o2)) = (&self.host_p2, off2) {
+                    u2 = stage_plane_async(
+                        &self.h2d,
+                        hp2,
+                        self.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
+                        o2,
+                        b2,
+                        base2,
+                        dst_off2,
+                        dst_len2,
+                    )?;
+                }
+                stage_dirty = u0 || u1 || u2;
+                self.p0_host_tbl[eid] = p0_addr;
+                self.p1_host_tbl[eid] = p1_addr;
+            }
+            if let Some(((s_base0, s_base1, s_base2), (s_len0, s_len1, s_len2))) = scratch_ptrs_lens {
+                for &(eid, s_slot) in scratch_loads {
+                    if eid >= n_experts {
+                        continue;
+                    }
+                    let dst_off0 = s_slot * b0;
+                    let dst_off1 = s_slot * b1;
+                    let dst_off2 = s_slot * b2;
+                    let p0_addr = s_base0 + dst_off0 as u64;
+                    let p1_addr = s_base1 + dst_off1 as u64;
+                    let p2_addr = if b2 > 0 { s_base2 + dst_off2 as u64 } else { 0 };
+                    let off0 = Self::shard_plane_offset(e_lo, e_hi, eid, b0)?;
+                    let off1 = Self::shard_plane_offset(e_lo, e_hi, eid, b1)?;
+                    let off2 = if b2 > 0 { Some(Self::shard_plane_offset(e_lo, e_hi, eid, b2)?) } else { None };
+                    if stage_dirty {
+                        self.h2d.synchronize()?;
+                    }
+                    let u0 = stage_plane_async(
+                        &self.h2d,
+                        &self.host_p0,
+                        self.nvme_stage.as_mut().map(|st| &mut st.p0),
+                        off0,
+                        b0,
+                        s_base0,
+                        dst_off0,
+                        s_len0,
+                    )?;
+                    let u1 = stage_plane_async(
+                        &self.h2d,
+                        &self.host_p1,
+                        self.nvme_stage.as_mut().map(|st| &mut st.p1),
+                        off1,
+                        b1,
+                        s_base1,
+                        dst_off1,
+                        s_len1,
+                    )?;
+                    let mut u2 = false;
+                    if let (Some(hp2), Some(o2)) = (&self.host_p2, off2) {
+                        u2 = stage_plane_async(
+                            &self.h2d,
+                            hp2,
+                            self.nvme_stage.as_mut().and_then(|st| st.p2.as_mut()),
+                            o2,
+                            b2,
+                            s_base2,
+                            dst_off2,
+                            s_len2,
+                        )?;
+                    }
+                    stage_dirty = u0 || u1 || u2;
+                    scratch_overrides.push((eid, p0_addr, p1_addr, p2_addr));
+                }
+            }
+        }
+        drop(w2_pair);
+        drop(_w1);
+        drop(_w0);
+
+        // Build staged pointer table in pinned mirror (permanent + temporary scratch overrides)
+        // and DMA to `p{0,1,2}_ptrs_staged` so `p{0,1,2}_ptrs` stays race-free for resident wave.
+        copy_u64_table_to_pinned(&self.p0_host_tbl, &mut self.tbl_p0_pinned[ring_idx])?;
+        copy_u64_table_to_pinned(&self.p1_host_tbl, &mut self.tbl_p1_pinned[ring_idx])?;
+        for &(eid, p0a, p1a, _) in &scratch_overrides {
+            self.tbl_p0_pinned[ring_idx].slice_mut(eid * 8, 8).copy_from_slice(&p0a.to_ne_bytes());
+            self.tbl_p1_pinned[ring_idx].slice_mut(eid * 8, 8).copy_from_slice(&p1a.to_ne_bytes());
+        }
+        let ptrs_bytes0 = self.p0_ptrs_staged.num_bytes();
+        let (ptrs_base0, _wp0) = self.p0_ptrs_staged.device_ptr_mut(&self.h2d);
+        h2d_copy_pinned_async(
+            &self.h2d,
+            &self.tbl_p0_pinned[ring_idx],
+            0,
+            self.tbl_p0_pinned[ring_idx].len(),
+            ptrs_base0,
+            0,
+            ptrs_bytes0,
+        )?;
+        let ptrs_bytes1 = self.p1_ptrs_staged.num_bytes();
+        let (ptrs_base1, _wp1) = self.p1_ptrs_staged.device_ptr_mut(&self.h2d);
+        h2d_copy_pinned_async(
+            &self.h2d,
+            &self.tbl_p1_pinned[ring_idx],
+            0,
+            self.tbl_p1_pinned[ring_idx].len(),
+            ptrs_base1,
+            0,
+            ptrs_bytes1,
+        )?;
+        if let (Some(tbl2), Some(pinned2), Some(d2)) =
+            (&self.p2_host_tbl, &mut self.tbl_p2_pinned, &mut self.p2_ptrs_staged)
+        {
+            copy_u64_table_to_pinned(tbl2, &mut pinned2[ring_idx])?;
+            for &(eid, _, _, p2a) in &scratch_overrides {
+                pinned2[ring_idx].slice_mut(eid * 8, 8).copy_from_slice(&p2a.to_ne_bytes());
+            }
+            let ptrs_bytes2 = d2.num_bytes();
+            let (ptrs_base2, _wp2) = d2.device_ptr_mut(&self.h2d);
+            h2d_copy_pinned_async(
+                &self.h2d,
+                &pinned2[ring_idx],
+                0,
+                pinned2[ring_idx].len(),
+                ptrs_base2,
+                0,
+                ptrs_bytes2,
+            )?;
+        }
+        drop(_wp1);
+        drop(_wp0);
+
+        if let Some(ref ev) = self.h2d_events[ring_idx] {
+            ev.record(&self.h2d)?;
+            let _ = flush_stream_async(&self.h2d);
+            self.tbl_slot_used[ring_idx] = true;
+            self.last_h2d_ev_idx.store(ring_idx, Ordering::Release);
+            self.h2d_pending.store(true, Ordering::Release);
+        } else {
+            self.h2d.synchronize()?;
+            self.tbl_slot_used[ring_idx] = false;
+            self.h2d_pending.store(false, Ordering::Release);
+        }
+        self.tbl_ring_idx = 1 - ring_idx;
+        self.staged_has_perm_update = has_perm;
+        Ok(true)
+    }
+
+    /// Finalize a miss wave that read `p{0,1,2}_ptrs_staged`, restoring `p{0,1,2}_ptrs` to the
+    /// exact clean permanent-only pointer table with zero DMA when either `perm` or `scratch` was empty.
+    pub fn finish_miss_wave(&mut self, compute: &Arc<CudaStream>, had_scratch: bool) -> Result<()> {
+        self.staged_ptrs_active = false;
+        let had_perm = self.staged_has_perm_update;
+        self.staged_has_perm_update = false;
+        if had_perm && !had_scratch {
+            // `p{0,1,2}_ptrs_staged` holds the exact clean updated permanent table -> O(1) swap!
+            std::mem::swap(&mut self.p0_ptrs, &mut self.p0_ptrs_staged);
+            std::mem::swap(&mut self.p1_ptrs, &mut self.p1_ptrs_staged);
+            std::mem::swap(&mut self.p2_ptrs, &mut self.p2_ptrs_staged);
+        } else if had_perm && had_scratch {
+            // Both permanent updates and temporary scratch pointers were in `_staged`:
+            // upload clean permanent-only `p{0,1,2}_host_tbl` (~2 KiB) into `p{0,1,2}_ptrs` on `compute`.
+            self.upload_ptr_tables_async(compute)?;
+        }
+        // When `!had_perm`, `p{0,1,2}_ptrs` is already clean permanent-only -> zero work!
+        Ok(())
+    }
+
     /// 3-pass full-duplex promotion pipelining across `evict_stream` (D2H) and `self.h2d` (H2D).
     ///
     /// - **Pass 1**: queues all victim D2H evictions on `evict_stream` (or `self.h2d` if `None`)
@@ -3117,6 +3922,25 @@ impl TieredI8Matrix {
         (eid - e_lo)
             .checked_mul(plane_bytes)
             .ok_or_else(|| anyhow::anyhow!("TieredI8Matrix: shard offset overflow for eid={eid}"))
+    }
+
+    /// True iff this matrix stores compact native GGUF bytes in pinned host RAM.
+    #[inline]
+    pub fn is_native_raw(&self) -> bool {
+        self.native_raw.is_some()
+    }
+
+    /// Read-only view of one expert's compact native GGUF bytes `(GgmlType, &[u8])` in pinned
+    /// host RAM when backed by `native_raw` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+    /// `Q2_K`, `Q4_K`) and `eid` lies in `[e_lo, e_hi)`.
+    #[inline]
+    pub fn host_native_expert(&self, eid: usize) -> Option<(GgmlType, &[u8])> {
+        let raw = self.native_raw.as_ref()?;
+        if eid < self.e_lo || eid >= self.e_hi {
+            return None;
+        }
+        let off = (eid - self.e_lo).checked_mul(raw.expert_bytes)?;
+        Some((raw.ty, raw.host.slice(off, raw.expert_bytes)))
     }
 
     /// Read-only view of one expert's canonical `(p0, p1, p2)` bytes in pinned host RAM.
@@ -4445,6 +5269,9 @@ impl UnifiedI8Matrix {
         let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let p0_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs_staged = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let h2d = ctx.new_stream()?;
         let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self::Tiered(TieredI8Matrix {
@@ -4471,6 +5298,11 @@ impl UnifiedI8Matrix {
             p0_ptrs,
             p1_ptrs,
             p2_ptrs,
+            p0_ptrs_staged,
+            p1_ptrs_staged,
+            p2_ptrs_staged,
+            staged_ptrs_active: false,
+            staged_has_perm_update: false,
             h2d,
             tbl_p0_pinned: sync.tbl_p0_pinned,
             tbl_p1_pinned: sync.tbl_p1_pinned,
@@ -4574,6 +5406,9 @@ impl UnifiedI8Matrix {
         let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let p0_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs_staged = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let h2d = ctx.new_stream()?;
         let sync = TieredSyncState::new(ctx, n_experts, b2 > 0)?;
         Ok(Self::Tiered(TieredI8Matrix {
@@ -4600,6 +5435,11 @@ impl UnifiedI8Matrix {
             p0_ptrs,
             p1_ptrs,
             p2_ptrs,
+            p0_ptrs_staged,
+            p1_ptrs_staged,
+            p2_ptrs_staged,
+            staged_ptrs_active: false,
+            staged_has_perm_update: false,
             h2d,
             tbl_p0_pinned: sync.tbl_p0_pinned,
             tbl_p1_pinned: sync.tbl_p1_pinned,
@@ -4684,6 +5524,9 @@ impl UnifiedI8Matrix {
         let p0_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p1_ptrs = s.alloc_zeros::<u64>(n_experts)?;
         let p2_ptrs = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
+        let p0_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p1_ptrs_staged = s.alloc_zeros::<u64>(n_experts)?;
+        let p2_ptrs_staged = (b2 > 0).then(|| s.alloc_zeros::<u64>(n_experts)).transpose()?;
         let h2d = ctx.new_stream()?;
         let nvme_stage = Some(NvmeStaging {
             p0: PinnedPlane::zeros(b0),
@@ -4715,6 +5558,11 @@ impl UnifiedI8Matrix {
             p0_ptrs,
             p1_ptrs,
             p2_ptrs,
+            p0_ptrs_staged,
+            p1_ptrs_staged,
+            p2_ptrs_staged,
+            staged_ptrs_active: false,
+            staged_has_perm_update: false,
             h2d,
             tbl_p0_pinned: sync.tbl_p0_pinned,
             tbl_p1_pinned: sync.tbl_p1_pinned,
@@ -5188,6 +6036,58 @@ impl UnifiedI8Matrix {
         )
     }
 
+    /// True iff this matrix stores compact native GGUF bytes in pinned host RAM.
+    #[inline]
+    pub fn is_native_raw(&self) -> bool {
+        matches!(self, Self::Tiered(t) if t.is_native_raw())
+    }
+
+    /// Read-only view of one expert's compact native GGUF bytes in pinned host RAM (if backed by `native_raw`).
+    #[inline]
+    pub fn host_native_expert(&self, eid: usize) -> Option<(GgmlType, &[u8])> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Tiered(t) => t.host_native_expert(eid),
+        }
+    }
+
+    /// Non-blocking `cuEventQuery` probe on this matrix's H2D stream (`false` for `Resident`).
+    #[inline]
+    pub fn h2d_is_busy(&self) -> bool {
+        matches!(self, Self::Tiered(t) if t.h2d_is_busy())
+    }
+
+    /// Select staged (`true`) vs committed permanent (`false`) device pointer table for kernel launches.
+    #[inline]
+    pub fn set_staged_ptrs_active(&mut self, active: bool) {
+        if let Self::Tiered(t) = self {
+            t.set_staged_ptrs_active(active);
+        }
+    }
+
+    /// Stage permanent + non-evicting scratch loads into `p{0,1,2}_ptrs_staged` on `h2d`.
+    pub fn stage_step_to_staged_async(
+        &mut self,
+        perm_loads: &[(usize, usize)],
+        scratch_loads: &[(usize, usize)],
+        arena: Option<&mut TieredScratchArena>,
+        bank: usize,
+        mat_idx: usize,
+    ) -> Result<bool> {
+        let Self::Tiered(t) = self else {
+            return Ok(false);
+        };
+        t.stage_step_to_staged_async(perm_loads, scratch_loads, arena, bank, mat_idx)
+    }
+
+    /// Finalize miss wave and restore clean permanent-only pointer table in `p{0,1,2}_ptrs`.
+    pub fn finish_miss_wave(&mut self, compute: &Arc<CudaStream>, had_scratch: bool) -> Result<()> {
+        let Self::Tiered(t) = self else {
+            return Ok(());
+        };
+        t.finish_miss_wave(compute, had_scratch)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn launch_with_world(
         &self,
@@ -5209,6 +6109,9 @@ impl UnifiedI8Matrix {
     ) -> Result<()> {
         let (kind, n_in, n_out, p0, p1, p2) = match self {
             Self::Resident(r) => (r.kind, r.n_in, r.n_out, &r.p0_ptrs, &r.p1_ptrs, r.p2_ptrs.as_ref()),
+            Self::Tiered(t) if t.staged_ptrs_active => {
+                (t.kind, t.n_in, t.n_out, &t.p0_ptrs_staged, &t.p1_ptrs_staged, t.p2_ptrs_staged.as_ref())
+            }
             Self::Tiered(t) => (t.kind, t.n_in, t.n_out, &t.p0_ptrs, &t.p1_ptrs, t.p2_ptrs.as_ref()),
         };
         if m == 1 {
@@ -5300,6 +6203,108 @@ impl UnifiedMoeLayer {
         }
         self.up.wait_loads(compute)?;
         self.down.wait_loads(compute)?;
+        Ok(())
+    }
+
+    /// Non-blocking `cuEventQuery` probe across `gate`, `up`, and `down`: returns `true` iff any
+    /// matrix's async H2D batch is still running (`CUDA_ERROR_NOT_READY`).
+    pub fn h2d_is_busy(&self) -> bool {
+        self.gate.as_ref().is_some_and(UnifiedI8Matrix::h2d_is_busy) || self.up.h2d_is_busy() || self.down.h2d_is_busy()
+    }
+
+    /// True iff expert `eid` can execute on CPU via either native `moe_cpu_avx2` compact GGUF bytes
+    /// or pinned `(p0, p1, p2)` host planes across all present matrices (`gate`, `up`, `down`).
+    pub fn can_cpu_execute(&self, eid: usize) -> bool {
+        if self.native_expert_views(eid).is_some() {
+            return true;
+        }
+        let check_i8 = |m: &UnifiedI8Matrix| match m {
+            UnifiedI8Matrix::Tiered(t) => t.host_expert_planes(eid).is_some(),
+            UnifiedI8Matrix::Resident(_) => false,
+        };
+        self.gate.as_ref().is_none_or(check_i8) && check_i8(&self.up) && check_i8(&self.down)
+    }
+
+    /// Return compact native GGUF views `(gate, up, down)` for `eid` when every present matrix is
+    /// `native_raw`-backed with a format supported by [`crate::moe_cpu_avx2`].
+    #[allow(clippy::type_complexity)]
+    pub fn native_expert_views(
+        &self,
+        eid: usize,
+    ) -> Option<(Option<(GgmlType, &[u8])>, (GgmlType, &[u8]), (GgmlType, &[u8]))> {
+        let g = match &self.gate {
+            Some(gm) => {
+                let (ty, bytes) = gm.host_native_expert(eid)?;
+                if !crate::moe_cpu_avx2::native_cpu_supported(ty) {
+                    return None;
+                }
+                Some((ty, bytes))
+            }
+            None => None,
+        };
+        let (ut, ub) = self.up.host_native_expert(eid)?;
+        let (dt, db) = self.down.host_native_expert(eid)?;
+        if !crate::moe_cpu_avx2::native_cpu_supported(ut) || !crate::moe_cpu_avx2::native_cpu_supported(dt) {
+            return None;
+        }
+        Some((g, (ut, ub), (dt, db)))
+    }
+
+    /// Enqueue both permanent `perm_loads` and non-evicting `scratch_loads` into `p{0,1,2}_ptrs_staged`
+    /// on each matrix's async `h2d` stream so the caller can immediately launch the resident GPU wave
+    /// reading `p{0,1,2}_ptrs` with zero data race.
+    pub fn stage_step_async(
+        &mut self,
+        perm_loads: &[(usize, usize)],
+        scratch_loads: &[(usize, usize)],
+        mut arena: Option<&mut TieredScratchArena>,
+    ) -> Result<(bool, usize)> {
+        if self.is_resident() || (perm_loads.is_empty() && scratch_loads.is_empty()) {
+            return Ok((false, 0));
+        }
+        let bank = arena.as_ref().map_or(0, |a| a.active_bank());
+        let mut any = false;
+        if let Some(ref mut g) = self.gate {
+            any |= g.stage_step_to_staged_async(perm_loads, scratch_loads, arena.as_deref_mut(), bank, 0)?;
+        }
+        any |= self.up.stage_step_to_staged_async(perm_loads, scratch_loads, arena.as_deref_mut(), bank, 1)?;
+        any |= self.down.stage_step_to_staged_async(perm_loads, scratch_loads, arena.as_deref_mut(), bank, 2)?;
+        if !scratch_loads.is_empty() {
+            if let Some(ar) = arena {
+                ar.state.mark_staged(bank, scratch_loads.len())?;
+            }
+        }
+        Ok((any, bank))
+    }
+
+    /// Switch kernel launches between committed permanent pointers (`false`) and staged miss pointers (`true`).
+    #[inline]
+    pub fn set_staged_ptrs_active(&mut self, active: bool) {
+        if let Some(ref mut g) = self.gate {
+            g.set_staged_ptrs_active(active);
+        }
+        self.up.set_staged_ptrs_active(active);
+        self.down.set_staged_ptrs_active(active);
+    }
+
+    /// Restore clean permanent-only pointer tables and record scratch bank release after the miss wave.
+    pub fn finish_miss_wave(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        arena: Option<&mut TieredScratchArena>,
+        bank: usize,
+        had_scratch: bool,
+    ) -> Result<()> {
+        if let Some(ref mut g) = self.gate {
+            g.finish_miss_wave(compute, had_scratch)?;
+        }
+        self.up.finish_miss_wave(compute, had_scratch)?;
+        self.down.finish_miss_wave(compute, had_scratch)?;
+        if had_scratch {
+            if let Some(ar) = arena {
+                ar.record_release_and_flip(compute, bank)?;
+            }
+        }
         Ok(())
     }
 
@@ -5671,6 +6676,7 @@ mod tests {
             resident: false,
             wave: SlotPlan {
                 load: vec![(0, 0)],
+                scratch_load: Vec::new(),
                 active_resident: Vec::new(),
                 cpu_fallback: Vec::new(),
                 deferred_wave: vec![1],
@@ -6826,5 +7832,99 @@ Node 1, zone  Movable     10      8      6      4      2      1      0      0   
         {
             assert!(!cpu_fallback_enabled());
         }
+    }
+
+    #[test]
+    fn bus_share_tuner_converges_both_regimes_and_pure_gpu_exit() {
+        // Disabled tuner (TLLM_MOE_HYBRID=0) always stays pure GPU-only with zero probes.
+        let off = BusShareTuner::new(false);
+        assert_eq!(off.split(1, 6, 6), (6, false));
+        assert_eq!(off.current_share(1), 1.0);
+
+        // Enabled tuner starts at BUS_SHARE_INIT (0.75) and probes with >= 1 CPU miss.
+        let mut tuner = BusShareTuner::new(true);
+        let (gpu0, obs0) = tuner.split(1, 6, 6);
+        assert!((1..6).contains(&gpu0), "expected hybrid probe split, got gpu={gpu0}");
+        assert!(obs0);
+
+        // Scenario A (regime 0, rows=1): PCIe is busy -> share steps down until floor BUS_SHARE_MIN.
+        for _ in 0..30 {
+            tuner.observe(1, true);
+        }
+        assert!(tuner.current_share(1) <= BUS_SHARE_MIN + 1e-5);
+        // Regime 1 (rows=8) must remain completely independent at BUS_SHARE_INIT!
+        assert!((tuner.current_share(8) - BUS_SHARE_INIT).abs() < 1e-6);
+
+        // Scenario B (regime 1, rows=8): PCIe finishes before CPU (`bus_busy=false`) -> rapidly
+        // converges to pure GPU-only (`share >= 0.995`, zero CPU misses, zero probes).
+        for _ in 0..6 {
+            tuner.observe(8, false);
+        }
+        assert!(tuner.current_share(8) >= 0.995);
+        assert_eq!(tuner.split(8, 8, 8), (8, false));
+    }
+
+    #[test]
+    fn slot_tracker_scratch_hysteresis_prevents_cold_thrashing() {
+        let mut tr = SlotTracker::new(8, 2, TieredSlotPolicy { gpu_only: true, ..Default::default() });
+        tr.set_scratch_cap(4);
+
+        // Fill the 2 permanent slots cleanly via free slots.
+        let p0 = tr.plan_step(&[0, 1]);
+        assert_eq!(p0.load.len(), 2);
+        assert!(p0.scratch_load.is_empty());
+
+        // Warm experts 0 and 1 once more (`use_count = 2.0`).
+        let p1 = tr.plan_step(&[0, 1]);
+        assert_eq!(p1.active_resident.len(), 2);
+        assert!(p1.load.is_empty());
+        assert!(p1.scratch_load.is_empty());
+
+        // Cold one-off misses 2 and 3 (`use_count = 1.0 <= 2.0 * 1.0 + 1.0`) must stream through
+        // non-evicting `scratch_load` without evicting warm permanent experts 0 or 1!
+        let p2 = tr.plan_step(&[2, 3]);
+        assert!(p2.load.is_empty(), "cold misses must not evict warm permanent slots");
+        assert_eq!(p2.scratch_load, vec![(2, 0), (3, 1)]);
+        assert!(tr.resident_slot(0).is_some());
+        assert!(tr.resident_slot(1).is_some());
+        assert_eq!(tr.evictions, 0);
+
+        // Repeatedly hit expert 2 until its `use_count` strictly beats `victim * 1.0 + 1.0` -> promoted!
+        let mut promoted = false;
+        for _ in 0..5 {
+            let p = tr.plan_step(&[2]);
+            if p.load.iter().any(|&(e, _)| e == 2) {
+                promoted = true;
+                break;
+            }
+        }
+        assert!(promoted, "repeatedly hot expert 2 must earn permanent slot promotion");
+        assert!(tr.resident_slot(2).is_some());
+        assert_eq!(tr.evictions, 1);
+
+        // Explicit GPU budget splits misses cleanly between scratch/GPU and CPU fallback.
+        let mut tr_hyb = SlotTracker::new(8, 2, TieredSlotPolicy { gpu_only: false, ..Default::default() });
+        let _ = tr_hyb.plan_step_with_budget(&[0, 1], Some(2), 4);
+        let p_hyb = tr_hyb.plan_step_with_budget(&[0, 2, 3, 4], Some(2), 4);
+        assert_eq!(p_hyb.active_resident.len(), 1);
+        assert_eq!(p_hyb.scratch_load.len(), 2);
+        assert_eq!(p_hyb.cpu_fallback, vec![4]);
+    }
+
+    #[test]
+    fn scratch_arena_state_double_buffering_and_bounds() {
+        let mut st = ScratchArenaState::new(4);
+        assert_eq!(st.cap(), 4);
+        assert_eq!(st.active_bank(), 0);
+        assert!(!st.release_pending(0).unwrap());
+        assert!(st.validate_slots(0, &[(10, 0), (11, 3)]).is_ok());
+        assert!(st.validate_slots(0, &[(10, 4)]).is_err());
+        assert!(st.validate_slots(2, &[(10, 0)]).is_err());
+        st.mark_staged(0, 2).unwrap();
+        st.mark_released(0, true).unwrap();
+        assert!(st.release_pending(0).unwrap());
+        assert_eq!(st.flip_bank(), 1);
+        assert!(!st.release_pending(1).unwrap());
+        assert_eq!(st.flip_bank(), 0);
     }
 }
